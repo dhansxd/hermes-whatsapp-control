@@ -38,6 +38,8 @@ You can ask Hermes to forward a recent message from a named chat and account. Th
 
 Ask Hermes for the status of a previous operation or to retry it. The operation ID keeps the same accounts and destinations during retries. For a send, `accepted` means WhatsApp acknowledged the request at the server. Recipient visibility is checked separately. A retry skips accepted destinations and ambiguous actions, and resumes destinations that had definitely failed or never started. A repeated request with an unresolved receipt points back to the original operation. Group creation is settled only when WhatsApp returns the exact response for that creation request, including the group ID.
 
+When one owner turn repeats a send to the same account and recipient, `duplicate` points to the original operation and shows its current receipt. Matching phone and LID addresses requires an unambiguous pair in the sending account's synced contacts.
+
 If a device session stops working and must be linked again, run `hermes whatsapp-control repair shop` and scan the new QR from the same WhatsApp account. The plugin validates the identity before replacing the pairing and keeps the label, chatbot settings, and history. Remove an obsolete companion from Linked Devices if it is still listed.
 
 ## Chatbot behavior
@@ -69,6 +71,8 @@ Set `image_enabled` to interpret supported JPEG or PNG attachments and `voice_en
 
 Run cleanup before disabling or removing the plugin, while its CLI is available. If you purge while the worker is stopped, or the result reports `remote_unlinked: false`, remove the matching companion from **Linked Devices** on that account. Native `remove` preserves the separate runtime data directory. [Hermes durable plugin state](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins#store-durable-state) · [Unlink a WhatsApp device](https://faq.whatsapp.com/834124628020911/?helpref=hc_fnav)
 
+If a Hermes TTS call is already running when the worker stops, the chatbot discards that reply and the worker can retain its profile lock until synthesis finishes. A purge that times out waiting for the lock can be retried after the worker exits.
+
 To purge after removal, reinstall and enable the plugin in the same profile, start `serve`, complete cleanup, then remove the plugin again. Check Linked Devices on the handset afterward.
 
 To install a newer reviewed commit over a pinned installation, use `hermes plugins install OWNER/REPO --force --ref NEW_FULL_COMMIT_SHA` after stopping the worker. Check readiness and reopen it with `serve`. [Hermes plugin management](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
@@ -88,6 +92,14 @@ Hermes sends the current owner request and the relevant prepared action to its c
 - Run install, enable, disable, re-enable, update, and both removal paths during a real session. Verify process state, local files, and the correct companion on the handset.
 - Check the exact Git commit, its history, and any release artifacts for QR codes, account data, credentials, message logs, and media. Use synthetic fixtures in CI.
 
-Development checks cover macOS Apple Silicon with Hermes v0.22.7, the owner tool and context hooks from Hermes v0.23.1 with synthetic requests, and Linux CI. The lockfile includes GPL-3.0 `libsignal` and LGPL-3.0-or-later `libvips` dependencies installed by npm. The repository ships source and a lockfile. Dependency distributions keep their own license terms.
+## Hermes compatibility checks
+
+The owner tool binds the incoming request and execution using the documented `turn_id` from `pre_llm_call` and `tool_execution`. Session identity comes through `get_session_env`. The owner route also requires a WhatsApp transport message ID as an additional origin check. If required identity metadata is absent, owner operations stop. Model calls use the plugin LLM API and voice replies use Hermes's registered `text_to_speech` tool. CI checks runtime imports against a pinned copy of the upstream public API manifest. [Event hooks](https://hermes-agent.nousresearch.com/docs/user-guide/features/hooks#plugin-hooks) · [Middleware](https://hermes-agent.nousresearch.com/docs/developer-guide/middleware) · [Public plugin API](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/public-api)
+
+The `0.3.1` audit exercised owner commands with synthetic requests on Hermes v0.23.1 and upstream main at commit `422ad186`. The v0.23.1 validator warns about `agent.file_safety.raise_if_read_blocked`, which exists in that release and was added to the public API list afterward. The plugin uses that helper to apply Hermes's read policy before it handles an attachment. If a host does not provide the helper, attachment operations stop before reading the file. [Hermes attachment policy](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins#check-file-paths-and-read-yaml-with-hermess-own-helpers) · [Upstream API change](https://github.com/NousResearch/hermes-agent/commit/978889969477b49129b1bf285a1166fafb74b82b)
+
+Both tested Hermes loaders can log `provides_middleware` as an unknown manifest field. Hermes's validator requires that declaration, and both loaders register and execute the middleware through `register(ctx)`. [Manifest loader](https://github.com/NousResearch/hermes-agent/blob/422ad1861856dd9b80b947fbad9f39d1580f6b41/hermes_cli/plugins_manifest.py) · [Plugin validator](https://github.com/NousResearch/hermes-agent/blob/422ad1861856dd9b80b947fbad9f39d1580f6b41/hermes_cli/plugin_validate.py)
+
+The lockfile includes GPL-3.0 `libsignal` and LGPL-3.0-or-later `libvips` dependencies installed by npm. The repository ships source and a lockfile. Dependency distributions keep their own license terms.
 
 The code in this repository is licensed under the [MIT License](LICENSE). Dependencies and their transitive dependencies retain their own licenses.

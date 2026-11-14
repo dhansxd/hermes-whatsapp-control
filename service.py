@@ -38,15 +38,64 @@ def file_digest(path):
 
 def target_selection(action, args):
     if action == "post_status":
-        return args.get("audience")
-    if action in SEND:
-        if "chats" in args:
-            return args["chats"]
-        if args.get("chat"):
-            if args["chat"] == "*":
-                raise ValueError("Select all synced contacts explicitly with chats=['*'].")
-            return [args["chat"]]
-    return None
+        values = args.get("audience")
+    elif action in SEND:
+        values = args.get("chats", [args["chat"]] if args.get("chat") else None)
+        if "chats" not in args and values == ["*"]:
+            raise ValueError("Select all synced contacts explicitly with chats=['*'].")
+    else:
+        return None
+    if not isinstance(values, list) or not values:
+        raise ValueError("Select at least one destination.")
+    if values == ["*"]:
+        return values
+    return sorted({whatsapp_id(value, groups=action != "post_status") for value in values})
+
+
+def named_targets(targets, entries):
+    by_name, selected = {}, {}
+    for ids, label in entries:
+        if not isinstance(label, str) or not label.strip():
+            continue
+        aliases = {identifier for identifier in ids if isinstance(identifier, str) and identifier}
+        if not aliases:
+            continue
+        name = " ".join(label.casefold().split())
+        matches = by_name.setdefault(name, [])
+        separate = []
+        for candidate in matches:
+            if candidate & aliases:
+                aliases.update(candidate)
+            else:
+                separate.append(candidate)
+        by_name[name] = [*separate, aliases]
+        for identifier in targets & aliases:
+            selected.setdefault(identifier, (label, name))
+    labels = {identifier: label for identifier, (label, _) in selected.items()}
+    ambiguous = {identifier: sorted(min(other) for other in by_name[name] if identifier not in other)[:3]
+                 for identifier, (_, name) in selected.items()}
+    return labels, {identifier: matches for identifier, matches in ambiguous.items() if matches}
+
+
+def recipient_aliases(records):
+    candidates = {}
+    for contact in records:
+        if not isinstance(contact, dict):
+            continue
+        ids = {contact.get(field) for field in ("id", "phone", "lid")}
+        phones = {item for item in ids if isinstance(item, str) and item.endswith("@s.whatsapp.net")
+                  and JID.fullmatch(item)}
+        lids = {item for item in ids if isinstance(item, str) and item.endswith("@lid") and JID.fullmatch(item)}
+        for lid in lids:
+            candidates.setdefault(lid, set()).update(phones)
+    return {lid: next(iter(phones)) for lid, phones in candidates.items() if len(phones) == 1}
+
+
+def unique_recipients(recipients, aliases):
+    selected = {}
+    for jid in recipients:
+        selected.setdefault(aliases.get(jid, jid), jid)
+    return selected
 
 
 def job_target(action, payload):
@@ -260,25 +309,15 @@ class Service:
             raise ValueError("Unknown account: " + ", ".join(unknown))
         return names
 
-    async def contacts(self, account):
-        response = await self.bridge.call("contacts", account)
+    def synced_recipients(self, contacts):
         normalized = []
-        for contact in results_list(response, "contacts"):
+        for contact in contacts:
             raw = contact if isinstance(contact, str) else contact.get("phone") or contact.get("id")
             try:
                 normalized.append(whatsapp_id(raw, groups=False))
             except ValueError:
                 pass
         return list(dict.fromkeys(normalized))
-
-    async def destinations(self, account, values, *, groups=True):
-        if not isinstance(values, list) or not values:
-            raise ValueError("Select at least one destination.")
-        if values == ["*"]:
-            values = await self.contacts(account)
-        if not values:
-            raise ValueError("No synced contacts are available for this account.")
-        return list(dict.fromkeys(whatsapp_id(value, groups=groups) for value in values))
 
     async def owner(self, turn, action, args):
         self.check_active()
@@ -325,9 +364,7 @@ class Service:
             payload["limit"] = args["limit"]
         return await self.bridge.call(action, account, payload)
 
-    async def plan_account(self, account, action, args, targets):
-        if account in self.removing:
-            raise ValueError("The account is being removed or repaired.")
+    def operation_jobs(self, action, args, targets):
         if action == "configure":
             return [{"policy": policy_patch(args.get("policy"))}]
         if action == "set_default":
@@ -337,16 +374,16 @@ class Service:
             seconds = args.get("seconds")
             if action != "resume" and (type(seconds) is not int or seconds < 1):
                 raise ValueError("Specify a positive pause duration in seconds.")
-            return [{"chat": chat, "seconds": seconds}]
-        payload = {key: args[key] for key in ("type", "text", "path", "caption", "subject", "description", "announce", "restrict")
-                   if key in args}
+            return [{"chat": chat} if action == "resume" else {"chat": chat, "seconds": seconds}]
+        payload = {}
         if action == "send_text":
-            if not isinstance(payload.get("text"), str) or not payload["text"].strip():
+            if not isinstance(args.get("text"), str) or not args["text"].strip():
                 raise ValueError("Supply message text.")
-            payload = {"text": payload["text"]}
+            payload = {"text": args["text"]}
         if action == "send_media":
-            if not payload.get("path"):
+            if not args.get("path"):
                 raise ValueError("Select a file to send.")
+            payload = {key: args[key] for key in ("type", "path", "caption") if key in args}
             mime = mimetypes.guess_type(payload["path"])[0] or "application/octet-stream"
             payload.setdefault("type", mime.split("/")[0] if mime.startswith(("image/", "video/", "audio/")) else "document")
             if payload["type"] not in {"image", "video", "audio", "voice", "document"}:
@@ -358,15 +395,19 @@ class Service:
                 raise ValueError("Select the recent WhatsApp message to forward.")
             payload = {"source_chat": whatsapp_id(args.get("source_chat")), "source_id": args["source_id"]}
         if action in SEND:
-            return [{**payload, "chat": chat} for chat in await self.destinations(account, targets)]
+            return [{**payload, "chat": chat} for chat in targets]
         if action == "post_status":
-            if payload.get("type") not in {"text", "image", "video", "voice"}:
+            content_type = args.get("type")
+            if content_type not in {"text", "image", "video", "voice"}:
                 raise ValueError("Select text, image, video, or voice for Status.")
-            if payload["type"] == "text" and (not isinstance(payload.get("text"), str) or not payload["text"].strip()):
-                raise ValueError("Supply Status text.")
-            if payload["type"] != "text" and not payload.get("path"):
+            if content_type == "text":
+                if not isinstance(args.get("text"), str) or not args["text"].strip():
+                    raise ValueError("Supply Status text.")
+                return [{"type": content_type, "text": args["text"], "audience": targets}]
+            if not args.get("path"):
                 raise ValueError("Select a file to publish.")
-            payload["audience"] = await self.destinations(account, targets, groups=False)
+            payload = {key: args[key] for key in ("type", "path", "caption") if key in args}
+            return [{**payload, "audience": targets}]
         if action in {"group_members", "group_settings"}:
             payload["chat"] = whatsapp_id(args.get("chat"))
             if not payload["chat"].endswith("@g.us"):
@@ -375,14 +416,18 @@ class Service:
             participants = args.get("participants", [])
             if not isinstance(participants, list) or (action == "group_members" and not participants):
                 raise ValueError("Select group participants using their WhatsApp IDs.")
-            payload["participants"] = list(dict.fromkeys(whatsapp_id(item, groups=False) for item in participants))
+            payload["participants"] = sorted({whatsapp_id(item, groups=False) for item in participants})
+        if action == "group_create":
+            if not isinstance(args.get("subject"), str) or not args["subject"].strip():
+                raise ValueError("Supply a group subject.")
+            payload["subject"] = args["subject"]
         if action == "group_members":
             if args.get("member_action") not in {"add", "remove", "promote", "demote"}:
                 raise ValueError("Select a supported group member action.")
             return [{"chat": payload["chat"], "participants": [participant], "action": args["member_action"]}
                     for participant in payload["participants"]]
         if action == "group_settings":
-            fields = {key: payload[key] for key in ("subject", "description", "announce", "restrict") if key in payload}
+            fields = {key: args[key] for key in ("subject", "description", "announce", "restrict") if key in args}
             if not fields:
                 raise ValueError("Select at least one group setting.")
             return [{"chat": payload["chat"], key: value} for key, value in fields.items()]
@@ -392,29 +437,54 @@ class Service:
         action = args.get("action")
         if action not in SETTINGS | MUTATIONS:
             raise ValueError("Unknown WhatsApp action.")
-        # Resolving the wildcard again during a retry could add new recipients.
-        proposal = {key: value for key, value in args.items() if key != "idempotency_key"}
-        operation_id = hashlib.sha256(json.dumps([turn, proposal], sort_keys=True).encode()).hexdigest()[:24]
+        scope = args.get("accounts")
+        if scope is not None:
+            if not isinstance(scope, list) or not scope:
+                raise ValueError("Select the account by label.")
+            if scope != ["*"]:
+                scope = sorted({account_id(account) for account in scope})
+        targets = target_selection(action, args)
+        jobs = self.operation_jobs(action, args, targets)
+        # Hash action-specific normalized inputs before resolving a wildcard or
+        # default. Repeating a turn cannot rescope an already prepared send.
+        operation_id = hashlib.sha256(json.dumps([turn, action, scope, jobs], sort_keys=True).encode()).hexdigest()[:24]
         row = self.db.execute("SELECT plan FROM plans WHERE id=?", (operation_id,)).fetchone()
         if row:
             return self.preview(operation_id, json.loads(row[0]))
-        accounts = self.targets(args)
-        if action == "set_default" and (len(accounts) != 1 or args.get("accounts") == ["*"] or not args.get("accounts")):
+        accounts = self.targets({"accounts": scope})
+        if action == "set_default" and (len(accounts) != 1 or scope in (None, ["*"])):
             raise ValueError("Select exactly one account label to use by default.")
-        targets = target_selection(action, args)
-        operations = {account: await self.plan_account(account, action, args, targets) for account in accounts}
-        path = args.get("path")
-        if path and action in {"send_media", "post_status"}:
+        if any(account in self.removing for account in accounts):
+            raise ValueError("The account is being removed or repaired.")
+        if path := jobs[0].get("path"):
             digest = await asyncio.to_thread(file_digest, path)
-            for jobs in operations.values():
-                for payload in jobs:
-                    if payload.get("path"):
-                        payload["expected_sha256"] = digest
+            jobs = [{**job, "expected_sha256": digest} for job in jobs]
         all_contacts = targets == ["*"]
-        names = await self.target_names(operations, action, all_contacts)
+        operations, contact_lists = {}, {}
+        for account in accounts:
+            if not targets or not any(not target.endswith("@g.us") for target in targets):
+                operations[account] = jobs
+                continue
+            records = []
+            try:
+                records = results_list(await self.bridge.call("contacts", account), "contacts")
+            except (RuntimeError, OSError):
+                if all_contacts:
+                    raise
+            contact_lists[account] = records
+            recipients = self.synced_recipients(records) if all_contacts else targets
+            if not recipients:
+                raise ValueError("No synced contacts are available for this account.")
+            selected = unique_recipients(recipients, recipient_aliases(records))
+            if action == "post_status":
+                operations[account] = [{**jobs[0], "audience": list(selected.values()), "_effect": sorted(selected)}]
+            else:
+                operations[account] = [{**jobs[0], "chat": jid, "_effect": canonical}
+                                       for canonical, jid in selected.items()]
+        names = await self.target_names(operations, action, all_contacts, contact_lists)
         plan = {"action": action, "accounts": operations,
-                "uses_default": args.get("accounts") is None,
-                "all_accounts": args.get("accounts") == ["*"],
+                "uses_default": scope is None,
+                "all_accounts": scope == ["*"],
                 "all_contacts": all_contacts,
                 "lookup": names}
         self.check_active()
@@ -423,28 +493,33 @@ class Service:
                             (operation_id, turn, json.dumps(plan, ensure_ascii=False)))
         return self.preview(operation_id, self.get_plan(operation_id)[2])
 
-    async def target_names(self, operations, action, all_contacts):
+    async def target_names(self, operations, action, all_contacts, contact_lists):
         lookup = {}
         for account, jobs in operations.items():
-            names = {}
+            entries = []
             targets = {job[field] for job in jobs for field in ("chat", "source_chat") if job.get(field)}
             targets.update(jid for job in jobs for field in ("participants", "audience") for jid in job.get(field, []))
+            if all_contacts:
+                targets = {job["source_chat"] for job in jobs if "source_chat" in job}
             if action == "configure":
                 targets.update(whatsapp_id(jid) for field in ("dm_allowlist", "group_allowlist", "exclude_chats")
                                for jid in jobs[0]["policy"].get(field, []))
-            if (not all_contacts or action == "forward_message") and any(not target.endswith("@g.us") for target in targets):
+            if any(not target.endswith("@g.us") for target in targets):
                 with contextlib.suppress(RuntimeError, OSError):
-                    contacts = await self.bridge.call("contacts", account)
-                    for contact in results_list(contacts, "contacts"):
-                        for identifier in (contact.get("id"), contact.get("phone"), contact.get("lid")):
-                            if identifier in targets and contact.get("name"):
-                                names[identifier] = contact["name"]
+                    contacts = contact_lists.get(account)
+                    if contacts is None:
+                        contacts = results_list(await self.bridge.call("contacts", account), "contacts")
+                    for contact in contacts:
+                        if isinstance(contact, dict):
+                            entries.append(((contact.get("id"), contact.get("phone"), contact.get("lid")), contact.get("name")))
             if any(target.endswith("@g.us") for target in targets):
                 with contextlib.suppress(RuntimeError, OSError):
                     groups = await self.bridge.call("group_list", account)
-                    names.update({group["id"]: group["subject"] for group in groups
-                                  if group.get("id") in targets and group.get("subject")})
+                    entries.extend(((group.get("id"),), group.get("subject")) for group in groups)
+            names, ambiguous = named_targets(targets, entries)
             details = {"targets": names}
+            if ambiguous:
+                details["ambiguous_names"] = ambiguous
             if action == "forward_message":
                 source = jobs[0]
                 cached = await self.bridge.call("recent_messages", account, {"chat": source["source_chat"],
@@ -467,7 +542,8 @@ class Service:
         action = plan["action"]
         counts = {account: len(jobs[0]["audience"]) if action == "post_status" else len(jobs)
                   for account, jobs in plan["accounts"].items()}
-        accounts = {account: [{key: value for key, value in job.items() if key != "expected_sha256"} for job in jobs]
+        accounts = {account: [{key: value for key, value in job.items() if key not in {"expected_sha256", "_effect"}}
+                              for job in jobs]
                     for account, jobs in plan["accounts"].items()}
         if plan["all_contacts"] and action in SEND:
             accounts = {account: [{field: data for field, data in jobs[0].items() if field != "chat"}]
@@ -506,7 +582,7 @@ class Service:
             self.check_active()
             with self.db:
                 self.db.execute("UPDATE plans SET authorized=1 WHERE id=?", (operation_id,))
-            task = asyncio.create_task(self.run_plan(operation_id, action, plan["accounts"]))
+            task = asyncio.create_task(self.run_plan(turn, operation_id, action, plan["accounts"]))
         except BaseException:
             self.active_plans.pop(operation_id, None)
             raise
@@ -517,17 +593,22 @@ class Service:
         except TimeoutError:
             return await self.operation_status(operation_id)
 
-    async def run_plan(self, operation_id, action, accounts):
+    async def run_plan(self, turn, operation_id, action, accounts):
         try:
             for account, jobs in accounts.items():
-                for payload in jobs:
+                for job in jobs:
                     self.check_active()
+                    payload = {key: value for key, value in job.items() if key != "_effect"}
+                    effect = job.get("_effect")
+                    if effect is not None:
+                        field = "audience" if action == "post_status" else "chat"
+                        effect = {**payload, field: effect}
                     target = job_target(action, payload)
                     call = self.apply_setting if action in SETTINGS else self.bridge.call
                     available = account not in self.removing and (action in SETTINGS or
                                  self.ready.get(account, {}).get("status") == "connected")
                     await self.ledger.run(action, account, payload, operation_id, call,
-                                          available=available, target=target)
+                                          available=available, target=target, turn=turn, effect_payload=effect)
             return {"operation_id": operation_id, "running": False, "results": self.ledger.status(operation_id)}
         finally:
             self.active_plans.pop(operation_id, None)

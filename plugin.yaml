@@ -1,7 +1,7 @@
 name: hermes-whatsapp-control
 label: WhatsApp Control
 kind: standalone
-version: "0.3.0"
+version: "0.3.1"
 manifest_version: 2
 api_version: 1
 requires_hermes: ">=0.22.7"
@@ -11,3 +11,5 @@ provides_tools:
   - whatsapp_control
 provides_hooks:
   - pre_llm_call
+provides_middleware:
+  - tool_execution

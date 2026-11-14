@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import os
@@ -38,6 +39,7 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                 profile_name="default", plugin_id="hermes-whatsapp-control", llm=llm,
                 register_tool=lambda name, toolset, schema, handler, **kw: registered.update(tool=handler),
                 register_hook=lambda name, handler: registered.update(hook=handler),
+                register_middleware=lambda name, handler: registered.update(middleware=handler),
                 register_cli_command=lambda *args: None,
             )
             async def worker(root, verb, request):
@@ -53,22 +55,49 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
             with patch.dict(sys.modules, modules), patch("whatsapp_control_test.runtime.request_worker", fake_rpc), \
                     patch("whatsapp_control_test.runtime.active_install", return_value=True):
                 PLUGIN.register(ctx)
-                hook, tool = registered["hook"], registered["tool"]
+                hook, tool, middleware = (registered[key] for key in ("hook", "tool", "middleware"))
                 args = {"action": "send_text", "text": "Synthetic"}
-                hook(user_message="Kirim pesan ini ke Toko", task_id="task-1")
-                await tool(args, task_id="wrong-task")
+
+                async def dispatch(turn_id, task_id="task-1", **kwargs):
+                    def next_call(payload):
+                        return asyncio.create_task(tool(payload, task_id=task_id, **kwargs))
+
+                    return json.loads(await middleware("whatsapp_control", args, next_call, turn_id=turn_id))
+
+                hook(user_message="Kirim pesan ini ke Toko", task_id="task-1", turn_id="turn-1")
+                await dispatch("turn-1", "wrong-task")
+                await dispatch("unrecorded-turn")
+                await dispatch(None)
+                await dispatch("turn-1", turn_origin="plugin_fork:example")
+                await tool(args, task_id="task-1", turn_id="turn-1")
                 fake_rpc.assert_not_awaited()
                 session["MESSAGE_ID"] = "message-2"
-                await tool(args, task_id="task-1")
+                await dispatch("turn-1")
                 fake_rpc.assert_not_awaited()
                 session["MESSAGE_ID"] = "message-1"
                 llm.acomplete_structured.return_value = SimpleNamespace(parsed={"allow": False, "reason": "Tujuan berbeda"})
-                self.assertEqual(json.loads(await tool(args, task_id="task-1"))["error"], "Tujuan berbeda")
+                self.assertEqual((await dispatch("turn-1"))["error"], "Tujuan berbeda")
                 self.assertEqual(fake_rpc.await_args.args[2]["action"], "prepare")
                 llm.acomplete_structured.return_value = SimpleNamespace(parsed={"allow": True, "reason": "Sesuai"})
-                self.assertEqual(json.loads(await tool(args, task_id="task-1")), {"operation_id": "frozen-op"})
-                self.assertEqual(fake_rpc.await_args.args[2], {"turn": "message-1", "action": "execute",
+                self.assertEqual(await dispatch("turn-1"), {"operation_id": "frozen-op"})
+                self.assertEqual(fake_rpc.await_args.args[2], {"turn": "turn-1", "action": "execute",
                                                               "args": {"operation_id": "frozen-op", "retry": False}})
+
+                async def record_queued_owner_request(**kwargs):
+                    hook(user_message="Kirim ulang", task_id="task-1", turn_id="turn-2")
+                    return SimpleNamespace(parsed={"allow": True})
+
+                # A queued turn retains the previous transport message ID and task ID.
+                fake_rpc.reset_mock()
+                llm.acomplete_structured.side_effect = record_queued_owner_request
+                self.assertIn("changed before execution", (await dispatch("turn-1"))["error"])
+                self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["prepare"])
+                fake_rpc.reset_mock()
+                await dispatch("turn-1")
+                fake_rpc.assert_not_awaited()
+                llm.acomplete_structured.side_effect = None
+                self.assertEqual(await dispatch("turn-2"), {"operation_id": "frozen-op"})
+                self.assertEqual(fake_rpc.await_args.args[2]["turn"], "turn-2")
 
 
 class OwnerTest(unittest.TestCase):
@@ -102,15 +131,105 @@ class OwnerTest(unittest.TestCase):
             {"PLATFORM": "api_server"}, {"CHAT_TYPE": "group"},
             {"MESSAGE_ID": ""}, {"PROFILE": "other"},
             {"CHAT_ID": "15550100199@s.whatsapp.net"}, {"CHAT_ID": ""},
-            {"USER_ID": "15550100199@s.whatsapp.net"},
+            {"CHAT_ID": None}, {"USER_ID": "15550100199@s.whatsapp.net"},
+            {"USER_ID_ALT": "15550100199@s.whatsapp.net", "ACTOR_ID": "15550100199@s.whatsapp.net"},
         ):
             with self.subTest(changes=changes):
                 self.assertEqual(self.check(changes), "")
         with patch.dict(os.environ, {"HERMES_SESSION_ACTOR_ID": self.sender}):
             self.assertEqual(self.check(), "")
 
+    def test_attachment_uses_hermes_policy_and_fails_when_it_is_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            attachment = path / "file.pdf"
+            attachment.write_bytes(b"synthetic")
+            root = path / "plugin-data"
+            root.mkdir()
+            secret = root / "data.json"
+            secret.write_text("{}")
+            modules = {"agent.runtime_cwd": SimpleNamespace(resolve_agent_cwd=lambda: path)}
+            checked = []
+
+            def policy(selected):
+                checked.append(selected)
+                if selected == str(attachment.resolve()):
+                    raise ValueError("Hermes blocked this attachment")
+
+            with patch.dict(sys.modules, {**modules, "agent.file_safety": SimpleNamespace(raise_if_read_blocked=policy)}):
+                with self.assertRaisesRegex(ValueError, "Hermes blocked"):
+                    PLUGIN.attachment_path("file.pdf", root)
+                self.assertEqual(checked, [str(attachment.resolve())])
+                with self.assertRaisesRegex(ValueError, "private data"):
+                    PLUGIN.attachment_path(str(secret), root)
+            with patch.dict(sys.modules, {**modules, "agent.file_safety": None}):
+                with self.assertRaisesRegex(RuntimeError, "cannot check attachment"):
+                    PLUGIN.attachment_path(str(attachment), root)
+
 
 class ServiceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_equivalent_same_turn_requests_share_one_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = Service(Path(directory), None, lambda: True)
+            self.addCleanup(service.ledger.close)
+            self.addCleanup(service.bot.close)
+            service.accounts = {"shop": {}}
+            service.ready = {"shop": {"status": "connected"}}
+            sends = []
+
+            async def call(action, account, payload=None):
+                if action == "contacts":
+                    return [{"id": "15550100111@s.whatsapp.net"}]
+                sends.append((action, account, payload["chat"]))
+                return {"message_id": payload["message_id"], "status": "accepted"}
+
+            service.bridge.call = call
+            args = {"action": "send_text", "accounts": ["shop"], "text": "Synthetic"}
+            variants = [
+                {**args, "chat": "15550100111"},
+                {**args, "chats": ["15550100111@s.whatsapp.net", "+15550100111"],
+                 "accounts": ["shop", "shop"], "audience": ["*"]},
+            ]
+            first, equivalent = [await service.prepare_operation("same-turn", req) for req in variants]
+            self.assertEqual(first, equivalent)
+            for plan in (first, equivalent):
+                result = await service.execute_operation("same-turn", plan["operation_id"], retry=False)
+                self.assertEqual(result["results"][0]["state"], "done")
+            self.assertEqual(sends, [("send_text", "shop", "15550100111@s.whatsapp.net")])
+            broad = await service.prepare_operation("same-turn", {**args, "chats": ["*"]})
+            self.assertNotEqual(broad["operation_id"], first["operation_id"])
+            self.assertTrue(broad["all_contacts"])
+            self.assertFalse(first["all_contacts"])
+
+    async def test_same_name_resolution_includes_other_contacts_and_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = Service(Path(directory), None, lambda: True)
+            self.addCleanup(service.ledger.close)
+            self.addCleanup(service.bot.close)
+            service.accounts = {"shop": {}}
+            selected = "15550100101@s.whatsapp.net"
+            alternate = "15550100102@s.whatsapp.net"
+            alias = "4021@lid"
+            group = "12000000000@g.us"
+            other_group = "12000000001@g.us"
+
+            async def call(action, account, payload=None):
+                if action == "contacts":
+                    return [{"id": selected, "lid": alias, "name": "Sample"},
+                            {"id": alias, "phone": selected, "name": "Sample"},
+                            {"id": alternate, "name": " sample "},
+                            {"id": "15550100103@s.whatsapp.net", "name": "Unrelated"}]
+                return [{"id": group, "subject": "Forum"}, {"id": other_group, "subject": "forum"}]
+
+            service.bridge.call = call
+            result = await service.prepare_operation("send-turn", {
+                "action": "send_text", "chats": [selected, group], "text": "Synthetic",
+            })
+            self.assertEqual(result["lookup"]["shop"], {
+                "targets": {selected: "Sample", group: "Forum"},
+                "ambiguous_names": {selected: [alternate], group: [other_group]},
+            })
+
     async def test_unconfirmed_dispatch_blocks_equivalent_new_owner_turn(self):
         with tempfile.TemporaryDirectory() as directory:
             service = Service(Path(directory), None, lambda: True)
@@ -206,6 +325,8 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
             await service.owner("turn-1", "execute", operation)
             self.assertEqual(len([op for op, _, _ in calls if op == "send_text"]), 4)
             contacts.append("15550100103@s.whatsapp.net")
+            repeat = await service.prepare_operation("turn-1", {**args, "limit": 10})
+            self.assertEqual(repeat, plan)
             reject = False
             retry = await service.owner("turn-2", "execute", {**operation, "retry": True})
             self.assertEqual([row["state"] for row in retry["results"]], ["done"] * 4)
@@ -244,11 +365,13 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_verified_hook_text_and_exact_prepared_targets(self):
         origin = OwnerRequests()
-        origin.record("profile/chat", "task-1", "first", "Tolong kirim brosur ke tim A")
-        origin.record("profile/chat", "task-2", "second", "Pakai nomor toko ya")
-        self.assertEqual(origin.get("profile/chat", "fake-task", "second"), (None, []))
-        self.assertEqual(origin.get("other-profile/chat", "task-2", "second"), (None, []))
-        current, previous = origin.get("profile/chat", "task-2", "second")
+        origin.record("profile/chat", "task-1", "first", "turn-1", "Tolong kirim brosur ke tim A")
+        origin.record("profile/chat", "task-1", "first", "turn-2", "Pakai nomor toko ya")
+        origin.record("profile/chat", "task-1", "first", "turn-1", "Do not overwrite or reinstate an older request")
+        self.assertEqual(origin.get("profile/chat", "fake-task", "first", "turn-2"), (None, []))
+        self.assertEqual(origin.get("other-profile/chat", "task-1", "first", "turn-2"), (None, []))
+        self.assertEqual(origin.get("profile/chat", "task-1", "first", "turn-1"), (None, []))
+        current, previous = origin.get("profile/chat", "task-1", "first", "turn-2")
         seen = []
 
         async def complete(**kwargs):

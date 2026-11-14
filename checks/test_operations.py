@@ -18,6 +18,8 @@ sys.modules[SPEC.name] = PLUGIN
 SPEC.loader.exec_module(PLUGIN)
 from wa_operations_test.operations import OperationLedger
 from wa_operations_test.runtime import BridgeError
+from wa_operations_test.service import Service
+from wa_operations_test.settings import write_json
 
 
 class OperationsTest(unittest.IsolatedAsyncioTestCase):
@@ -154,6 +156,146 @@ class OperationsTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual((await ledger.run("send_text", "shop", payload, "concurrent", accepted))["status"],
                          "accepted")
+
+    async def test_duplicate_tracks_original_send_from_pending_through_acceptance(self):
+        ledger = self.open()
+        started, release = asyncio.Event(), asyncio.Event()
+        payload = {"chat": "15550100101@s.whatsapp.net", "text": "Fixture"}
+
+        async def send(action, account, request):
+            started.set()
+            await release.wait()
+            raise BridgeError("Lost response", "unknown")
+
+        async def never_send(*args):
+            self.fail("Equivalent owner turn must not send twice")
+
+        original = asyncio.create_task(ledger.run("send_text", "shop", payload, "original", send, turn="owner"))
+        await started.wait()
+        try:
+            duplicate = await ledger.run("send_text", "shop", payload, "second", never_send, turn="owner")
+            self.assertEqual(duplicate["status"], "duplicate")
+            self.assertEqual(duplicate["original_operation"], "original")
+            self.assertEqual(duplicate["original_state"], "in_progress")
+        finally:
+            release.set()
+            await original
+        unresolved, = ledger.status("second")
+        self.assertEqual(unresolved["result"]["original_state"], "unconfirmed")
+
+        async def acknowledge(action, account, request):
+            self.assertEqual((action, account), ("send_result", "shop"))
+            return {"status": "accepted", "message_id": request["message_id"]}
+
+        result, = await ledger.reconcile("second", acknowledge)
+        receipt, = ledger.status("original")
+        self.assertEqual(result["state"], "duplicate")
+        self.assertEqual(result["result"]["original_state"], "done")
+        self.assertEqual(result["result"]["original_result"], receipt["result"])
+
+    async def test_same_turn_default_and_explicit_recipients_share_send_receipt(self):
+        root = self.db_path.parent
+        write_json(root / "setup.json", {"default_account": "shop"})
+        service = Service(root, None, lambda: True)
+        self.addCleanup(service.ledger.close)
+        self.addCleanup(service.bot.close)
+        service.accounts = {"shop": {}, "personal": {}}
+        service.ready = {account: {"status": "connected"} for account in service.accounts}
+        phone, lid = "15550100101@s.whatsapp.net", "4021@lid"
+        sends = []
+
+        async def bridge(action, account, payload=None):
+            if action == "contacts":
+                return [{"id": lid, "phone": phone, "name": "Fixture"}] if account == "shop" else []
+            sends.append((action, account, payload["chat"]))
+            return {"status": "accepted", "message_id": payload["message_id"]}
+
+        async def execute(turn, **selection):
+            plan = await service.prepare_operation(turn, {"action": "send_text", "text": "Fixture", **selection})
+            result = await service.execute_operation(turn, plan["operation_id"], retry=False)
+            receipt, = result["results"]
+            return plan, receipt
+
+        service.bridge.call = bridge
+        original, receipt = await execute("owner-1", chat=lid)
+        self.assertTrue(original["uses_default"])
+        self.assertEqual(receipt["state"], "done")
+        explicit, duplicate = await execute("owner-1", accounts=["shop"], chat=phone)
+        self.assertFalse(explicit["uses_default"])
+        self.assertEqual(duplicate["state"], "duplicate")
+        self.assertEqual(duplicate["result"]["original_operation"], original["operation_id"])
+        self.assertEqual(duplicate["result"]["original_result"], receipt["result"])
+        combined, duplicate = await execute("owner-1", accounts=["shop"], chats=[phone, lid])
+        self.assertEqual(combined["counts"], {"shop": 1})
+        self.assertEqual(duplicate["state"], "duplicate")
+        _, other_account = await execute("owner-1", accounts=["personal"], chat=phone)
+        self.assertEqual(other_account["state"], "done")
+        _, later_turn = await execute("owner-2", chat=phone)
+        self.assertEqual(later_turn["state"], "done")
+        self.assertEqual(sends, [("send_text", "shop", lid), ("send_text", "personal", phone),
+                                 ("send_text", "shop", phone)])
+
+    async def test_forward_keeps_exact_source_identity_while_deduplicating_destination(self):
+        service = Service(self.db_path.parent, None, lambda: True)
+        self.addCleanup(service.ledger.close)
+        self.addCleanup(service.bot.close)
+        service.accounts = {"shop": {}}
+        service.ready = {"shop": {"status": "connected"}}
+        phone, lid = "15550100101@s.whatsapp.net", "4021@lid"
+        calls = []
+
+        async def bridge(action, account, payload=None):
+            if action == "contacts":
+                return [{"id": lid, "phone": phone}]
+            calls.append((action, payload))
+            if action == "recent_messages":
+                return [{"id": "fixture-message", "type": "text"}] if payload["chat"] == lid else []
+            return {"status": "accepted", "message_id": payload["message_id"]}
+
+        service.bridge.call = bridge
+        args = {"action": "forward_message", "source_chat": lid, "source_id": "fixture-message", "chat": phone}
+        for plan_args in (args, {**args, "chat": lid}):
+            plan = await service.prepare_operation("owner", plan_args)
+            await service.execute_operation("owner", plan["operation_id"], retry=False)
+        self.assertEqual([action for action, _ in calls], ["recent_messages", "forward_message", "recent_messages"])
+        self.assertEqual(calls[0][1]["chat"], lid)
+        self.assertEqual(calls[1][1]["source_chat"], lid)
+        self.assertEqual(calls[1][1]["chat"], phone)
+        with self.assertRaisesRegex(ValueError, "source message is unavailable"):
+            await service.prepare_operation("owner", {**args, "source_chat": phone})
+
+    async def test_status_audience_uses_verified_recipients_independent_of_alias_order(self):
+        root = self.db_path.parent
+        service = Service(root, None, lambda: True)
+        self.addCleanup(service.ledger.close)
+        self.addCleanup(service.bot.close)
+        service.accounts = {"shop": {}}
+        service.ready = {"shop": {"status": "connected"}}
+        first, second, lid = "15550100101@s.whatsapp.net", "15550100102@s.whatsapp.net", "4021@lid"
+        voice = root / "voice.ogg"
+        voice.write_bytes(b"synthetic status audio fixture")
+        stories = []
+
+        async def bridge(action, account, payload=None):
+            if action == "contacts":
+                return [{"id": lid, "phone": first}]
+            self.assertEqual(action, "post_status")
+            stories.append(payload)
+            return {"status": "accepted", "message_id": payload["message_id"]}
+
+        service.bridge.call = bridge
+        for kind, content in (("text", {"text": "Fixture"}), ("voice", {"path": str(voice)})):
+            args = {"action": "post_status", "type": kind, **content}
+            original = await service.prepare_operation("owner", {**args, "audience": [lid, second]})
+            equivalent = await service.prepare_operation("owner", {**args, "audience": [second, first, lid]})
+            self.assertEqual(original["counts"], {"shop": 2})
+            self.assertEqual(equivalent["counts"], {"shop": 2})
+            accepted = await service.execute_operation("owner", original["operation_id"], retry=False)
+            duplicate = await service.execute_operation("owner", equivalent["operation_id"], retry=False)
+            self.assertEqual(stories[-1]["audience"], [second, lid])
+            self.assertEqual(duplicate["results"][0]["state"], "duplicate")
+            self.assertEqual(duplicate["results"][0]["result"]["original_result"], accepted["results"][0]["result"])
+        self.assertEqual([story["type"] for story in stories], ["text", "voice"])
 
     async def test_old_receipts_migrate_without_repeating_mutation(self):
         def digest(value):

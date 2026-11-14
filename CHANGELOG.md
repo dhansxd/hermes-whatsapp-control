@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 development candidate
+
+- Bind owner actions to the authenticated Hermes turn, including consecutive messages in the same DM when the gateway reuses its session task ID.
+- Reuse the original send receipt for the same content, sending account, and destination in one turn, including matched phone and LID pairs from synced contacts. Include same-name contacts and groups in the information used to verify destinations.
+- Use the documented Hermes attachment policy and check public API imports in CI.
+
 ## 0.3.0 development candidate
 
 - Use the Hermes profile's speech synthesis settings for voice replies, with the existing per-account command override.

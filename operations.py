@@ -102,10 +102,11 @@ class OperationLedger:
             self.db.execute("""CREATE TABLE IF NOT EXISTS operations(
                 key TEXT PRIMARY KEY, account TEXT, state TEXT, value TEXT)""")
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(operations)")}
-            for name in ("operation_id", "action", "target", "message_id"):
+            for name in ("operation_id", "action", "target", "message_id", "turn", "effect"):
                 if name not in columns:
                     self.db.execute(f"ALTER TABLE operations ADD COLUMN {name} TEXT")
             self.db.execute("CREATE INDEX IF NOT EXISTS operation_lookup ON operations(operation_id)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS turn_effects ON operations(turn,effect)")
             self.db.execute("""CREATE INDEX IF NOT EXISTS unresolved_targets ON operations(account,action,target)
                 WHERE state IN ('pending','partial')""")
 
@@ -127,6 +128,16 @@ class OperationLedger:
     def _known(self, key, state, recorded):
         if state == "pending":
             return _failure("in_progress" if key in self._active else "unconfirmed")
+        if state == "duplicate":
+            result = recorded["result"]
+            receipt_key = recorded["receipt_key"]
+            prior = self.db.execute("SELECT state,value FROM operations WHERE key=?", (receipt_key,)).fetchone()
+            if prior:
+                prior_state, prior_value = prior
+                receipt = self._known(receipt_key, prior_state, json.loads(prior_value))
+                return {**result, "original_state": receipt["status"] if prior_state == "pending" else prior_state,
+                        "original_result": receipt}
+            return result
         return recorded["result"]
 
     def _unresolved_duplicate(self, key, account, action, target, signature, group_check):
@@ -140,13 +151,17 @@ class OperationLedger:
                 return operation_id or "unknown"
         return None
 
-    async def run(self, action, account, payload, operation_id, call, *, available=True, target=None):
+    async def run(self, action, account, payload, operation_id, call, *, available=True, target=None,
+                  turn=None, effect_payload=None):
         _check_id(operation_id)
         chat = payload.get("chat")
         # Keep existing hashes stable for records from the initial release.
         target = chat if target is None else target
         key = _digest([action, account, operation_id, target])
         signature = _digest(payload)
+        effect = None
+        if turn and action in SEND_ACTIONS:
+            effect = _digest([action, account, effect_payload or payload])
         row = self.db.execute("SELECT state,value,operation_id FROM operations WHERE key=?", (key,)).fetchone()
         if row:
             state, serialized, recorded_id = row
@@ -170,22 +185,30 @@ class OperationLedger:
         state = "pending" if available else "unavailable"
         result = None if available else _failure(state, "WhatsApp account is offline or being removed.")
         group_check = _group_check(action, payload)
-        blocked_by = self._unresolved_duplicate(key, account, action, target, signature, group_check)
-        if blocked_by:
+        prior_turn_effect = self.db.execute("""SELECT key,operation_id FROM operations
+            WHERE turn=? AND effect=? AND key<>? AND state IN ('pending','done')
+            ORDER BY rowid LIMIT 1""", (turn, effect, key)).fetchone() if effect else None
+        if prior_turn_effect:
+            state = "duplicate"
+            result = {**_failure(state), "original_operation": prior_turn_effect[1]}
+        elif blocked_by := self._unresolved_duplicate(key, account, action, target, signature, group_check):
             state = "blocked"
             result = {**_failure(state, "Check the previous unresolved WhatsApp operation first."),
                       "blocked_by_operation": blocked_by}
         value = {"signature": signature, "result": result}
+        if prior_turn_effect:
+            value["receipt_key"] = prior_turn_effect[0]
         if group_check and state == "pending":
             value["group_check"] = group_check
         with self.db:
-            self.db.execute("""INSERT INTO operations(key,account,state,value,operation_id,action,target,message_id)
-                VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
-                state=excluded.state,value=excluded.value,message_id=excluded.message_id""",
+            self.db.execute("""INSERT INTO operations(key,account,state,value,operation_id,action,target,message_id,turn,effect)
+                VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
+                state=excluded.state,value=excluded.value,message_id=excluded.message_id,
+                turn=excluded.turn,effect=excluded.effect""",
                 (key, account, state, json.dumps(value),
-                 operation_id, action, target, message_id if state == "pending" else None))
+                 operation_id, action, target, message_id if state == "pending" else None, turn, effect))
         if state != "pending":
-            return result
+            return self._known(key, state, value)
 
         self._active.add(key)
         try:
@@ -235,7 +258,9 @@ class OperationLedger:
     async def reconcile(self, operation_id, call):
         _check_id(operation_id)
         rows = self.db.execute("""SELECT key,account,action,state,value,message_id FROM operations
-            WHERE operation_id=? AND state IN ('pending','partial')""", (operation_id,)).fetchall()
+            WHERE state IN ('pending','partial') AND (operation_id=? OR key IN (
+                SELECT json_extract(value, '$.receipt_key') FROM operations WHERE operation_id=? AND state='duplicate'
+            ))""", (operation_id, operation_id)).fetchall()
         groups = {}
         for key, account, action, prior_state, value, message_id in rows:
             if key in self._active:

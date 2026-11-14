@@ -34,9 +34,9 @@ def socket_dir(root):
 
 
 def active_install(entry, key, generation=None):
-    from hermes_cli.config import load_config_readonly
-
     try:
+        from hermes_cli.config import load_config_readonly
+
         st = Path(entry).stat()
         if generation is not None and generation != (st.st_dev, st.st_ino):
             return False
@@ -45,7 +45,7 @@ def active_install(entry, key, generation=None):
         return bool(names.intersection(plugins.get("enabled") or [])) and not names.intersection(
             plugins.get("disabled") or []
         )
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (ImportError, OSError, ValueError, TypeError, AttributeError):
         return False
 
 

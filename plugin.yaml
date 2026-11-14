@@ -1,0 +1,11 @@
+name: hermes-whatsapp-control
+label: WhatsApp Control
+kind: standalone
+version: "0.1.0"
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=0.22.7"
+description: >
+  Control separately paired WhatsApp accounts and configure optional automatic chatbot replies.
+provides_tools:
+  - whatsapp_control

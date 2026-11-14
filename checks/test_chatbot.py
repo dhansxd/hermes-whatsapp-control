@@ -1,0 +1,205 @@
+import asyncio
+from base64 import b64decode
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+from chatbot import Chatbot
+
+
+_PNG = b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aJ+0AAAAASUVORK5CYII="
+)
+_OPUS = b64decode(
+    "T2dnUwACAAAAAAAAAACE1o34AAAAAP4Cp1gBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAITWjfgBAAAABMu8rQE8"
+    "T3B1c1RhZ3MMAAAATGF2ZjYzLjEuMTAyAQAAABwAAABlbmNvZGVyPUxhdmM2My4xLjEwMiBsaWJvcHVzT2dnUwAEeAwAAAAA"
+    "AACE1o34AgAAAGAIrhsEAwMDA/j//vj//vj//vj//g=="
+)
+
+
+class FakeLlm:
+    def __init__(self):
+        self.calls = []
+        self.reply = "Got it."
+        self.action = "reply"
+        self.started = None
+        self.finish = None
+
+    async def acomplete_structured(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.started is not None:
+            self.started.set()
+            await self.finish.wait()
+        return SimpleNamespace(parsed={"action": self.action, "text": self.reply})
+
+
+class ChatbotTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        self.media_root = self.directory / "media"
+        self.media_root.mkdir()
+        self.now = 1000.0
+        self.active = True
+        self.downloaded = []
+        self.sent = []
+        self.model = FakeLlm()
+        self.settings = {
+            "shop": {"dm_mode": "allowlist", "dm_allowlist": ["62811"], "history_limit": 2},
+            "personal": {"dm_mode": "all", "history_limit": 2},
+        }
+        self.bot = self.create_bot()
+        self.addCleanup(lambda: self.bot.close())
+
+    def create_bot(self):
+        return Chatbot(self.directory / "chatbot.sqlite", self.model, self.transport, self.settings.get,
+                       lambda: self.active, media_root=self.media_root, now=lambda: self.now)
+
+    async def transport(self, op, account, args):
+        if op == "download_media":
+            kind = "image" if args["id"] == "image" else "voice"
+            path = self.media_root / args["id"]
+            path.write_bytes(_PNG if kind == "image" else _OPUS)
+            self.downloaded.append(path)
+            return {"path": str(path), "type": kind}
+        self.assertIn(op, {"send_text", "send_media"})
+        content = Path(args["path"]).read_bytes() if op == "send_media" else args["text"]
+        self.sent.append((op, account, args, content))
+        return {"message_id": args["message_id"]}
+
+    def event(self, identifier, **changes):
+        return {
+            "event": "message", "account": "shop", "chat": "99411@lid", "chat_type": "dm",
+            "id": identifier, "sender": "99411@lid", "sender_alt": "62811@s.whatsapp.net",
+            "self_ids": ["62822@s.whatsapp.net", "99322@lid"], "text": "Halo",
+            "live": True, "from_me": False, "timestamp": self.now, **changes,
+        }
+
+    def input_text(self, index=-1):
+        return json.loads(self.model.calls[index]["input"][0]["text"])
+
+    async def test_filters_replay_unlisted_sender_and_outbound_echo_on_another_account(self):
+        incoming = self.event("initial")
+        await asyncio.gather(self.bot.handle_event(incoming), self.bot.handle_event(incoming))
+        outgoing = self.sent[0][2]["message_id"]
+        for suppressed in (
+            self.event(outgoing, account="personal"), self.event("sync", live=False),
+            self.event("self", from_me=True), self.event("unlisted", sender_alt="62899@s.whatsapp.net"),
+        ):
+            await self.bot.handle_event(suppressed)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.model.calls), 1)
+
+    async def test_group_uses_actual_mentions_and_supports_per_group_override(self):
+        self.settings["shop"].update(group_mode="allowlist", group_allowlist=["101@g.us", "202@g.us"],
+                                     require_mention={"202@g.us": False})
+        for identifier, chat, mentions in (
+            ("text-only", "101@g.us", []), ("actual", "101@g.us", ["99322:9@lid"]),
+            ("unrestricted", "202@g.us", []), ("unlisted", "303@g.us", ["99322@lid"]),
+        ):
+            await self.bot.handle_event(self.event(identifier, chat_type="group", chat=chat,
+                                                   mentions=mentions, text="@62822 Halo"))
+        self.assertEqual([data["chat"] for _, _, data, _ in self.sent], ["101@g.us", "202@g.us"])
+
+    async def test_completion_has_no_tools_and_uses_only_scoped_bounded_history(self):
+        self.settings["shop"].update(history_limit=1, instructions="Reply in Indonesian.")
+        await self.bot.handle_event(self.event("first", text="First DM"))
+        await self.bot.handle_event(self.event("second", text="Second DM"))
+        await self.bot.handle_event(self.event("other", account="personal"))
+        self.assertEqual(self.input_text(0), {"prior_turns": [], "current_message": "First DM"})
+        self.assertEqual(self.input_text(1)["prior_turns"], [{"role": "assistant", "text": "Got it."}])
+        self.assertEqual(self.input_text(2)["prior_turns"], [])
+        self.assertEqual(self.model.calls[0]["system_prompt"], "Reply in Indonesian.")
+        self.assertNotIn("tools", self.model.calls[0])
+        self.assertNotIn("messages", self.model.calls[0])
+        self.bot.trim_history("shop", 0)
+        await self.bot.handle_event(self.event("trimmed"))
+        self.assertEqual(self.input_text()["prior_turns"], [])
+
+    async def test_semantic_handoff_persists_and_discards_queued_replies(self):
+        self.settings["shop"]["handoff_seconds"] = 60
+        self.model.action, self.model.reply = "handoff", ""
+        self.model.started, self.model.finish = asyncio.Event(), asyncio.Event()
+        first = asyncio.create_task(self.bot.handle_event(self.event("request", text="Bisa sama admin aslinya?")))
+        await self.model.started.wait()
+        queued = asyncio.create_task(self.bot.handle_event(self.event("during-model")))
+        await asyncio.sleep(0)
+        self.model.finish.set()
+        await asyncio.gather(first, queued)
+        self.assertEqual(self.bot.paused_until("shop", "+62811"), 1060)
+        self.assertEqual(len(self.model.calls), 1)
+        self.assertFalse(self.sent)
+
+        self.bot.close()
+        self.bot = self.create_bot()
+        self.model.action, self.model.reply = "reply", "Halo lagi."
+        await self.bot.handle_event(self.event("after-restart"))
+        self.now = 1070
+        await self.bot.handle_event(self.event("backlog", timestamp=1059))
+        self.assertFalse(self.sent)
+        await self.bot.handle_event(self.event("fresh"))
+        self.assertEqual([content for _, _, _, content in self.sent], ["Halo lagi."])
+
+    async def test_owner_pause_or_disable_during_model_cancels_reply(self):
+        self.model.started, self.model.finish = asyncio.Event(), asyncio.Event()
+        pending = asyncio.create_task(self.bot.handle_event(self.event("pause")))
+        await self.model.started.wait()
+        self.bot.pause("shop", "99411@lid", 20)
+        self.bot.resume("shop", "99411@lid")
+        self.model.finish.set()
+        await pending
+        self.model.started.clear()
+        self.model.finish.clear()
+        pending = asyncio.create_task(self.bot.handle_event(self.event("disable")))
+        await self.model.started.wait()
+        self.active = False
+        self.model.finish.set()
+        await pending
+        self.assertFalse(self.sent)
+
+    async def test_handoff_and_manual_resume_resolve_both_dm_addresses(self):
+        self.bot.pause("shop", "99411@lid", 60)
+        await self.bot.handle_event(self.event("first-address-match"))
+        self.assertEqual(self.bot.paused_until("shop", "+62811"), 1060)
+        self.assertFalse(self.sent)
+        self.bot.resume("shop", "+62811")
+        self.assertEqual(self.bot.paused_until("shop", "99411@lid"), 0)
+        self.now += 1
+        await self.bot.handle_event(self.event("after-resume"))
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_image_and_view_once_handling(self):
+        self.settings["shop"]["image_enabled"] = True
+        await self.bot.handle_event(self.event("view-once", media={"type": "image", "view_once": True}))
+        self.assertFalse(self.downloaded)
+        self.assertFalse(self.model.calls)
+        await self.bot.handle_event(self.event("image", text="", media={"type": "image"}))
+        self.assertEqual(self.model.calls[-1]["input"][1], {"type": "image", "data": _PNG, "mime_type": "image/png"})
+        self.assertFalse(self.downloaded[-1].exists())
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_voice_transcription_synthesis_and_text_fallback(self):
+        self.settings["shop"].update(
+            reply_mode="match",
+            stt_command=[sys.executable, "-c", "print('Tolong jawab pesan suara ini.')", "{input_path}"],
+            tts_command=[sys.executable, "-c",
+                         f"from pathlib import Path; import sys; Path(sys.argv[2]).write_bytes({_OPUS!r})",
+                         "{input_path}", "{output_path}"],
+        )
+        await self.bot.handle_event(self.event("voice", text="", media={"type": "voice"}))
+        self.assertEqual(self.input_text()["current_message"], "Tolong jawab pesan suara ini.")
+        op, _, data, content = self.sent[-1]
+        self.assertEqual((op, content, data["type"]), ("send_media", _OPUS, "voice"))
+        self.assertEqual(list(self.media_root.iterdir()), [])
+        self.settings["shop"]["tts_command"] = [str(self.directory / "missing-executable")]
+        await self.bot.handle_event(self.event("voice-failure", text="", media={"type": "voice"}))
+        self.assertEqual(self.sent[-1][0], "send_text")
+        self.assertEqual(list(self.media_root.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

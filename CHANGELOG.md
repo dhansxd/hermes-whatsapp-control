@@ -5,6 +5,7 @@
 - Require an actual inbound owner message for tool reads and writes, including when an internal queued turn inherits the opening DM's routing context.
 - Preserve receipt status and the remaining retry scope when one account is unlinked. Invalidate prepared work and stop pending chatbot replies for that account so a reused label cannot inherit them.
 - Check unresolved sends across owner turns using the sending account's verified recipient aliases. Recover surviving receipt status from older operations whose plan was removed.
+- Cancel native Hermes speech and clean its temporary audio when stopping, disabling, or purging the worker. The speech child verifies the same Hermes installation, plugin, and profile before dispatching the configured TTS tool.
 
 ## 0.3.1 development candidate
 

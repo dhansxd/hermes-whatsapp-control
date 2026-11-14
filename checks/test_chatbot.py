@@ -4,12 +4,10 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-from threading import Event
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
-from chatbot import Chatbot, _hermes_speech
+from chatbot import Chatbot
 from settings import policy_patch
 
 
@@ -70,7 +68,7 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
                        lambda: self.active, media_root=self.media_root, tts_dispatch=self.native_tts,
                        now=lambda: self.now)
 
-    def native_tts(self, tool_name, args):
+    async def native_tts(self, tool_name, args):
         self.native_tts_calls.append((tool_name, args))
         self.assertEqual(tool_name, "text_to_speech")
         self.assertEqual(set(args), {"text", "output_path"})
@@ -305,19 +303,18 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.directory / "outside.ogg").read_bytes(), _OPUS)
 
     async def test_pause_during_native_tts_discards_the_completed_audio(self):
-        started, finish = Event(), Event()
+        started, finish = asyncio.Event(), asyncio.Event()
 
-        def delayed_speech(tool_name, args):
+        async def delayed_speech(tool_name, args):
             started.set()
-            if not finish.wait(timeout=3):
-                raise ValueError("speech fixture was not released")
-            return self.native_tts(tool_name, args)
+            await finish.wait()
+            return await self.native_tts(tool_name, args)
 
         self.settings["shop"].update(reply_mode="voice")
         self.bot._tts_dispatch = delayed_speech
         task = asyncio.create_task(self.bot.handle_event(self.event("native-paused")))
         try:
-            self.assertTrue(await asyncio.to_thread(started.wait, 3))
+            await asyncio.wait_for(started.wait(), 3)
             self.bot.pause("shop", "62811", 60)
         finally:
             finish.set()
@@ -325,34 +322,30 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, [])
         self.assertEqual(list(self.media_root.iterdir()), [])
 
-    async def test_cancel_native_tts_cleans_audio_written_after_cancellation(self):
-        started, finish, cleaned = Event(), Event(), Event()
+    async def test_cancel_native_tts_waits_for_dispatch_cleanup_before_removing_audio(self):
+        started, stopped = asyncio.Event(), asyncio.Event()
 
-        def delayed_speech(tool_name, args):
+        async def delayed_speech(tool_name, args):
+            await self.native_tts(tool_name, args)
             started.set()
-            if not finish.wait(timeout=3):
-                raise ValueError("speech fixture was not released")
-            return self.native_tts(tool_name, args)
-
-        def track_cleanup(dispatch, reply, media_root):
             try:
-                return _hermes_speech(dispatch, reply, media_root)
+                await asyncio.Future()
             finally:
-                cleaned.set()
+                await asyncio.sleep(0)
+                self.assertTrue(Path(args["output_path"]).with_suffix(".ogg").is_file())
+                stopped.set()
 
         self.settings["shop"].update(reply_mode="voice")
         self.bot._tts_dispatch = delayed_speech
-        with patch("chatbot._hermes_speech", track_cleanup):
-            task = asyncio.create_task(self.bot.handle_event(self.event("native-canceled")))
-            try:
-                self.assertTrue(await asyncio.to_thread(started.wait, 3))
-                self.active = False
-                task.cancel()
-                with self.assertRaises(asyncio.CancelledError):
-                    await task
-            finally:
-                finish.set()
-                self.assertTrue(await asyncio.to_thread(cleaned.wait, 3))
+        task = asyncio.create_task(self.bot.handle_event(self.event("native-canceled")))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            self.active = False
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertTrue(stopped.is_set())
         self.assertEqual(self.sent, [])
         self.assertEqual(list(self.media_root.iterdir()), [])
 

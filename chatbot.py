@@ -114,35 +114,29 @@ async def _run(argv, *, output_limit=0, timeout=45):
         raise
 
 
-def _hermes_speech(dispatch, reply, media_root):
-    # Keep this directory in the dispatch thread's custody. If a chat is paused
-    # while Hermes synthesizes audio, the thread still removes any late files.
-    with tempfile.TemporaryDirectory(prefix="speech-", dir=media_root) as temporary:
-        directory = Path(temporary)
-        raw = dispatch("text_to_speech", {"text": reply, "output_path": str(directory / "synthesized.mp3")})
-        result = json.loads(raw) if isinstance(raw, str) else raw
-        if not isinstance(result, dict) or result.get("success") is not True:
-            raise ValueError("Hermes speech synthesis failed")
-        paths = result.get("file_paths") or [result.get("file_path")]
-        if not isinstance(paths, list) or not 1 <= len(paths) <= 32:
+async def _hermes_speech(dispatch, reply, directory):
+    raw = await dispatch("text_to_speech", {"text": reply, "output_path": str(directory / "synthesized.mp3")})
+    result = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(result, dict) or result.get("success") is not True:
+        raise ValueError("Hermes speech synthesis failed")
+    paths = result.get("file_paths") or [result.get("file_path")]
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 32:
+        raise ValueError("invalid Hermes speech output")
+    clips = []
+    remaining = _MAX_AUDIO_BYTES
+    root = directory.resolve()
+    for item in paths:
+        if not isinstance(item, str) or not item:
             raise ValueError("invalid Hermes speech output")
-        clips = []
-        remaining = _MAX_AUDIO_BYTES
-        for item in paths:
-            if not isinstance(item, str) or not item:
-                raise ValueError("invalid Hermes speech output")
-            path = directory / item
-            if path.is_symlink() or not path.resolve().is_relative_to(directory):
-                raise ValueError("Hermes speech output is outside plugin storage")
-            if not path.is_file() or not 0 < path.stat().st_size <= remaining:
-                raise ValueError("invalid Hermes speech output")
-            with path.open("rb") as handle:
-                clip = handle.read(remaining + 1)
-            if not 0 < len(clip) <= remaining:
-                raise ValueError("invalid Hermes speech output")
-            clips.append(clip)
-            remaining -= len(clip)
-        return clips
+        path = root / item
+        if path.is_symlink() or not path.resolve().is_relative_to(root):
+            raise ValueError("Hermes speech output is outside plugin storage")
+        size = path.stat().st_size if path.is_file() else 0
+        if not 0 < size <= remaining:
+            raise ValueError("invalid Hermes speech output")
+        clips.append(path)
+        remaining -= size
+    return clips
 
 
 async def _voice_file(command, reply, directory, tts_dispatch):
@@ -159,12 +153,7 @@ async def _voice_file(command, reply, directory, tts_dispatch):
         inputs = [output]
     else:
         async with asyncio.timeout(45):
-            clips = await asyncio.to_thread(_hermes_speech, tts_dispatch, reply, directory.parent)
-        inputs = []
-        for index, clip in enumerate(clips):
-            output = directory / f"synthesized-{index}.audio"
-            output.write_bytes(clip)
-            inputs.append(output)
+            inputs = await _hermes_speech(tts_dispatch, reply, directory)
     if len(inputs) == 1:
         with inputs[0].open("rb") as audio:
             header = audio.read(47)

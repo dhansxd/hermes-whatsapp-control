@@ -73,7 +73,7 @@ Set `image_enabled` to interpret supported JPEG or PNG attachments and `voice_en
 
 Run cleanup before disabling or removing the plugin, while its CLI is available. If you purge while the worker is stopped, or the result reports `remote_unlinked: false`, remove the matching companion from **Linked Devices** on that account. Native `remove` preserves the separate runtime data directory. [Hermes durable plugin state](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins#store-durable-state) · [Unlink a WhatsApp device](https://faq.whatsapp.com/834124628020911/?helpref=hc_fnav)
 
-If a Hermes TTS call is already running when the worker stops, the chatbot discards that reply and the worker can retain its profile lock until synthesis finishes. A purge that times out waiting for the lock can be retried after the worker exits.
+Hermes TTS runs in a cancellable child process using the worker's Hermes installation and profile. Stopping, disabling, or purging the worker cancels in-progress speech and removes the plugin's temporary audio before releasing its lock. If the speech child cannot start or validate its profile, eligible replies fall back to text.
 
 To purge after removal, reinstall and enable the plugin in the same profile, start `serve`, complete cleanup, then remove the plugin again. Check Linked Devices on the handset afterward.
 

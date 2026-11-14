@@ -5,20 +5,26 @@ import json
 import os
 
 from .settings import PLUGIN, JID, phone_number, read_json
+from .owner_request import OwnerRequests, verify_request
 
 
 OWNER_ACTIONS = {
-    "status", "configure", "pause", "resume", "send_text", "send_media", "post_status",
+    "status", "configure", "set_default", "policy", "pause", "extend_pause", "resume", "pauses",
+    "send_text", "send_media", "forward_message", "post_status", "recent_messages",
     "group_create", "group_members", "group_metadata", "group_list", "group_settings", "contacts",
+    "operation_status", "retry_operation",
 }
+READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata", "group_list", "contacts", "operation_status"}
 
 SCHEMA = {
     "name": "whatsapp_control",
     "description": (
         "Execute an explicit WhatsApp request from the verified owner. Look up paired accounts "
-        "with status and their local WhatsApp IDs with contacts or group_list. Use one or more "
-        "account labels or '*' only when the owner requests all accounts. For outgoing actions "
-        "use idempotency_key unique to the request and reuse it only for retries of that action."
+        "with status and their local WhatsApp IDs with contacts or group_list. Omit the label to use "
+        "the owner's default or only paired account. Select '*' only when the owner requests all accounts. "
+        "Use recent_messages to locate a WhatsApp message for forwarding. For an existing operation use "
+        "operation_status with its returned operation_id, or retry_operation if the owner wants to retry. "
+        "If authorization reports unclear details, ask the owner to clarify."
     ),
     "parameters": {
         "type": "object",
@@ -30,6 +36,9 @@ SCHEMA = {
             "text": {"type": "string"},
             "type": {"type": "string", "enum": ["text", "image", "video", "audio", "voice", "document"]},
             "path": {"type": "string", "description": "Path of the owner's explicitly selected file."},
+            "source_chat": {"type": "string", "description": "WhatsApp source chat on the same sending account."},
+            "source_id": {"type": "string", "description": "Message ID returned by recent_messages."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "How many recent messages to search."},
             "caption": {"type": "string"},
             "audience": {"type": "array", "items": {"type": "string"}, "description": "Explicit Status recipients. Use ['*'] only if the owner explicitly selects all synced contacts."},
             "subject": {"type": "string"},
@@ -41,21 +50,24 @@ SCHEMA = {
             "seconds": {"type": "integer", "minimum": 1},
             "policy": {
                 "type": "object",
-                "description": "Chatbot settings, e.g. dm_mode all, group_mode off, instructions, history_limit, handoff_seconds, image_enabled, or reply_mode text/voice/match.",
+                "description": "Chatbot settings, e.g. dm_mode all, group_mode off, instructions, history_limit, handoff_seconds, image_enabled, voice_enabled, or reply_mode text/voice/match.",
             },
-            "idempotency_key": {"type": "string"},
+            "operation_id": {"type": "string", "description": "ID from a previous operation result."},
         },
         "required": ["action"],
     },
 }
 
 
+def session_value(session_env, name):
+    key = "HERMES_SESSION_" + name
+    # Hermes falls back to the environment when a ContextVar is unset.
+    return session_env(key) if key not in os.environ else ""
+
+
 def owner_turn(config, session_env, expected_profile):
     def value(name):
-        key = "HERMES_SESSION_" + name
-        # get_session_env can fall back to unbound process environment. Never use
-        # process-provided identity for privileged requests.
-        return session_env(key) if key not in os.environ else ""
+        return session_value(session_env, name)
 
     if value("PLATFORM") != "whatsapp" or value("CHAT_TYPE") not in {"dm", "direct"}:
         return ""
@@ -74,11 +86,17 @@ def owner_turn(config, session_env, expected_profile):
     if chat_number and chat_number not in {phone_number(sender), phone_number(alternative)}:
         return ""
     owner = config.get("owner")
-    if not owner or owner not in {phone_number(sender), phone_number(alternative)}:
-        return ""
     expected_chat = config.get("owner_chat")
     if expected_chat and expected_chat != chat:
         return ""
+    if not owner:
+        return ""
+    if owner not in {phone_number(sender), phone_number(alternative)}:
+        # A locally configured exact LID is trusted only when the current DM and
+        # actor both use that LID, and Hermes didn't offer a conflicting PN.
+        if not (expected_chat == chat == actor and chat.endswith("@lid")
+                and not (phone_number(sender) or phone_number(alternative))):
+            return ""
     return value("MESSAGE_ID")
 
 
@@ -90,11 +108,23 @@ def register(ctx):
     from .cli import add_arguments, run
 
     entry = __file__
+    requests = OwnerRequests()
 
-    def handle(args, **_):
+    def origin():
+        root = runtime_path(get_hermes_home())
+        turn = owner_turn(read_json(root / "setup.json"), get_session_env, ctx.profile_name)
+        return root, turn, session_value(get_session_env, "CHAT_ID")
+
+    def record_request(user_message=None, task_id=None, parent_session_id=None, **_):
+        if parent_session_id:
+            return
+        root, turn, chat = origin()
+        if turn:
+            requests.record((str(root), chat), task_id, turn, user_message)
+
+    async def handle(args, task_id=None, **_):
         try:
-            root = runtime_path(get_hermes_home())
-            turn = owner_turn(read_json(root / "setup.json"), get_session_env, ctx.profile_name)
+            root, turn, chat = origin()
             if not turn:
                 return json.dumps({"error": "This operation requires a verified WhatsApp owner DM with Hermes actor context."})
             if not active_install(entry, ctx.plugin_id):
@@ -102,7 +132,7 @@ def register(ctx):
             action = args.get("action")
             if action not in OWNER_ACTIONS:
                 return json.dumps({"error": "Unknown WhatsApp operation."})
-            if args.get("path"):
+            if action in {"send_media", "post_status"} and args.get("path"):
                 from agent.file_safety import raise_if_read_blocked
                 from agent.runtime_cwd import resolve_agent_cwd
                 from pathlib import Path
@@ -115,12 +145,35 @@ def register(ctx):
                 if not path.is_file() or path.is_relative_to(root.resolve()):
                     return json.dumps({"error": "Select a regular attachment outside the plugin's private data directory."})
                 args = {**args, "path": str(path)}
-            result = asyncio.run(request_worker(root, "owner", {"turn": turn, "action": action, "args": args}))
+            async def worker(verb, arguments):
+                return await request_worker(root, "owner", {"turn": turn, "action": verb, "args": arguments})
+
+            if action in READ_ACTIONS:
+                result = await worker(action, args)
+            else:
+                current, previous = requests.get((str(root), chat), task_id, turn)
+                if not current:
+                    raise ValueError("No authenticated owner request is available for this Hermes turn.")
+                retry = action == "retry_operation"
+                if retry:
+                    prepared = (await worker("operation_status", args))["operation"]
+                else:
+                    prepared = await worker("prepare", args)
+                await verify_request(ctx.llm, current, previous, prepared, retry=retry)
+                if prepared.get("all_contacts") and not retry:
+                    summary = ", ".join(f"{account}: {count}" for account, count in prepared["counts"].items())
+                    await asyncio.to_thread(ctx.post_message, f"WhatsApp · {prepared['action']} · synced contacts ({summary})")
+                if origin() != (root, turn, chat) or not active_install(entry, ctx.plugin_id):
+                    raise ValueError("The owner turn or plugin activation changed before execution.")
+                result = await worker("execute", {"operation_id": prepared["operation_id"], "retry": retry})
+                if prepared.get("all_contacts"):
+                    result["synced_contacts_per_account"] = prepared["counts"]
             return json.dumps(result, ensure_ascii=False)
         except (OSError, RuntimeError, ValueError) as error:
             return json.dumps({"error": str(error)})
 
-    ctx.register_tool("whatsapp_control", "whatsapp_control", SCHEMA, handle)
+    ctx.register_hook("pre_llm_call", record_request)
+    ctx.register_tool("whatsapp_control", "whatsapp_control", SCHEMA, handle, is_async=True)
     ctx.register_cli_command(
         "whatsapp-control", "Manage separately paired WhatsApp accounts",
         add_arguments, lambda args: run(ctx, entry, args),

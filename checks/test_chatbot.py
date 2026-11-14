@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 
 from chatbot import Chatbot
+from settings import policy_patch
 
 
 _PNG = b64decode(
@@ -18,6 +19,10 @@ _OPUS = b64decode(
     "T3B1c1RhZ3MMAAAATGF2ZjYzLjEuMTAyAQAAABwAAABlbmNvZGVyPUxhdmM2My4xLjEwMiBsaWJvcHVzT2dnUwAEeAwAAAAA"
     "AACE1o34AgAAAGAIrhsEAwMDA/j//vj//vj//vj//g=="
 )
+
+
+class AudioRejected(RuntimeError):
+    definitive_rejection = True
 
 
 class FakeLlm:
@@ -47,6 +52,7 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.active = True
         self.downloaded = []
         self.sent = []
+        self.voice_send_error = None
         self.model = FakeLlm()
         self.settings = {
             "shop": {"dm_mode": "allowlist", "dm_allowlist": ["62811"], "history_limit": 2},
@@ -61,12 +67,14 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
 
     async def transport(self, op, account, args):
         if op == "download_media":
-            kind = "image" if args["id"] == "image" else "voice"
+            kind = "image" if args["id"].startswith("image") else "voice"
             path = self.media_root / args["id"]
             path.write_bytes(_PNG if kind == "image" else _OPUS)
             self.downloaded.append(path)
             return {"path": str(path), "type": kind}
         self.assertIn(op, {"send_text", "send_media"})
+        if op == "send_media" and self.voice_send_error is not None:
+            raise self.voice_send_error
         content = Path(args["path"]).read_bytes() if op == "send_media" else args["text"]
         self.sent.append((op, account, args, content))
         return {"message_id": args["message_id"]}
@@ -93,6 +101,33 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
             await self.bot.handle_event(suppressed)
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(len(self.model.calls), 1)
+
+    async def test_known_lid_only_sender_matches_phone_policy_for_its_account(self):
+        await self.bot.handle_event(self.event("learn"))
+        await self.bot.handle_event(self.event("allowlisted-lid", sender_alt=None))
+        self.assertEqual(len(self.sent), 2)
+
+        self.settings["shop"].update(dm_mode="all", exclude_chats=["62811"])
+        await self.bot.handle_event(self.event("excluded-lid", sender_alt=None))
+        await self.bot.handle_event(self.event("eligible-other-account", sender_alt=None, account="personal"))
+        self.assertEqual([account for _, account, _, _ in self.sent], ["shop", "shop", "personal"])
+
+    async def test_excluded_phone_mapping_is_recorded_before_lid_only_delivery(self):
+        self.settings["shop"].update(dm_mode="all", exclude_chats=["62811"])
+        await self.bot.handle_event(self.event("excluded-anchor"))
+        await self.bot.handle_event(self.event("excluded-lid", sender_alt=None))
+        self.assertFalse(self.model.calls)
+
+    async def test_linking_verified_alias_preserves_known_request_and_recent_history(self):
+        self.settings["shop"]["dm_mode"] = "all"
+        await self.bot.handle_event(self.event("id", text="First message", sender_alt=None))
+        await self.bot.handle_event(self.event("id", text="First message"))
+        self.assertEqual(len(self.sent), 1)
+
+        await self.bot.handle_event(self.event("other", text="Next message"))
+        self.assertEqual(self.input_text()["prior_turns"], [
+            {"role": "user", "text": "First message"}, {"role": "assistant", "text": "Got it."},
+        ])
 
     async def test_group_uses_actual_mentions_and_supports_per_group_override(self):
         self.settings["shop"].update(group_mode="allowlist", group_allowlist=["101@g.us", "202@g.us"],
@@ -172,6 +207,17 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         await self.bot.handle_event(self.event("after-resume"))
         self.assertEqual(len(self.sent), 1)
 
+    async def test_active_pause_lookup_and_extension_use_resolved_chat_and_existing_expiry(self):
+        self.bot.pause("shop", "99411@lid", 60)
+        await self.bot.handle_event(self.event("register-alias"))
+        self.bot.pause("personal", "99510@lid", 120)
+        self.now += 20
+        self.assertEqual(self.bot.extend_pause("shop", "99411@lid", 15), 1075)
+        self.assertEqual(self.bot.active_pauses("shop"), {"62811@s.whatsapp.net": 1075})
+        self.assertEqual(self.bot.active_pauses("personal"), {"99510@lid": 1120})
+        self.now = 1075
+        self.assertEqual(self.bot.active_pauses("shop"), {})
+
     async def test_image_and_view_once_handling(self):
         self.settings["shop"]["image_enabled"] = True
         await self.bot.handle_event(self.event("view-once", media={"type": "image", "view_once": True}))
@@ -182,7 +228,20 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.downloaded[-1].exists())
         self.assertEqual(len(self.sent), 1)
 
-    async def test_voice_transcription_synthesis_and_text_fallback(self):
+    async def test_quoted_image_passes_current_question_or_reports_unavailable(self):
+        self.settings["shop"]["image_enabled"] = True
+        await self.bot.handle_event(self.event("image-quote", text="Berapa barang di foto?",
+                                               media={"type": "image", "quoted": True}))
+        self.assertEqual(self.input_text()["current_message"], "Berapa barang di foto?")
+        self.assertEqual(self.model.calls[-1]["input"][1]["data"], _PNG)
+        self.assertFalse(self.downloaded[-1].exists())
+        await self.bot.handle_event(self.event("image-missing", text="Ini apa?",
+                                               media={"type": "image", "quoted": True, "unavailable": True}))
+        self.assertEqual(len(self.downloaded), 1)
+        self.assertEqual(len(self.model.calls[-1]["input"]), 1)
+        self.assertIn("Do not infer", self.model.calls[-1]["instructions"])
+
+    def configure_voice(self):
         self.settings["shop"].update(
             reply_mode="match",
             stt_command=[sys.executable, "-c", "print('Tolong jawab pesan suara ini.')", "{input_path}"],
@@ -190,6 +249,9 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
                          f"from pathlib import Path; import sys; Path(sys.argv[2]).write_bytes({_OPUS!r})",
                          "{input_path}", "{output_path}"],
         )
+
+    async def test_voice_transcription_synthesis_and_text_fallback(self):
+        self.configure_voice()
         await self.bot.handle_event(self.event("voice", text="", media={"type": "voice"}))
         self.assertEqual(self.input_text()["current_message"], "Tolong jawab pesan suara ini.")
         op, _, data, content = self.sent[-1]
@@ -198,6 +260,29 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.settings["shop"]["tts_command"] = [str(self.directory / "missing-executable")]
         await self.bot.handle_event(self.event("voice-failure", text="", media={"type": "voice"}))
         self.assertEqual(self.sent[-1][0], "send_text")
+        self.assertEqual(list(self.media_root.iterdir()), [])
+
+    async def test_voice_enable_can_change_without_editing_local_commands(self):
+        self.configure_voice()
+        self.settings["shop"].update(policy_patch({"voice_enabled": False}))
+        await self.bot.handle_event(self.event("voice-disabled", text="", media={"type": "voice"}))
+        self.assertFalse(self.downloaded)
+        self.assertFalse(self.model.calls)
+        self.settings["shop"].update(policy_patch({"voice_enabled": True}))
+        await self.bot.handle_event(self.event("voice-enabled", text="", media={"type": "voice"}))
+        self.assertEqual(self.input_text()["current_message"], "Tolong jawab pesan suara ini.")
+        self.assertEqual(self.sent[-1][0], "send_media")
+
+    async def test_failed_voice_send_falls_back_only_when_definitively_rejected(self):
+        self.configure_voice()
+        self.voice_send_error = AudioRejected("Synthetic rejection")
+        await self.bot.handle_event(self.event("voice-rejected", text="", media={"type": "voice"}))
+        self.assertEqual([send[0] for send in self.sent], ["send_text"])
+        self.assertEqual(list(self.media_root.iterdir()), [])
+        self.voice_send_error = RuntimeError("Synthetic uncertain result")
+        with self.assertRaisesRegex(RuntimeError, "uncertain"):
+            await self.bot.handle_event(self.event("voice-timeout", text="", media={"type": "voice"}))
+        self.assertEqual([send[0] for send in self.sent], ["send_text"])
         self.assertEqual(list(self.media_root.iterdir()), [])
 
 

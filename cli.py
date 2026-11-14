@@ -23,6 +23,8 @@ def add_arguments(parser):
     commands.add_parser("serve", help="Start the service in this terminal")
     pair = commands.add_parser("pair", help="Pair one WhatsApp account using a local QR")
     pair.add_argument("account")
+    repair = commands.add_parser("repair", help="Refresh an unavailable pairing for the same account")
+    repair.add_argument("account")
     unlink = commands.add_parser("unlink", help="Remove one linked account from this plugin")
     unlink.add_argument("account")
     commands.add_parser("status", help="Show the service and account connection status")
@@ -114,8 +116,9 @@ def run(ctx, entry, args):
             if args.owner_chat and (not JID.fullmatch(args.owner_chat) or args.owner_chat.endswith("@g.us")):
                 raise ValueError("Owner chat must be a WhatsApp DM ID.")
             private_dir(root)
-            write_json(root / "setup.json", {
-                "owner": owner, "owner_chat": args.owner_chat, "command_account": command_account,
+            setup_file = root / "setup.json"
+            write_json(setup_file, {
+                **read_json(setup_file), "owner": owner, "owner_chat": args.owner_chat, "command_account": command_account,
             })
             show({"ready": True, "next": "hermes whatsapp-control serve"})
         elif args.action == "serve":
@@ -128,10 +131,10 @@ def run(ctx, entry, args):
             st = Path(entry).stat()
             generation = (st.st_dev, st.st_ino)
             run_service(root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation))
-        elif args.action == "pair":
+        elif args.action in {"pair", "repair"}:
             if not sys.stdout.isatty():
                 raise RuntimeError("Pairing requires a local interactive terminal for the QR.")
-            show(invoke(root, "pair", {"account": account_id(args.account)},
+            show(invoke(root, args.action, {"account": account_id(args.account)},
                         lambda event: print(event["terminal"], flush=True)))
         elif args.action == "unlink":
             show(invoke(root, "unlink", {"account": account_id(args.account)}))
@@ -143,8 +146,10 @@ def run(ctx, entry, args):
         elif args.action == "cleanup":
             cleanup(root, args.purge)
         elif args.action == "status" and not (socket_dir(root) / "rpc").exists():
-            show({"running": False, "accounts": {account: {"status": "offline"}
-                                                 for account in read_json(root / "accounts.json")}})
+            accounts = read_json(root / "accounts.json")
+            default = read_json(root / "setup.json").get("default_account")
+            show({"running": False, "default_account": default if default in accounts else None,
+                  "accounts": {account: {"status": "offline"} for account in accounts}})
         else:
             show(invoke(root, args.action))
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

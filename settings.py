@@ -15,7 +15,7 @@ POLICY_TYPES = {
     "dm_mode": str, "dm_allowlist": list, "group_mode": str, "group_allowlist": list,
     "require_mention": (bool, dict), "exclude_chats": list, "instructions": str,
     "history_limit": int, "handoff_seconds": int, "image_enabled": bool,
-    "stt_command": list, "tts_command": list, "reply_mode": str,
+    "voice_enabled": bool, "stt_command": list, "tts_command": list, "reply_mode": str,
 }
 
 

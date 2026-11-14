@@ -204,6 +204,16 @@ class Chatbot:
                 return matched[0]
         return chat
 
+    def _sender_identities(self, account, event):
+        candidates = _identities((event.get("sender"), event.get("sender_alt")))
+        for identity in tuple(candidates):
+            if identity.endswith("@lid"):
+                candidates.add(self._resolve_chat(account, identity))
+            elif identity.endswith("@s.whatsapp.net"):
+                rows = self._db.execute("SELECT lid FROM dm_aliases WHERE account = ? AND phone = ?", (account, identity))
+                candidates.update(lid for (lid,) in rows)
+        return candidates
+
     def _link_dm(self, event, chat):
         if not chat.endswith("@s.whatsapp.net"):
             return
@@ -211,12 +221,22 @@ class Chatbot:
         lids = _identities((event.get("chat"), event.get("sender"), event.get("sender_alt")))
         for lid in sorted(value for value in lids if value.endswith("@lid")):
             with self._db:
-                self._db.execute(
+                changed = self._db.execute(
                     """INSERT INTO dm_aliases VALUES (?, ?, ?)
                        ON CONFLICT(account, lid) DO UPDATE SET phone = excluded.phone
                        WHERE phone <> excluded.phone""",
                     (account, lid, chat),
+                ).rowcount
+                if not changed:
+                    continue
+                self._db.execute(
+                    """INSERT OR IGNORE INTO seen(account, chat, message, recorded)
+                       SELECT account, ?, message, recorded FROM seen WHERE account = ? AND chat = ?""",
+                    (chat, account, lid),
                 )
+                self._db.execute("DELETE FROM seen WHERE account = ? AND chat = ?", (account, lid))
+                self._db.execute("UPDATE history SET chat = ? WHERE account = ? AND chat = ?", (chat, account, lid))
+                self._trim_chat(account, chat, _limit(self._settings_for(account) or {}))
                 lid_until, lid_generation = self._pause_state(account, lid)
                 if lid_generation:
                     until, generation = self._pause_state(account, chat)
@@ -232,8 +252,19 @@ class Chatbot:
         until, _ = self._pause_state(account, self._resolve_chat(account, chat))
         return until if until > self._now() else 0
 
+    def active_pauses(self, account):
+        return dict(self._db.execute(
+            "SELECT chat, until FROM pauses WHERE account = ? AND until > ? ORDER BY chat",
+            (account, self._now()),
+        ))
+
     def pause(self, account, chat, seconds):
-        until = self._now() + max(0, float(seconds))
+        return self._set_pause(account, chat, self._now() + max(0, float(seconds)))
+
+    def extend_pause(self, account, chat, seconds):
+        return self._set_pause(account, chat, max(self._now(), self.paused_until(account, chat)) + seconds)
+
+    def _set_pause(self, account, chat, until):
         with self._db:
             self._db.execute(
                 """INSERT INTO pauses VALUES (?, ?, ?, 1)
@@ -268,14 +299,15 @@ class Chatbot:
         if event.get("event") != "message" or event.get("live") is not True or event.get("from_me"):
             return False
         chat = _jid(event["chat"])
-        sender = _identities((event.get("sender"), event.get("sender_alt")))
+        account = event["account"]
+        sender = self._sender_identities(account, event)
         if not sender:
             return False
         if (sender | {chat}) & _identities(settings.get("exclude_chats")):
             return False
         if self._db.execute("SELECT 1 FROM replies_sent WHERE message = ?", (event["id"],)).fetchone():
             return False
-        own = _identities(event.get("self_ids") or self._managed_identities(event["account"]))
+        own = _identities(event.get("self_ids") or self._managed_identities(account))
         if sender & (own | _identities(self._all_managed_identities())):
             return False
         chat_type = event.get("chat_type")
@@ -334,12 +366,15 @@ class Chatbot:
                 "INSERT INTO history(account, chat, role, text) VALUES (?, ?, ?, ?)",
                 ((account, chat, "user", inbound), (account, chat, "assistant", reply)),
             )
-            self._db.execute(
-                """DELETE FROM history WHERE seq IN (
-                       SELECT seq FROM history WHERE account = ? AND chat = ?
-                       ORDER BY seq DESC LIMIT -1 OFFSET ?
-                   )""", (account, chat, limit),
-            )
+            self._trim_chat(account, chat, limit)
+
+    def _trim_chat(self, account, chat, limit):
+        self._db.execute(
+            """DELETE FROM history WHERE seq IN (
+                   SELECT seq FROM history WHERE account = ? AND chat = ?
+                   ORDER BY seq DESC LIMIT -1 OFFSET ?
+               )""", (account, chat, limit),
+        )
 
     async def _get_media(self, event, settings, kind, chat, generation):
         path = None
@@ -394,11 +429,14 @@ class Chatbot:
         if not all(isinstance(event.get(key), str) and event[key] for key in ("account", "chat", "id")):
             return
         account = event["account"]
-        if not self._eligible(event, self._settings_for(account)):
+        settings = self._settings_for(account) or {}
+        if (self._is_active() and event.get("event") == "message" and event.get("live") is True
+                and not event.get("from_me") and event.get("chat_type") == "dm"
+                and settings.get("dm_mode") in {"all", "allowlist"}):
+            self._link_dm(event, _chat_key(event))
+        if not self._eligible(event, settings):
             return
         chat = self._resolve_chat(account, _chat_key(event))
-        if event.get("chat_type") == "dm":
-            self._link_dm(event, chat)
         stamp = event.get("timestamp") or self._now()
         lock = self._chat_locks.setdefault((account, chat), asyncio.Lock())
         async with lock:
@@ -428,8 +466,12 @@ class Chatbot:
         if self._media_root:
             try:
                 if kind == "image" and settings.get("image_enabled"):
+                    if media.get("unavailable"):
+                        raise ValueError("quoted image unavailable")
                     image = await self._get_media(event, settings, kind, chat, generation)
-                elif kind == "voice" and settings.get("stt_command"):
+                elif kind == "voice" and settings.get("voice_enabled", bool(settings.get("stt_command"))):
+                    if not settings.get("stt_command"):
+                        raise ValueError("no transcription command configured")
                     body = await self._get_media(event, settings, kind, chat, generation) or ""
             except (OSError, ValueError, RuntimeError, TimeoutError):
                 media_note = "The attachment could not be processed. Do not infer its contents. Ask for text or a resend if needed."
@@ -496,7 +538,12 @@ class Chatbot:
                     voice = await _voice_file(command, reply, Path(temp))
                 except (OSError, ValueError, TimeoutError):
                     voice = None
-                sent = await self._send(event, chat, generation, reply, voice)
+                try:
+                    sent = await self._send(event, chat, generation, reply, voice)
+                except RuntimeError as error:
+                    if voice is None or not getattr(error, "definitive_rejection", False):
+                        raise
+                    sent = await self._send(event, chat, generation, reply, None)
         else:
             sent = await self._send(event, chat, generation, reply, None)
         if sent:

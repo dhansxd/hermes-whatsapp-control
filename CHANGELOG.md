@@ -1,0 +1,13 @@
+# Changelog
+
+## 0.2.0 development candidate
+
+- Verify outbound actions and settings against the authenticated owner's current request. Freeze the selected accounts, recipients and attachment content before dispatch.
+- Distinguish accepted, rejected and unconfirmed results. Reuse the operation ID to retry definite failures without repeating accepted destinations. The worker can reconcile send receipts and some visible group changes.
+- Add a default sending account, same-account repair, recent message forwarding, and commands for viewing and extending chatbot pauses.
+- Match verified phone and LID aliases in guest policy. Add recent quoted images, an independent voice input toggle, text fallback for definitively rejected voice notes, and recovery of temporary media after a crash.
+- Protect migrated pairing data from being opened at a copied profile path. Add offline CI and upgrade coverage for existing receipts.
+
+## 0.1.0 development candidate
+
+- Add separate QR pairing per account, owner controls, Status, group administration, configurable chatbot replies and native Hermes plugin lifecycle commands.

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,9 @@ PLUGIN = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = PLUGIN
 SPEC.loader.exec_module(PLUGIN)
 from whatsapp_control_test.service import Service
+from whatsapp_control_test.owner_request import OwnerRequests, verify_request
+from whatsapp_control_test.runtime import BridgeError
+from whatsapp_control_test.settings import write_json
 
 
 class OwnerTest(unittest.TestCase):
@@ -37,6 +41,10 @@ class OwnerTest(unittest.TestCase):
         lid = "20404100@lid"
         self.assertEqual(self.check({"CHAT_ID": lid, "PROFILE": ""}, fixed_chat=lid), "test-message")
         self.assertEqual(self.check({"CHAT_ID": lid}, fixed_chat=self.sender), "")
+        lid_only = {"CHAT_ID": lid, "USER_ID": lid, "ACTOR_ID": lid}
+        self.assertEqual(self.check(lid_only), "")
+        self.assertEqual(self.check(lid_only, fixed_chat=lid), "test-message")
+        self.assertEqual(self.check({**lid_only, "USER_ID_ALT": "15550100199"}, fixed_chat=lid), "")
 
     def test_missing_untrusted_or_wrong_origin(self):
         for changes in (
@@ -53,32 +61,101 @@ class OwnerTest(unittest.TestCase):
 
 
 class ServiceTest(unittest.IsolatedAsyncioTestCase):
-    async def test_multi_account_send_retry_and_unlink(self):
+    async def test_multi_account_retry_keeps_scope_and_does_not_resend_success(self):
         with tempfile.TemporaryDirectory() as directory:
             service = Service(Path(directory), None, lambda: True)
             self.addCleanup(service.db.close)
             self.addCleanup(service.bot.close)
             calls = []
+            contacts = ["15550100101@s.whatsapp.net", "15550100102@s.whatsapp.net"]
+            reject = True
 
             async def call(op, account, args=None):
                 calls.append((op, account, args))
                 if op == "contacts":
-                    return [{"id": "15550100101@s.whatsapp.net"}, {"id": "15550100102@s.whatsapp.net"}]
+                    return [{"id": chat} for chat in contacts]
                 if op == "logout":
                     return {"unlink_requested": True, "remote_unlink_confirmed": False}
-                return {"message_id": f"message-{len(calls)}"}
+                if op == "send_text":
+                    if reject and account == "second" and args["chat"] == contacts[0]:
+                        raise BridgeError("Denied", "rejected", 403)
+                    return {"message_id": args["message_id"], "status": "accepted"}
+                return {}
 
             service.bridge.call = call
             service.accounts = {"first": {}, "second": {}}
             service.ready = {name: {"status": "connected"} for name in service.accounts}
-            args = {"accounts": ["*"], "chats": ["*"], "text": "Synthetic message", "idempotency_key": "run-1"}
-            first = await service.owner("turn-1", "send_text", args)
-            self.assertEqual(list(first), ["first", "second"])
+            args = {"action": "send_text", "accounts": ["*"], "chats": ["*"], "text": "Synthetic message"}
+            plan = await service.owner("turn-1", "prepare", args)
+            self.assertEqual(plan["counts"], {"first": 2, "second": 2})
+            self.assertFalse(any(op == "send_text" for op, _, _ in calls))
+            operation = {"operation_id": plan["operation_id"]}
+            with self.assertRaises(ValueError):
+                await service.owner("other-turn", "execute", operation)
+            with self.assertRaises(ValueError):
+                await service.owner("other-turn", "execute", {**operation, "retry": True})
+            first = await service.owner("turn-1", "execute", operation)
+            self.assertEqual([row["state"] for row in first["results"]], ["done", "done", "rejected", "done"])
             self.assertEqual(len([op for op, _, _ in calls if op == "send_text"]), 4)
-            self.assertEqual(await service.owner("turn-1", "send_text", args), first)
+            await service.owner("turn-1", "execute", operation)
             self.assertEqual(len([op for op, _, _ in calls if op == "send_text"]), 4)
+            contacts.append("15550100103@s.whatsapp.net")
+            reject = False
+            retry = await service.owner("turn-2", "execute", {**operation, "retry": True})
+            self.assertEqual([row["state"] for row in retry["results"]], ["done"] * 4)
+            self.assertEqual(len([op for op, _, _ in calls if op == "send_text"]), 5)
+            self.assertEqual(calls[-1][1], "second")
+            self.assertEqual(calls[-1][2]["chat"], contacts[0])
             result = await service.unlink("first")
             self.assertTrue(result["unlink_requested"])
             self.assertFalse(result["remote_unlinked"])
             self.assertEqual(list(service.accounts), ["second"])
             self.assertEqual(service.db.execute("SELECT DISTINCT account FROM operations").fetchall(), [("second",)])
+
+    async def test_default_and_pause_operations_do_not_repeat_on_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_json(root / "setup.json", {"owner": "15550100100"})
+            service = Service(root, None, lambda: True)
+            self.addCleanup(service.ledger.close)
+            self.addCleanup(service.bot.close)
+            service.accounts = {"shop": {}, "personal": {}}
+
+            async def apply(args, turn):
+                proposal = await service.owner(turn, "prepare", args)
+                ref = {"operation_id": proposal["operation_id"]}
+                await service.owner(turn, "execute", ref)
+                return ref
+
+            await apply({"action": "set_default", "accounts": ["shop"]}, "default")
+            self.assertEqual(service.targets({}), ["shop"])
+            chat = "15550100111@s.whatsapp.net"
+            await apply({"action": "pause", "chat": chat, "seconds": 60}, "pause")
+            first = (await service.owner("lookup", "pauses", {"chat": chat}))["shop"]["paused_until"]
+            ref = await apply({"action": "extend_pause", "chat": chat, "seconds": 60}, "extend")
+            await service.owner("retry", "execute", {**ref, "retry": True})
+            self.assertEqual((await service.owner("lookup", "pauses", {}))["shop"][chat], first + 60)
+
+    async def test_verified_hook_text_and_exact_prepared_targets(self):
+        origin = OwnerRequests()
+        origin.record("profile/chat", "task-1", "first", "Tolong kirim brosur ke tim A")
+        origin.record("profile/chat", "task-2", "second", "Pakai nomor toko ya")
+        self.assertEqual(origin.get("profile/chat", "fake-task", "second"), (None, []))
+        self.assertEqual(origin.get("other-profile/chat", "task-2", "second"), (None, []))
+        current, previous = origin.get("profile/chat", "task-2", "second")
+        seen = []
+
+        async def complete(**kwargs):
+            seen.append(kwargs)
+            return SimpleNamespace(parsed={"allow": False, "reason": "Tujuan berbeda"})
+
+        proposal = {"action": "send_media", "accounts": {"shop": [{"chat": "15550100199@s.whatsapp.net"}]}}
+        with self.assertRaisesRegex(ValueError, "Tujuan berbeda"):
+            await verify_request(SimpleNamespace(acomplete_structured=complete), current, previous, proposal)
+        import json
+
+        payload = json.loads(seen[0]["input"][0]["text"])
+        self.assertEqual(payload["current_owner_request"], "Pakai nomor toko ya")
+        self.assertEqual(payload["earlier_owner_requests"], ["Tolong kirim brosur ke tim A"])
+        self.assertEqual(payload["operation"], proposal)
+        self.assertNotIn("tools", seen[0])

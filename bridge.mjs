@@ -1,5 +1,6 @@
-import { createDecipheriv, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { chmod, createWriteStream, lstat, mkdir, readdir, rm, rmSync, unlink } from 'node:fs';
+import { createDecipheriv, createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { chmod, constants, createWriteStream, lstat, mkdir, readdirSync, realpath, rmSync, unlink } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -28,11 +29,10 @@ const createDirectory = promisify(mkdir);
 const fileInfo = promisify(lstat);
 const setMode = promisify(chmod);
 const removeFile = promisify(unlink);
-const listFiles = promisify(readdir);
-const removeTree = promisify(rm);
 const mediaDir = path.join(dataDir, 'media');
 const scratchDir = path.join(dataDir, 'scratch');
 const downloadedFilename = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.(jpg|png|webp|ogg|bin)$/;
+const speechDirectory = /^speech-[a-z0-9_]{8}$/;
 await createDirectory(dataDir, { recursive: true, mode: 0o700 });
 await createDirectory(mediaDir, { mode: 0o700 }).catch((error) => {
   if (error.code !== 'EEXIST') throw error;
@@ -41,13 +41,6 @@ for (const directory of [dataDir, mediaDir]) {
   if (!(await fileInfo(directory)).isDirectory()) throw new Error('Expected a private runtime directory');
   await setMode(directory, 0o700);
 }
-for (const filename of await listFiles(mediaDir)) {
-  if (downloadedFilename.test(filename)) await removeFile(path.join(mediaDir, filename));
-}
-// The controller owns a per-profile lock. Reclaim only the plugin's scratch directory.
-await removeTree(scratchDir, { recursive: true, force: true });
-await createDirectory(scratchDir, { mode: 0o700 });
-process.env.TMPDIR = scratchDir;
 const databasePath = path.join(dataDir, 'transport.sqlite3');
 const existingDatabase = await fileInfo(databasePath).catch((error) => {
   if (error.code !== 'ENOENT') throw error;
@@ -72,7 +65,27 @@ db.exec(`
     value TEXT NOT NULL,
     PRIMARY KEY (account, id)
   );
+  CREATE TABLE IF NOT EXISTS runtime_identity (
+    id INTEGER PRIMARY KEY CHECK (id = 1), root_hash TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS outgoing (
+    account TEXT NOT NULL,
+    id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    rejection_status INTEGER,
+    PRIMARY KEY (account, id)
+  );
 `);
+const rootHash = createHash('sha256').update(await promisify(realpath)(dataDir)).digest('hex');
+const currentRoot = db.prepare('SELECT root_hash FROM runtime_identity WHERE id = 1').get()?.root_hash;
+const hasCredentials = Boolean(db.prepare("SELECT 1 FROM auth WHERE kind = 'creds' LIMIT 1").get());
+const copiedProfile = Boolean(hasCredentials && currentRoot && currentRoot !== rootHash);
+if (!copiedProfile) {
+  db.prepare('INSERT OR REPLACE INTO runtime_identity VALUES (1, ?)').run(rootHash);
+  cleanScratch();
+  await createDirectory(scratchDir, { mode: 0o700 });
+  process.env.TMPDIR = scratchDir;
+}
 const getKey = db.prepare('SELECT value FROM auth WHERE account = ? AND kind = ? AND id = ?');
 const putKey = db.prepare(`
   INSERT INTO auth VALUES (?, ?, ?, ?)
@@ -87,16 +100,29 @@ const putContact = db.prepare(`
   ON CONFLICT (account, id) DO UPDATE SET value = excluded.value
 `);
 const dropContacts = db.prepare('DELETE FROM contacts WHERE account = ?');
+const getOutgoing = db.prepare('SELECT status, rejection_status FROM outgoing WHERE account = ? AND id = ?');
+const startOutgoing = db.prepare("INSERT OR REPLACE INTO outgoing VALUES (?, ?, 'unknown', NULL)");
+const updateOutgoing = db.prepare('UPDATE outgoing SET status = ?, rejection_status = ? WHERE account = ? AND id = ?');
+const dropOutgoing = db.prepare('DELETE FROM outgoing WHERE account = ?');
 const sockets = new Map();
 const logger = pino({ level: 'silent' });
 const maxMediaBytes = 15 * 1024 * 1024;
-const maxRecentMedia = 100;
-const mediaMaxAgeMs = 10 * 60 * 1000;
+const maxRecentMessages = 200;
+const messageMaxAgeMs = 10 * 60 * 1000;
 const historyTypes = proto.HistorySync.HistorySyncType;
 const contactHistory = new Set([
   historyTypes.INITIAL_BOOTSTRAP, historyTypes.RECENT, historyTypes.NON_BLOCKING_DATA,
 ]);
 let shuttingDown = false;
+
+function cleanScratch() {
+  for (const filename of readdirSync(mediaDir)) {
+    if (downloadedFilename.test(filename) || speechDirectory.test(filename)) {
+      rmSync(path.join(mediaDir, filename), { recursive: speechDirectory.test(filename), force: true });
+    }
+  }
+  rmSync(scratchDir, { recursive: true, force: true });
+}
 
 function transaction(write) {
   db.exec('BEGIN IMMEDIATE');
@@ -113,8 +139,25 @@ function decode(row) {
   return row ? JSON.parse(row.value, BufferJSON.reviver) : undefined;
 }
 
-function authState(account, isCurrent) {
-  const creds = decode(getKey.get(account, 'creds', 'current')) ?? initAuthCreds();
+function readKey(entry, type, id) {
+  const row = entry.stagedAuth
+    ? entry.stagedAuth.get(JSON.stringify([type, id]))
+    : getKey.get(entry.account, type, id);
+  return decode(row);
+}
+
+function saveKey(entry, type, id, value) {
+  const encoded = value == null ? null : JSON.stringify(value, BufferJSON.replacer);
+  if (entry.stagedAuth) {
+    const key = JSON.stringify([type, id]);
+    if (encoded == null) entry.stagedAuth.delete(key);
+    else entry.stagedAuth.set(key, { value: encoded });
+  } else if (encoded == null) dropKey.run(entry.account, type, id);
+  else putKey.run(entry.account, type, id, encoded);
+}
+
+function authState(entry, isCurrent) {
+  const creds = readKey(entry, 'creds', 'current') ?? initAuthCreds();
   return {
     creds,
     keys: {
@@ -122,7 +165,7 @@ function authState(account, isCurrent) {
         const result = Object.create(null);
         if (!isCurrent()) return result;
         for (const id of ids) {
-          let value = decode(getKey.get(account, type, id));
+          let value = readKey(entry, type, id);
           if (value && type === 'app-state-sync-key') {
             value = proto.Message.AppStateSyncKeyData.fromObject(value);
           }
@@ -135,8 +178,7 @@ function authState(account, isCurrent) {
         transaction(() => {
           for (const [type, values] of Object.entries(data)) {
             for (const [id, value] of Object.entries(values)) {
-              if (value == null) dropKey.run(account, type, id);
-              else putKey.run(account, type, id, JSON.stringify(value, BufferJSON.replacer));
+              saveKey(entry, type, id, value);
             }
           }
         });
@@ -177,6 +219,10 @@ function identity(user) {
     phone: normalized(user.phoneNumber, id.endsWith('@s.whatsapp.net') ? id : ''),
     name: typeof user.name === 'string' ? user.name : '',
   };
+}
+
+function identityIds(...values) {
+  return new Set(values.flatMap((value) => [value?.id, value?.lid, value?.phone]).filter(Boolean));
 }
 
 function output(value) {
@@ -220,6 +266,16 @@ function closeEntry(entry, error) {
   if (socket) void socket.end(undefined).catch(() => {});
 }
 
+function rejectPairing(entry, socket, error) {
+  entry.loggingOut = true;
+  // Only the newly scanned device is revoked. The previous login remains intact.
+  void socket.logout().catch(() => {}).finally(() => {
+    if (sockets.get(entry.account) !== entry) return;
+    publishStatus(entry, 'disconnected', error.code);
+    closeEntry(entry, error);
+  });
+}
+
 function updateContacts(account, changes, confirmed = false) {
   if (!changes?.length) return;
   transaction(() => {
@@ -243,43 +299,95 @@ function chatContent(message) {
   let content = message;
   // Normal disappearing messages still have live chat content. Other wrappers
   // include quoted, edited, view-once, and Status data, which are separate events.
-  for (let level = 0; level < 5 && content?.ephemeralMessage; level++) {
-    content = content.ephemeralMessage.message;
+  for (let level = 0; level < 5; level++) {
+    const nested = content?.ephemeralMessage?.message ?? content?.documentWithCaptionMessage?.message;
+    if (!nested) break;
+    content = nested;
   }
   return content;
 }
 
-function handleMessages(entry, { messages, type, requestId }) {
+function supportedContent(content) {
+  if (!content || content.viewOnceMessage || content.viewOnceMessageV2 || content.viewOnceMessageV2Extension
+      || content.imageMessage?.viewOnce || content.audioMessage?.viewOnce || content.videoMessage?.viewOnce) return null;
+  if (typeof content.conversation === 'string') return { type: 'text', message: { conversation: content.conversation } };
+  for (const [field, type] of Object.entries({
+    extendedTextMessage: 'text', imageMessage: 'image', videoMessage: 'video', audioMessage: 'audio', documentMessage: 'document',
+  })) {
+    if (content[field]) return { type, message: { [field]: content[field] } };
+  }
+  return null;
+}
+
+function messageKey(chat, id) {
+  return JSON.stringify([chat, id]);
+}
+
+function storedMessage(entry, chat, id) {
+  const key = messageKey(chat, id);
+  const cached = entry.recentMessages.get(key);
+  if (!cached || Date.now() - cached.storedAt <= messageMaxAgeMs) return cached;
+  entry.recentMessages.delete(key);
+}
+
+function contactAlias(account, sender) {
+  if (!sender || sender.endsWith('@g.us')) return '';
+  const contact = decode(getContact.get(account, sender));
+  return sender.endsWith('@lid') ? contact?.phone || '' : contact?.lid || '';
+}
+
+function rememberMessage(entry, chat, id, message) {
+  const key = messageKey(chat, id);
+  entry.recentMessages.delete(key);
+  entry.recentMessages.set(key, { ...message, storedAt: Date.now() });
+  if (entry.recentMessages.size > maxRecentMessages) entry.recentMessages.delete(entry.recentMessages.keys().next().value);
+}
+
+function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) {
   for (const message of messages) {
     const key = message.key;
     const chat = normalized(key?.remoteJid);
     const isGroup = chat.endsWith('@g.us');
-    if (!key?.id || (!isGroup && !chat.endsWith('@lid') && !chat.endsWith('@s.whatsapp.net'))) continue;
+    if (!key?.id || key.isViewOnce || (!isGroup && !chat.endsWith('@lid') && !chat.endsWith('@s.whatsapp.net'))) continue;
     const content = chatContent(message.message);
-    if (!content || content.viewOnceMessage || content.viewOnceMessageV2 || content.viewOnceMessageV2Extension) continue;
+    const supported = supportedContent(content);
+    if (!supported) continue;
     const image = content.imageMessage;
     const audio = content.audioMessage;
-    if (image?.viewOnce || audio?.viewOnce) continue;
-    const media = image ? { type: 'image', mime: image.mimetype || 'image/jpeg', view_once: false }
+    let media = image ? { type: 'image', mime: image.mimetype || 'image/jpeg', view_once: false }
       : audio?.ptt ? { type: 'voice', mime: audio.mimetype || 'audio/ogg', view_once: false }
         : null;
     const text = content.conversation ?? content.extendedTextMessage?.text ?? image?.caption ?? '';
-    if (!text && !media) continue;
     const sender = normalized(isGroup ? key.participant : key.remoteJid);
-    const senderAlt = normalized(isGroup ? key.participantAlt : key.remoteJidAlt);
+    const senderAlt = normalized(isGroup ? key.participantAlt : key.remoteJidAlt) || contactAlias(entry.account, sender);
     const context = content.extendedTextMessage?.contextInfo ?? image?.contextInfo ?? audio?.contextInfo;
     const live = type === 'notify' && !requestId;
-    if (media && live && !key.fromMe) {
-      const mediaKey = JSON.stringify([chat, key.id]);
-      entry.recentMedia.set(mediaKey, { attachment: image ?? audio, media, storedAt: Date.now() });
-      if (entry.recentMedia.size > maxRecentMedia) entry.recentMedia.delete(entry.recentMedia.keys().next().value);
+    const timestamp = Number(message.messageTimestamp ?? 0);
+    let attachment = image ?? audio;
+    if (!media && context?.quotedMessage?.imageMessage && !context.quotedMessage.imageMessage.viewOnce) {
+      // A quoted preview is sender-supplied data. Use only a previously received original.
+      const reference = context.stanzaId && context.stanzaId !== key.id
+        && (!context.remoteJid || normalized(context.remoteJid) === chat)
+        ? storedMessage(entry, chat, context.stanzaId)
+        : undefined;
+      attachment = reference?.message?.imageMessage;
+      media = { type: 'image', quoted: true, unavailable: !attachment };
+      if (attachment) media.mime = attachment.mimetype || 'image/jpeg';
     }
+    if (live || cacheOwn) {
+      rememberMessage(entry, chat, key.id, {
+        ...supported, chat, id: key.id, timestamp, from_me: Boolean(key.fromMe),
+        text: String(text || content.videoMessage?.caption || content.documentMessage?.caption || '').slice(0, 500),
+        media, attachment,
+      });
+    }
+    if (!text && !media) continue;
     output({
       event: 'message', account: entry.account, chat, id: key.id,
       sender, sender_alt: senderAlt, text, mentions: (context?.mentionedJid ?? []).map((id) => normalized(id)),
       is_group: isGroup, chat_type: isGroup ? 'group' : 'dm', from_me: Boolean(key.fromMe), live, media,
       self_ids: [entry.identity?.id, entry.identity?.lid, entry.identity?.phone].filter(Boolean),
-      timestamp: Number(message.messageTimestamp ?? 0),
+      timestamp,
     });
   }
 }
@@ -287,7 +395,7 @@ function handleMessages(entry, { messages, type, requestId }) {
 function openSocket(entry) {
   const generation = Symbol();
   entry.authGeneration = generation;
-  const auth = authState(entry.account, () => {
+  const auth = authState(entry, () => {
     return sockets.get(entry.account) === entry && entry.authGeneration === generation;
   });
   const socket = makeWASocket({
@@ -300,25 +408,32 @@ function openSocket(entry) {
     getMessage: async () => undefined,
   });
   entry.socket = socket;
+  socket.ws.on('CB:ack,class:message', ({ attrs }) => {
+    if (!boundSocket(entry, socket) || entry.stagedAuth || !attrs?.id) return;
+    const reply = getOutgoing.get(entry.account, attrs.id);
+    if (reply?.status !== 'unknown') return;
+    const rejected = attrs.error !== undefined;
+    updateOutgoing.run(rejected ? 'rejected' : 'accepted', rejected ? Number(attrs.error) || null : null, entry.account, attrs.id);
+  });
   socket.ev.on('creds.update', () => {
     if (!boundSocket(entry, socket)) return;
-    putKey.run(entry.account, 'creds', 'current', JSON.stringify(auth.creds, BufferJSON.replacer));
+    saveKey(entry, 'creds', 'current', auth.creds);
   });
   socket.ev.on('lid-mapping.update', ({ lid, pn }) => {
-    if (!boundSocket(entry, socket)) return;
+    if (!boundSocket(entry, socket) || entry.stagedAuth) return;
     updateContacts(entry.account, [{ id: lid, phoneNumber: pn }, { id: pn, lid }]);
   });
   socket.ev.on('contacts.upsert', (contacts) => {
-    if (boundSocket(entry, socket)) updateContacts(entry.account, contacts, true);
+    if (boundSocket(entry, socket) && !entry.stagedAuth) updateContacts(entry.account, contacts, true);
   });
   socket.ev.on('contacts.update', (contacts) => {
-    if (boundSocket(entry, socket)) updateContacts(entry.account, contacts);
+    if (boundSocket(entry, socket) && !entry.stagedAuth) updateContacts(entry.account, contacts);
   });
   socket.ev.on('messaging-history.set', ({ contacts }) => {
-    if (boundSocket(entry, socket)) updateContacts(entry.account, contacts?.filter((contact) => contact.name));
+    if (boundSocket(entry, socket) && !entry.stagedAuth) updateContacts(entry.account, contacts?.filter((contact) => contact.name));
   });
   socket.ev.on('messages.upsert', (data) => {
-    if (boundSocket(entry, socket)) handleMessages(entry, data);
+    if (boundSocket(entry, socket) && !entry.stagedAuth) handleMessages(entry, data);
   });
   socket.ev.on('connection.update', ({ connection, qr, lastDisconnect }) => {
     if (!boundSocket(entry, socket)) return;
@@ -327,12 +442,36 @@ function openSocket(entry) {
       qrcode.generate(qr, { small: true }, (terminal) => output({ event: 'qr', account: entry.account, terminal }));
     }
     if (connection === 'open') {
-      entry.identity = identity(socket.user ?? auth.creds.me);
-      if (!entry.identity?.id) {
+      const connected = identity(socket.user ?? auth.creds.me);
+      if (!connected?.id) {
         publishStatus(entry, 'disconnected', 'identity_unavailable');
         closeEntry(entry, connectionError('WhatsApp did not provide the paired account identity', 'identity_unavailable'));
         return;
       }
+      if (entry.stagedAuth) {
+        const differentPhone = connected.phone && entry.expectedPhone && connected.phone !== entry.expectedPhone;
+        if (differentPhone || (entry.expectedIds && ![...identityIds(connected)].some((id) => entry.expectedIds.has(id)))) {
+          rejectPairing(entry, socket, connectionError(
+            'Scanned WhatsApp identity does not match this account label. Check Linked Devices on the scanned phone.', 'identity_mismatch',
+          ));
+          return;
+        }
+        try {
+          saveKey(entry, 'creds', 'current', auth.creds);
+          transaction(() => {
+            dropAuth.run(entry.account);
+            for (const [key, row] of entry.stagedAuth) {
+              const [type, id] = JSON.parse(key);
+              putKey.run(entry.account, type, id, row.value);
+            }
+          });
+          entry.stagedAuth = null;
+        } catch {
+          rejectPairing(entry, socket, connectionError('Could not persist the new session', 'connection_failed'));
+          return;
+        }
+      }
+      entry.identity = connected;
       entry.pairing = false;
       entry.failures = 0;
       publishStatus(entry, 'connected');
@@ -368,7 +507,7 @@ function openSocket(entry) {
   });
 }
 
-async function connect(account, pairing = false) {
+async function connect(account, pairing = false, expectedIds = null, expectedPhone = null) {
   const current = sockets.get(account);
   if (current?.status === 'connected') return accountStatus(current);
   if (current) return current.ready ?? accountStatus(current);
@@ -376,7 +515,8 @@ async function connect(account, pairing = false) {
   if (!pairing && !saved?.me?.id) throw connectionError('Pair this account before connecting', 'unpaired');
   const entry = {
     account, status: 'connecting', identity: identity(saved?.me), pairing,
-    recentMedia: new Map(), socket: null, failures: 0,
+    recentMessages: new Map(), socket: null, failures: 0,
+    stagedAuth: pairing ? new Map() : null, expectedIds, expectedPhone,
   };
   sockets.set(account, entry);
   const ready = new Promise((resolve, reject) => { entry.pending = { resolve, reject }; });
@@ -395,7 +535,8 @@ async function connect(account, pairing = false) {
 
 async function localMedia(args) {
   if (typeof args.path !== 'string' || !path.isAbsolute(args.path)) throw new Error('Expected an absolute attachment path');
-  if (!(await fileInfo(args.path)).isFile()) throw new Error('Expected a regular attachment file');
+  const info = await fileInfo(args.path).catch(() => null);
+  if (!info?.isFile()) throw new Error('Expected a regular attachment file');
   const source = { url: args.path };
   const mime = typeof args.mime === 'string' ? args.mime : undefined;
   const caption = typeof args.caption === 'string' ? args.caption : undefined;
@@ -409,6 +550,31 @@ async function localMedia(args) {
     case 'document':
       return { document: source, mimetype: mime || 'application/octet-stream', fileName: path.basename(args.filename || args.path), caption };
     default: throw new Error('Unsupported media type');
+  }
+}
+
+async function sendFile(entry, chat, args, options) {
+  const { expected_sha256: expected } = args;
+  if (expected === undefined) return send(entry, chat, await localMedia(args), args.message_id, options);
+  if (typeof expected !== 'string' || !/^[a-f0-9]{64}$/.test(expected)) throw new Error('Invalid attachment digest');
+  if (typeof args.path !== 'string' || !path.isAbsolute(args.path)) throw new Error('Expected an absolute attachment path');
+  const snapshot = path.join(scratchDir, `send-${randomUUID()}`);
+  const handle = await open(args.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null);
+  if (!handle) throw new Error('Expected a regular attachment file');
+  try {
+    if (!(await handle.stat()).isFile()) throw new Error('Expected a regular attachment file');
+    const hash = createHash('sha256');
+    const measure = new Transform({ transform(chunk, _encoding, done) { hash.update(chunk); done(null, chunk); } });
+    await pipeline(handle.createReadStream(), measure, createWriteStream(snapshot, { flags: 'wx', mode: 0o600 }));
+    if (hash.digest('hex') !== expected) throw new Error('The attachment changed after the owner selected it');
+    const content = await localMedia({ ...args, path: snapshot, filename: path.basename(args.path) });
+    return await send(entry, chat, content, args.message_id, options);
+  } finally {
+    try {
+      await handle.close();
+    } finally {
+      await removeFile(snapshot).catch(() => {});
+    }
   }
 }
 
@@ -439,9 +605,8 @@ function groupSummary(group) {
 }
 
 async function download(entry, { chat, id }) {
-  const key = JSON.stringify([jid(chat), textArgument(id, 'a message ID')]);
-  const cached = entry.recentMedia.get(key);
-  if (!cached || Date.now() - cached.storedAt > mediaMaxAgeMs) throw new Error('Incoming media is not available');
+  const cached = storedMessage(entry, jid(chat), textArgument(id, 'a message ID'));
+  if (!cached?.media || !cached.attachment) throw new Error('Incoming media is not available');
   const { media, attachment } = cached;
   // Only fetch from the WhatsApp CDN. Message senders provide attachment metadata.
   let mediaUrl;
@@ -518,30 +683,78 @@ async function download(entry, { chat, id }) {
   }
 }
 
+function wireId(messageId) {
+  if (typeof messageId !== 'string' || !/^[A-Za-z0-9_-]{8,80}$/.test(messageId)) throw new Error('Invalid message ID');
+  return messageId;
+}
+
+function rejection(status) {
+  const detail = Number.isInteger(status) ? ` (${status})` : '';
+  return Object.assign(connectionError(`WhatsApp explicitly rejected the operation${detail}`, 'rejected'), { status });
+}
+
+function sendResult(account, id) {
+  const receipt = getOutgoing.get(account, id);
+  return { message_id: id, status: receipt?.status ?? 'unknown',
+    ...(receipt?.rejection_status == null ? {} : { rejection_status: receipt.rejection_status }) };
+}
+
 async function send(entry, chat, content, messageId, options = {}) {
-  if (messageId != null && (typeof messageId !== 'string' || !/^[A-Za-z0-9_-]{8,80}$/.test(messageId))) {
-    throw new Error('Invalid message ID');
-  }
+  const id = messageId == null ? `3EB0${randomUUID().replaceAll('-', '').slice(0, 18).toUpperCase()}` : wireId(messageId);
   if (requireSocket(entry.account) !== entry) throw connectionError('WhatsApp connection changed', 'offline');
-  if (messageId) options = { ...options, messageId };
+  const socket = entry.socket;
+  const previous = getOutgoing.get(entry.account, id);
+  if (previous?.status === 'accepted') return sendResult(entry.account, id);
+  if (previous?.status === 'unknown') throw connectionError('The previous send did not return a receipt', 'unknown');
+  startOutgoing.run(entry.account, id);
+  let notified;
+  const ack = new Promise((resolve) => { notified = resolve; });
+  const onAck = ({ attrs }) => { if (attrs?.id === id) notified(); };
+  socket.ws.on('CB:ack,class:message', onAck);
+  let deadline;
   let sent;
   try {
-    sent = await entry.socket.sendMessage(chat, content, options);
+    sent = await socket.sendMessage(chat, content, { ...options, messageId: id });
   } catch (error) {
-    const status = Number(error.output?.statusCode);
-    if ([400, 401, 403, 404, 405, 413, 415, 429].includes(status)) throw error;
-    throw connectionError('WhatsApp did not confirm the send result', 'unknown');
+    // This error comes from Baileys' upload stage, before the message is relayed.
+    if (error.output?.statusCode === 500 && error.message === 'Media upload failed on all hosts'
+        && sendResult(entry.account, id).status === 'unknown') {
+      updateOutgoing.run('rejected', null, entry.account, id);
+    }
   }
-  if (!sent?.key?.id) throw connectionError('WhatsApp did not return a message ID', 'unknown');
-  return { message_id: sent.key.id };
+  try {
+    if (sendResult(entry.account, id).status === 'unknown' && boundSocket(entry, socket)) {
+      const wait = new Promise((resolve) => { deadline = setTimeout(resolve, 12_000); });
+      await Promise.race([ack, wait]);
+    }
+  } finally {
+    clearTimeout(deadline);
+    socket.ws.off('CB:ack,class:message', onAck);
+  }
+  const result = sendResult(entry.account, id);
+  if (result.status === 'rejected') throw rejection(result.rejection_status);
+  if (result.status === 'unknown') throw connectionError('WhatsApp did not return a matching server receipt', 'unknown');
+  if (sent && !storedMessage(entry, chat, id)) handleMessages(entry, { messages: [sent], type: 'append' }, true);
+  return result;
 }
 
 async function execute({ op, account, args = {} }) {
+  if (copiedProfile) throw connectionError('This WhatsApp data was copied from another profile. Use the original profile or purge these copied sessions and pair again.', 'profile_mismatch');
   if (op === 'ping') return { ready: true };
   if (typeof account !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(account)) {
     throw new Error('Invalid account identifier');
   }
   if (op === 'pair' || op === 'connect') return connect(account, op === 'pair');
+  if (op === 'repair') {
+    const current = sockets.get(account);
+    if (current?.status === 'connected') throw new Error('Disconnect the current WhatsApp device before pairing again');
+    const saved = identity(decode(getKey.get(account, 'creds', 'current'))?.me);
+    const expectedIds = identityIds(saved, args.identity);
+    if (!expectedIds.size) throw new Error('Unable to verify the original WhatsApp identity');
+    if (current) closeEntry(current, connectionError('WhatsApp connection replaced by pairing', 'offline'));
+    return connect(account, true, expectedIds, saved?.phone || args.identity?.phone);
+  }
+  if (op === 'send_result') return sendResult(account, wireId(args.message_id));
   if (op === 'status') {
     const entry = sockets.get(account);
     if (entry) return accountStatus(entry);
@@ -555,7 +768,7 @@ async function execute({ op, account, args = {} }) {
   }
   if (op === 'remove_account') {
     if (sockets.has(account)) throw new Error('Disconnect this account before removing local data');
-    transaction(() => { dropAuth.run(account); dropContacts.run(account); });
+    transaction(() => { dropAuth.run(account); dropContacts.run(account); dropOutgoing.run(account); });
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     return { removed: true };
   }
@@ -596,16 +809,36 @@ async function execute({ op, account, args = {} }) {
     case 'send_text':
       return send(entry, jid(args.chat), { text: textArgument(args.text, 'message text') }, args.message_id);
     case 'send_media':
-      return send(entry, jid(args.chat), await localMedia(args), args.message_id);
+      return sendFile(entry, jid(args.chat), args);
+    case 'recent_messages': {
+      const chat = jid(args.chat);
+      const summary = ({ id, type, timestamp, text, from_me }) => ({ id, type, timestamp, text, from_me });
+      if (args.message_id !== undefined) {
+        const message = storedMessage(entry, chat, textArgument(args.message_id, 'a message ID'));
+        return message ? [summary(message)] : [];
+      }
+      const limit = args.limit ?? 10;
+      if (!Number.isInteger(limit) || limit < 1 || limit > 30) throw new Error('Message list limit must be between 1 and 30');
+      return [...entry.recentMessages.values()].reverse()
+        .filter((item) => item.chat === chat && Date.now() - item.storedAt <= messageMaxAgeMs)
+        .slice(0, limit).map(summary);
+    }
+    case 'forward_message': {
+      const chat = jid(args.source_chat);
+      const cached = storedMessage(entry, chat, textArgument(args.source_id, 'a message ID'));
+      if (!cached) throw new Error('The source message is not available in the recent messages for this chat');
+      return send(entry, jid(args.chat), {
+        forward: { key: { id: cached.id, fromMe: cached.from_me, remoteJid: chat }, message: cached.message },
+        force: true,
+      }, args.message_id);
+    }
     case 'post_status': {
       const recipients = jids(args.audience);
-      const content = args.type === 'text'
-        ? { text: textArgument(args.text, 'Status text') }
-        : await localMedia(args);
       if (!['text', 'image', 'video'].includes(args.type)) throw new Error('Unsupported Status media type');
-      return send(entry, 'status@broadcast', content, args.message_id, {
-        broadcast: true, statusJidList: recipients, backgroundColor: '#303030', font: 0,
-      });
+      const options = { broadcast: true, statusJidList: recipients, backgroundColor: '#303030', font: 0 };
+      return args.type === 'text'
+        ? send(entry, 'status@broadcast', { text: textArgument(args.text, 'Status text') }, args.message_id, options)
+        : sendFile(entry, 'status@broadcast', args, options);
     }
     case 'group_list':
       return Object.values(await socket.groupFetchAllParticipating()).map(groupSummary);
@@ -618,8 +851,14 @@ async function execute({ op, account, args = {} }) {
       ));
     case 'group_members': {
       if (!['add', 'remove', 'promote', 'demote'].includes(args.action)) throw new Error('Unsupported participant action');
-      const changes = await socket.groupParticipantsUpdate(jid(args.chat, 'group'), jids(args.participants), args.action);
-      return changes.map((change) => ({ id: change.jid, status: change.status }));
+      const participants = jids(args.participants);
+      const changes = await socket.groupParticipantsUpdate(jid(args.chat, 'group'), participants, args.action);
+      return changes.map((change) => {
+        const id = normalized(change.jid);
+        const original = participants.find((candidate) => candidate === id)
+          ?? participants.find((candidate) => contactAlias(account, candidate) === id);
+        return { id: original || id, status: change.status };
+      });
     }
     case 'group_settings': {
       const chat = jid(args.chat, 'group');
@@ -663,7 +902,16 @@ const exposedErrors = new Set([
   'Expected a group subject',
   'Invalid group setting value', 'Invalid WhatsApp attachment location',
   'Incoming media failed integrity verification',
+  'Disconnect the current WhatsApp device before pairing again', 'Unable to verify the original WhatsApp identity',
+  'Message list limit must be between 1 and 30', 'The source message is not available in the recent messages for this chat',
+  'Invalid attachment digest', 'The attachment changed after the owner selected it',
 ]);
+const publicCodes = new Set([
+  'offline', 'unpaired', 'timeout', 'connection_failed', 'session_unavailable', 'identity_unavailable',
+  'unknown', 'rejected', 'identity_mismatch', 'profile_mismatch',
+]);
+const groupWrites = new Set(['group_create', 'group_members', 'group_settings']);
+const definitiveGroupRefusals = new Set([400, 401, 403, 404, 405, 406, 409, 413, 415, 429]);
 
 const input = readline.createInterface({ input: process.stdin });
 input.on('line', async (line) => {
@@ -675,11 +923,15 @@ input.on('line', async (line) => {
     output({ id: request.id, ok: true, result });
   } catch (error) {
     if (request?.id == null) return;
-    const safeCode = ['offline', 'unpaired', 'timeout', 'connection_failed', 'session_unavailable', 'identity_unavailable', 'unknown'].includes(error.code);
-    const safeMessage = safeCode || exposedErrors.has(error.message);
-    const status = Number(error.output?.statusCode);
-    const code = safeCode ? error.code : status >= 400 && status < 600 ? String(status) : 'operation_failed';
-    output({ id: request.id, ok: false, error: safeMessage ? error.message : 'WhatsApp operation failed', code });
+    // Baileys' IQ parser places a remote stanza refusal in numeric `data`.
+    if (groupWrites.has(request.op) && definitiveGroupRefusals.has(error.data)) error = rejection(error.data);
+    const known = publicCodes.has(error.code);
+    const validation = exposedErrors.has(error.message);
+    output({ id: request.id, ok: false,
+      error: known || validation ? error.message : 'WhatsApp did not confirm the operation',
+      code: known ? error.code : validation ? 'invalid' : 'unknown',
+      ...(Number.isInteger(error.status) ? { status: error.status } : {}),
+    });
   }
 });
 
@@ -689,7 +941,7 @@ function shutdown() {
   for (const entry of sockets.values()) closeEntry(entry, connectionError('WhatsApp bridge stopped', 'offline'));
   db.close();
   try {
-    rmSync(scratchDir, { recursive: true, force: true });
+    if (!copiedProfile) cleanScratch();
   } catch {
     // A killed process can leave scratch behind. The next start reclaims it.
   }

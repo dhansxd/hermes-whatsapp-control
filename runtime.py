@@ -17,9 +17,11 @@ class ServiceStopped(RuntimeError):
 
 
 class BridgeError(RuntimeError):
-    def __init__(self, message, code):
+    def __init__(self, message, code, status=None):
         super().__init__(message)
         self.code = code
+        self.status = status
+        self.definitive_rejection = code == "rejected"
 
 
 def runtime_path(home):
@@ -67,7 +69,7 @@ async def request_worker(root, action, args=None, on_event=None):
     try:
         writer.write(encode_frame({"action": action, "args": args or {}}))
         await writer.drain()
-        async with asyncio.timeout(190 if action == "pair" else 240):
+        async with asyncio.timeout(190 if action in {"pair", "repair"} else 240):
             while line := await reader.readline():
                 response = json.loads(line)
                 if response.get("event"):
@@ -118,7 +120,7 @@ class Bridge:
                         pending.set_result(message.get("result"))
                     else:
                         pending.set_exception(BridgeError(str(message.get("error", "WhatsApp operation failed."))[:300],
-                                                          message.get("code")))
+                                                          message.get("code"), message.get("status")))
         except (OSError, ValueError):
             pass
         finally:
@@ -128,7 +130,8 @@ class Bridge:
 
     async def call(self, op, account, args=None):
         if self.process is None or self.process.returncode is not None or self.reader.done():
-            raise RuntimeError("WhatsApp transport is stopped. Check the Node dependencies and restart the service.")
+            raise BridgeError("WhatsApp transport is stopped. Check the Node dependencies and restart the service.",
+                              "unavailable")
         self.sequence += 1
         identifier = str(self.sequence)
         pending = asyncio.get_running_loop().create_future()
@@ -136,7 +139,7 @@ class Bridge:
         try:
             self.process.stdin.write(encode_frame({"id": identifier, "op": op, "account": account, "args": args or {}}))
             await self.process.stdin.drain()
-            return await asyncio.wait_for(pending, 180 if op == "pair" else 50)
+            return await asyncio.wait_for(pending, 180 if op in {"pair", "repair"} else 50)
         except TimeoutError as error:
             raise RuntimeError("WhatsApp did not confirm the result in time.") from error
         finally:

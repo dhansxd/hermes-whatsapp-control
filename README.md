@@ -30,13 +30,19 @@ hermes whatsapp-control status
 
 Scan each terminal QR in **WhatsApp → Settings → Linked Devices → Link a Device** on the intended account. Pair A, B, or both, and repeat for any additional accounts. Each pairing creates a companion session for this plugin. Hermes Chat and any calling plugin keep their own sessions. WhatsApp's per-account device limit applies to the combined set. [WhatsApp Linked Devices](https://faq.whatsapp.com/378279804439436/)
 
-Send commands from the configured owner DM. For example, “Post a text Status from shop and share it with these two contacts,” or “Turn off automatic replies in groups on personal.” Use labels when multiple accounts could match. A request to send to all contacts uses the contacts synced for the selected account. Group changes follow the account's WhatsApp admin permissions. Open a new Hermes conversation if the tool list has not refreshed.
+Send commands from the configured owner DM. For example, “Post a text Status from shop and share it with these two contacts,” or “Make shop my default account and turn off its group replies.” Hermes checks the prepared action and resolved targets against the owner message from the current turn. It can ask for missing details. A request to send to all contacts uses the contacts synced for the selected accounts and shows the size of that selection. Group changes follow the account's WhatsApp admin permissions. Open a new Hermes conversation if the tool list has not refreshed.
+
+You can ask Hermes to forward a recent message from a named chat and account. The connected companion keeps a short in-memory window of messages available for forwarding and photo quotes. Message data from other accounts and chats cannot stand in for the selected original. View-once media is skipped.
+
+Ask Hermes for the status of a previous operation or to retry it. The operation ID keeps the same accounts and destinations during retries. For a send, `accepted` means WhatsApp acknowledged the request at the server. Confirm recipient visibility separately, especially for Status. A retry skips accepted destinations and ambiguous actions, and resumes destinations that had definitely failed or never started.
+
+If a device session stops working and must be linked again, run `hermes whatsapp-control repair shop` and scan the new QR from the same WhatsApp account. The plugin validates the identity before replacing the pairing and keeps the label, chatbot settings, and history. Remove an obsolete companion from Linked Devices if it is still listed.
 
 ## Chatbot behavior
 
 DM and group replies start disabled. Set each account's instructions for a personal auto-reply, community FAQ, or store chatbot. DMs and groups can each be set to `off`, `allowlist`, or `all`. The chatbot excludes configured owner identities. Group replies can require a WhatsApp mention or respond to eligible messages directly.
 
-In DMs, human handoff follows the sender's intent in ordinary language. It pauses that chat for the configured duration, and the owner can reply manually or ask Hermes to resume early. A new eligible message after expiration can receive a bot reply. Recorded voice notes can use configured transcription and synthesis commands. Image understanding requires a compatible Hermes model. [Hermes Plugin LLM API](https://hermes-agent.nousresearch.com/docs/developer-guide/plugin-llm-access)
+In DMs, human handoff follows the sender's intent in ordinary language. It pauses that chat for the configured duration. The owner can reply manually and ask Hermes to show active pauses, extend one, or resume early. A new eligible message after expiration can receive a bot reply. Recorded voice notes can use configured transcription and synthesis commands. Image understanding requires a compatible Hermes model. [Hermes Plugin LLM API](https://hermes-agent.nousresearch.com/docs/developer-guide/plugin-llm-access)
 
 Ask Hermes to change ordinary settings in natural language, or run `configure` while the worker is running. This example enables replies to one example number, keeps group replies off, and pauses for an hour on handoff.
 
@@ -46,7 +52,7 @@ hermes whatsapp-control configure shop '{"dm_mode":"allowlist","dm_allowlist":["
 
 Use group IDs ending in `@g.us` for `group_allowlist`. `require_mention` defaults to `true` and accepts a boolean or a map of group IDs to booleans. `exclude_chats` adds chats or senders to skip. `history_limit` sets the recent message count for the current account and chat, up to 100, with `0` disabling history. `handoff_seconds: 0` disables temporary handoff.
 
-Set `image_enabled` to interpret supported JPEG or PNG attachments. Choose `reply_mode` as `text`, `voice`, or `match` to mirror an incoming voice note. Set audio commands from the local CLI as argument arrays, either inline or with `configure shop @policy.json`. `stt_command` reads `{input_path}` and prints a transcript to standard output. `tts_command` reads text from `{input_path}` and writes audio to `{output_path}`. Use mono Ogg/Opus output or install FFmpeg to convert supported audio. If synthesis fails, the chatbot falls back to text.
+Set `image_enabled` to interpret supported JPEG or PNG attachments and `voice_enabled` to control voice note input. Choose `reply_mode` as `text`, `voice`, or `match` to mirror an incoming voice note. Set audio commands from the local CLI as argument arrays, either inline or with `configure shop @policy.json`. `stt_command` reads `{input_path}` and prints a transcript to standard output. `tts_command` reads text from `{input_path}` and writes audio to `{output_path}`. Use mono Ogg/Opus output or install FFmpeg to convert supported audio. The chatbot falls back to text if synthesis fails or WhatsApp definitively rejects the voice note.
 
 ## Stop, disable, and remove
 
@@ -65,11 +71,13 @@ To purge after removal, reinstall and enable the plugin in the same profile, sta
 
 To install a newer reviewed commit over a pinned installation, use `hermes plugins install OWNER/REPO --force --ref NEW_FULL_COMMIT_SHA` after stopping the worker. Check readiness and reopen it with `serve`. [Hermes plugin management](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
 
+The first v0.2.0 start associates an existing transport database with the profile path. Start it in the original profile first. To use a copy at a different path, keep the original pairing with the original profile, purge the copied plugin data, then set up and link a new companion in the copy. Pending v0.1.0 sends have no stored WhatsApp receipt ID and must be checked in WhatsApp before being sent again.
+
 ## Data handling
 
 Pairing creates WhatsApp credentials and Signal keys. Session state, account settings, handoff state, and configured chat history live under `plugin-data/hermes-whatsapp-control` in the Hermes profile. Keep that data, QR codes, and account IDs shown by `status` private.
 
-When chatbot replies are enabled, Hermes sends the configured instructions and eligible conversation input to its configured model provider. Image input can include the original attachment. Configured speech services may receive recordings or reply text. Use synthetic data when reporting failures.
+Hermes sends the current owner request and the relevant prepared action to its configured model provider to check the action. When chatbot replies are enabled, Hermes sends the chatbot instructions and eligible conversation input to that provider. Image input can include the original attachment. Configured speech services may receive recordings or reply text. Use synthetic data when reporting failures.
 
 ## Verification before release
 

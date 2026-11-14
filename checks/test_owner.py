@@ -1,11 +1,12 @@
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,55 @@ from whatsapp_control_test.service import Service
 from whatsapp_control_test.owner_request import OwnerRequests, verify_request
 from whatsapp_control_test.runtime import BridgeError
 from whatsapp_control_test.settings import write_json
+
+
+class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_the_current_host_turn_can_execute_an_authorized_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            root = home / "plugin-data" / "hermes-whatsapp-control"
+            root.mkdir(parents=True)
+            write_json(root / "setup.json", {"owner": OwnerTest.owner})
+            session = {"PLATFORM": "whatsapp", "CHAT_TYPE": "dm", "CHAT_ID": OwnerTest.sender,
+                       "USER_ID": OwnerTest.sender, "ACTOR_ID": OwnerTest.sender,
+                       "PROFILE": "default", "MESSAGE_ID": "message-1"}
+            registered = {}
+            llm = AsyncMock()
+            ctx = SimpleNamespace(
+                profile_name="default", plugin_id="hermes-whatsapp-control", llm=llm,
+                register_tool=lambda name, toolset, schema, handler, **kw: registered.update(tool=handler),
+                register_hook=lambda name, handler: registered.update(hook=handler),
+                register_cli_command=lambda *args: None,
+            )
+            async def worker(root, verb, request):
+                if request["action"] == "prepare":
+                    return {"operation_id": "frozen-op", "action": "send_text", "accounts": {"shop": []}}
+                return {"operation_id": "frozen-op"}
+
+            fake_rpc = AsyncMock(side_effect=worker)
+            modules = {
+                "gateway.session_context": SimpleNamespace(get_session_env=lambda key: session.get(key.removeprefix("HERMES_SESSION_"), "")),
+                "hermes_constants": SimpleNamespace(get_hermes_home=lambda: home),
+            }
+            with patch.dict(sys.modules, modules), patch("whatsapp_control_test.runtime.request_worker", fake_rpc), \
+                    patch("whatsapp_control_test.runtime.active_install", return_value=True):
+                PLUGIN.register(ctx)
+                hook, tool = registered["hook"], registered["tool"]
+                args = {"action": "send_text", "text": "Synthetic"}
+                hook(user_message="Kirim pesan ini ke Toko", task_id="task-1")
+                await tool(args, task_id="wrong-task")
+                fake_rpc.assert_not_awaited()
+                session["MESSAGE_ID"] = "message-2"
+                await tool(args, task_id="task-1")
+                fake_rpc.assert_not_awaited()
+                session["MESSAGE_ID"] = "message-1"
+                llm.acomplete_structured.return_value = SimpleNamespace(parsed={"allow": False, "reason": "Tujuan berbeda"})
+                self.assertEqual(json.loads(await tool(args, task_id="task-1"))["error"], "Tujuan berbeda")
+                self.assertEqual(fake_rpc.await_args.args[2]["action"], "prepare")
+                llm.acomplete_structured.return_value = SimpleNamespace(parsed={"allow": True, "reason": "Sesuai"})
+                self.assertEqual(json.loads(await tool(args, task_id="task-1")), {"operation_id": "frozen-op"})
+                self.assertEqual(fake_rpc.await_args.args[2], {"turn": "message-1", "action": "execute",
+                                                              "args": {"operation_id": "frozen-op", "retry": False}})
 
 
 class OwnerTest(unittest.TestCase):
@@ -152,8 +202,6 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         proposal = {"action": "send_media", "accounts": {"shop": [{"chat": "15550100199@s.whatsapp.net"}]}}
         with self.assertRaisesRegex(ValueError, "Tujuan berbeda"):
             await verify_request(SimpleNamespace(acomplete_structured=complete), current, previous, proposal)
-        import json
-
         payload = json.loads(seen[0]["input"][0]["text"])
         self.assertEqual(payload["current_owner_request"], "Pakai nomor toko ya")
         self.assertEqual(payload["earlier_owner_requests"], ["Tolong kirim brosur ke tim A"])

@@ -10,23 +10,23 @@ class OwnerRequests:
         self._lock = Lock()
         self._requests = OrderedDict()
 
-    def record(self, route, task, message_id, turn_id, user_message):
-        if not (route and task and message_id and turn_id):
+    def record(self, route, task, turn_id, user_message, *, authenticated):
+        if not (route and task and turn_id):
             return
         if isinstance(user_message, list):
             user_message = "\n".join(block["text"] for block in user_message
                                      if isinstance(block, dict) and isinstance(block.get("text"), str))
-        text = user_message[:16_000] if isinstance(user_message, str) and user_message.strip() else None
+        text = user_message[:16_000] if isinstance(user_message, str) and user_message.strip() else ""
         with self._lock:
-            self._requests.setdefault((route, task, message_id, turn_id), text)
+            self._requests.setdefault((route, task, turn_id), text if authenticated else None)
             while len(self._requests) > 32:
                 self._requests.popitem(last=False)
 
-    def get(self, route, task, message_id, turn_id):
-        key = (route, task, message_id, turn_id)
+    def get(self, route, task, turn_id):
+        key = (route, task, turn_id)
         with self._lock:
             recent = [(identity, text) for identity, text in self._requests.items() if identity[0] == route]
-            if not recent or recent[-1][0] != key or not recent[-1][1]:
+            if not recent or recent[-1][0] != key or recent[-1][1] is None:
                 return None, []
             return recent[-1][1], [text for _, text in recent[:-1] if text][-4:]
 

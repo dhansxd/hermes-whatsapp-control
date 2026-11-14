@@ -76,34 +76,34 @@ def owner_turn(config, session_env, expected_profile):
         return session_value(session_env, name)
 
     if value("PLATFORM") != "whatsapp" or value("CHAT_TYPE") not in {"dm", "direct"}:
-        return ""
+        return False
     # The stock single-profile gateway can leave the route profile empty.
-    if not value("MESSAGE_ID") or value("PROFILE") not in {"", expected_profile}:
-        return ""
+    if value("PROFILE") not in {"", expected_profile}:
+        return False
     actor = value("ACTOR_ID")
     sender = value("USER_ID")
     alternative = value("USER_ID_ALT")
     chat = value("CHAT_ID")
     if not actor or actor not in {sender, alternative}:
-        return ""
+        return False
     chat_number = phone_number(chat)
     if not chat_number and not (JID.fullmatch(chat) and chat.endswith("@lid")):
-        return ""
+        return False
     sender_numbers = {number for value in (sender, alternative) if (number := phone_number(value))}
     if chat_number and chat_number not in sender_numbers:
-        return ""
+        return False
     owner = config.get("owner")
     expected_chat = config.get("owner_chat")
     if expected_chat and expected_chat != chat:
-        return ""
+        return False
     if not owner or sender_numbers - {owner}:
-        return ""
+        return False
     if not sender_numbers:
         # A locally configured exact LID is trusted only when the current DM and
         # actor both use that LID, and Hermes didn't offer a conflicting PN.
         if not (expected_chat == chat == actor and chat.endswith("@lid")):
-            return ""
-    return value("MESSAGE_ID")
+            return False
+    return True
 
 
 def attachment_path(raw, root):
@@ -140,15 +140,25 @@ def register(ctx):
 
     def origin():
         root = runtime_path(get_hermes_home())
-        turn = owner_turn(read_json(root / "setup.json"), get_session_env, ctx.profile_name)
-        return root, turn, session_value(get_session_env, "CHAT_ID")
+        if owner_turn(read_json(root / "setup.json"), get_session_env, ctx.profile_name):
+            return root, session_value(get_session_env, "CHAT_ID")
+        return root, ""
 
-    def record_request(user_message=None, task_id=None, turn_id=None, parent_session_id=None, **_):
+    def record_request(user_message=None, conversation_history=None, task_id=None, turn_id=None,
+                       parent_session_id=None, **_):
         if parent_session_id:
             return
-        root, turn, chat = origin()
-        if turn and isinstance(turn_id, str):
-            requests.record((str(root), chat), task_id, turn, turn_id, user_message)
+        root, chat = origin()
+        if not chat or not isinstance(turn_id, str):
+            return
+        # The staged user row identifies this inbound event even when Hermes
+        # retains the opening DM's routing context for a queued follow-up.
+        row = conversation_history[-1] if isinstance(conversation_history, list) and conversation_history else None
+        message_id = row.get("platform_message_id") if isinstance(row, dict) else None
+        authenticated = (isinstance(message_id, str) and bool(message_id.strip())
+                         and row.get("role") == "user" and isinstance(row.get("content"), (str, list))
+                         and row.get("display_kind") is None)
+        requests.record((str(root), chat), task_id, turn_id, user_message, authenticated=authenticated)
 
     def bind_tool_turn(tool_name, args, next_call, turn_id=None, **_):
         if tool_name != "whatsapp_control":
@@ -161,27 +171,30 @@ def register(ctx):
 
     async def handle(args, task_id=None, turn_origin=None, **_):
         try:
-            root, turn, chat = origin()
-            if not turn or turn_origin:
+            root, chat = origin()
+            if not chat or turn_origin:
                 return json.dumps({"error": "This operation requires a verified WhatsApp owner DM with Hermes actor context."})
             if not active_install(entry, ctx.plugin_id):
                 return json.dumps({"error": "WhatsApp Control is disabled."})
             action = args.get("action")
             if action not in OWNER_ACTIONS:
                 return json.dumps({"error": "Unknown WhatsApp operation."})
+            host_turn = tool_turn.get()
+            request_key = ((str(root), chat), task_id, host_turn)
+            current, previous = requests.get(*request_key)
+            if current is None:
+                raise ValueError("No authenticated owner request is available for this Hermes turn.")
+
+            async def worker(verb, arguments):
+                return await request_worker(root, "owner", {"turn": host_turn, "action": verb, "args": arguments})
+
             if action in READ_ACTIONS:
-                result = await request_worker(root, "owner", {"turn": turn, "action": action, "args": args})
+                result = await worker(action, args)
             else:
-                host_turn = tool_turn.get()
-                request_key = ((str(root), chat), task_id, turn, host_turn)
-                current, previous = requests.get(*request_key)
                 if not current:
                     raise ValueError("No authenticated owner request is available for this Hermes turn.")
                 if action in {"send_media", "post_status"} and args.get("path"):
                     args = {**args, "path": attachment_path(args["path"], root)}
-
-                async def worker(verb, arguments):
-                    return await request_worker(root, "owner", {"turn": host_turn, "action": verb, "args": arguments})
 
                 retry = action == "retry_operation"
                 if retry:
@@ -192,7 +205,7 @@ def register(ctx):
                 if prepared.get("all_contacts") and not retry:
                     summary = ", ".join(f"{account}: {count}" for account, count in prepared["counts"].items())
                     await asyncio.to_thread(ctx.post_message, f"WhatsApp · {prepared['action']} · synced contacts ({summary})")
-                if (origin() != (root, turn, chat) or not requests.get(*request_key)[0]
+                if (origin() != (root, chat) or not requests.get(*request_key)[0]
                         or not active_install(entry, ctx.plugin_id)):
                     raise ValueError("The owner turn or plugin activation changed before execution.")
                 result = await worker("execute", {"operation_id": prepared["operation_id"], "retry": retry})

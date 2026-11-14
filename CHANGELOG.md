@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Require an actual inbound owner message for tool reads and writes, including when an internal queued turn inherits the opening DM's routing context.
+
 ## 0.3.1 development candidate
 
 - Bind owner actions to the authenticated Hermes turn, including consecutive messages in the same DM when the gateway reuses its session task ID.

@@ -58,23 +58,45 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                 hook, tool, middleware = (registered[key] for key in ("hook", "tool", "middleware"))
                 args = {"action": "send_text", "text": "Synthetic"}
 
-                async def dispatch(turn_id, task_id="task-1", **kwargs):
+                async def dispatch(turn_id, task_id="task-1", action="send_text", **kwargs):
                     def next_call(payload):
                         return asyncio.create_task(tool(payload, task_id=task_id, **kwargs))
 
-                    return json.loads(await middleware("whatsapp_control", args, next_call, turn_id=turn_id))
+                    return json.loads(await middleware("whatsapp_control", {**args, "action": action}, next_call,
+                                                       turn_id=turn_id))
 
-                hook(user_message="Kirim pesan ini ke Toko", task_id="task-1", turn_id="turn-1")
+                def record(turn_id, text, message_id=None, **metadata):
+                    row = {"role": "user", "content": text, **metadata}
+                    if message_id is not None:
+                        row["platform_message_id"] = message_id
+                    hook(user_message=text, task_id="task-1", turn_id=turn_id, conversation_history=[
+                        {"role": "user", "content": "Prior DM", "platform_message_id": "prior-message"}, row,
+                    ])
+
+                llm.acomplete_structured.return_value = SimpleNamespace(parsed={"allow": True, "reason": "Sesuai"})
+                # The stock gateway can reuse the opener's DM context for internal queued events.
+                for turn, message_id, metadata in (
+                    ("wake", "message-1", {"display_kind": "internal_notification"}),
+                    ("context-only", None, {}),
+                    ("wrong-tail", "message-1", {"role": "assistant"}),
+                ):
+                    with self.subTest(turn=turn):
+                        record(turn, "Kirim pesan ini ke Toko", message_id, **metadata)
+                        self.assertIn("error", await dispatch(turn, action="contacts"))
+                        self.assertIn("error", await dispatch(turn))
+                        fake_rpc.assert_not_awaited()
+
+                record("turn-1", "Kirim pesan ini ke Toko", "message-1")
                 await dispatch("turn-1", "wrong-task")
                 await dispatch("unrecorded-turn")
                 await dispatch(None)
                 await dispatch("turn-1", turn_origin="plugin_fork:example")
                 await tool(args, task_id="task-1", turn_id="turn-1")
                 fake_rpc.assert_not_awaited()
-                session["MESSAGE_ID"] = "message-2"
-                await dispatch("turn-1")
+                session["ACTOR_ID"] = "15550100199@s.whatsapp.net"
+                await dispatch("turn-1", action="contacts")
                 fake_rpc.assert_not_awaited()
-                session["MESSAGE_ID"] = "message-1"
+                session["ACTOR_ID"] = OwnerTest.sender
                 llm.acomplete_structured.return_value = SimpleNamespace(parsed={"allow": False, "reason": "Tujuan berbeda"})
                 self.assertEqual((await dispatch("turn-1"))["error"], "Tujuan berbeda")
                 self.assertEqual(fake_rpc.await_args.args[2]["action"], "prepare")
@@ -84,7 +106,7 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                                                               "args": {"operation_id": "frozen-op", "retry": False}})
 
                 async def record_queued_owner_request(**kwargs):
-                    hook(user_message="Kirim ulang", task_id="task-1", turn_id="turn-2")
+                    record("turn-2", '"Kirim ulang"', "message-2")
                     return SimpleNamespace(parsed={"allow": True})
 
                 # A queued turn retains the previous transport message ID and task ID.
@@ -98,6 +120,25 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                 llm.acomplete_structured.side_effect = None
                 self.assertEqual(await dispatch("turn-2"), {"operation_id": "frozen-op"})
                 self.assertEqual(fake_rpc.await_args.args[2]["turn"], "turn-2")
+                evidence = json.loads(llm.acomplete_structured.await_args.kwargs["input"][0]["text"])
+                self.assertEqual(evidence["current_owner_request"], '"Kirim ulang"')
+                self.assertEqual(await dispatch("turn-2", action="contacts"), {"operation_id": "frozen-op"})
+                self.assertEqual(fake_rpc.await_args.args[2]["turn"], "turn-2")
+
+                record("turn-3", "", "photo-3")
+                self.assertEqual(await dispatch("turn-3", action="contacts"), {"operation_id": "frozen-op"})
+                fake_rpc.reset_mock()
+                self.assertIn("error", await dispatch("turn-3"))
+                fake_rpc.assert_not_awaited()
+
+                async def record_internal_turn(**kwargs):
+                    record("later-internal", "Kirim ulang", display_kind="internal_notification")
+                    return SimpleNamespace(parsed={"allow": True})
+
+                record("turn-4", "Kirim ulang", "message-4")
+                llm.acomplete_structured.side_effect = record_internal_turn
+                self.assertIn("changed before execution", (await dispatch("turn-4"))["error"])
+                self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["prepare"])
 
 
 class OwnerTest(unittest.TestCase):
@@ -116,28 +157,28 @@ class OwnerTest(unittest.TestCase):
                                  "default")
 
     def test_live_owner_dm_and_lid_route(self):
-        self.assertEqual(self.check(), "test-message")
+        self.assertTrue(self.check())
         lid = "20404100@lid"
-        self.assertEqual(self.check({"CHAT_ID": lid, "PROFILE": ""}, fixed_chat=lid), "test-message")
-        self.assertEqual(self.check({"CHAT_ID": lid}, fixed_chat=self.sender), "")
+        self.assertTrue(self.check({"CHAT_ID": lid, "PROFILE": ""}, fixed_chat=lid))
+        self.assertFalse(self.check({"CHAT_ID": lid}, fixed_chat=self.sender))
         lid_only = {"CHAT_ID": lid, "USER_ID": lid, "ACTOR_ID": lid}
-        self.assertEqual(self.check(lid_only), "")
-        self.assertEqual(self.check(lid_only, fixed_chat=lid), "test-message")
-        self.assertEqual(self.check({**lid_only, "USER_ID_ALT": "15550100199"}, fixed_chat=lid), "")
+        self.assertFalse(self.check(lid_only))
+        self.assertTrue(self.check(lid_only, fixed_chat=lid))
+        self.assertFalse(self.check({**lid_only, "USER_ID_ALT": "15550100199"}, fixed_chat=lid))
 
     def test_missing_untrusted_or_wrong_origin(self):
         for changes in (
             {"ACTOR_ID": ""}, {"ACTOR_ID": "15550100199@s.whatsapp.net"},
             {"PLATFORM": "api_server"}, {"CHAT_TYPE": "group"},
-            {"MESSAGE_ID": ""}, {"PROFILE": "other"},
+            {"PROFILE": "other"},
             {"CHAT_ID": "15550100199@s.whatsapp.net"}, {"CHAT_ID": ""},
             {"CHAT_ID": None}, {"USER_ID": "15550100199@s.whatsapp.net"},
             {"USER_ID_ALT": "15550100199@s.whatsapp.net", "ACTOR_ID": "15550100199@s.whatsapp.net"},
         ):
             with self.subTest(changes=changes):
-                self.assertEqual(self.check(changes), "")
+                self.assertFalse(self.check(changes))
         with patch.dict(os.environ, {"HERMES_SESSION_ACTOR_ID": self.sender}):
-            self.assertEqual(self.check(), "")
+            self.assertFalse(self.check())
 
     def test_attachment_uses_hermes_policy_and_fails_when_it_is_absent(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -365,13 +406,13 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_verified_hook_text_and_exact_prepared_targets(self):
         origin = OwnerRequests()
-        origin.record("profile/chat", "task-1", "first", "turn-1", "Tolong kirim brosur ke tim A")
-        origin.record("profile/chat", "task-1", "first", "turn-2", "Pakai nomor toko ya")
-        origin.record("profile/chat", "task-1", "first", "turn-1", "Do not overwrite or reinstate an older request")
-        self.assertEqual(origin.get("profile/chat", "fake-task", "first", "turn-2"), (None, []))
-        self.assertEqual(origin.get("other-profile/chat", "task-1", "first", "turn-2"), (None, []))
-        self.assertEqual(origin.get("profile/chat", "task-1", "first", "turn-1"), (None, []))
-        current, previous = origin.get("profile/chat", "task-1", "first", "turn-2")
+        origin.record("profile/chat", "task-1", "turn-1", "Tolong kirim brosur ke tim A", authenticated=True)
+        origin.record("profile/chat", "task-1", "turn-2", "Pakai nomor toko ya", authenticated=True)
+        origin.record("profile/chat", "task-1", "turn-1", "Do not reinstate an older request", authenticated=True)
+        self.assertEqual(origin.get("profile/chat", "fake-task", "turn-2"), (None, []))
+        self.assertEqual(origin.get("other-profile/chat", "task-1", "turn-2"), (None, []))
+        self.assertEqual(origin.get("profile/chat", "task-1", "turn-1"), (None, []))
+        current, previous = origin.get("profile/chat", "task-1", "turn-2")
         seen = []
 
         async def complete(**kwargs):

@@ -1,6 +1,6 @@
 # WhatsApp Control for Hermes Agent
 
-Manage separately paired WhatsApp accounts from Hermes and configure an optional chatbot per account. From the owner DM, select one or more account labels to send text or files to contacts or groups, publish text, photo, or video Status, or create and administer groups. Guest replies use the chatbot's own instructions and recent context from the current chat. Guest model calls have no tools or owner memory.
+Manage separately paired WhatsApp accounts from Hermes and configure an optional chatbot per account. From the owner DM, select one or more account labels to send text or files to contacts or groups, publish text, photo, video, or voice Status, or create and administer groups. Guest replies use the chatbot's own instructions and recent context from the current chat. Guest model calls have no tools or owner memory.
 
 This is a development candidate. Review the compatibility and phone test checklist before using it with production accounts. The plugin uses [Baileys](https://github.com/WhiskeySockets/Baileys), an unofficial WhatsApp Web library. WhatsApp may change or restrict this connection. Pair accounts you are authorized to manage and message people who expect to hear from you. [WhatsApp Messaging Guidelines](https://www.whatsapp.com/legal/messaging-guidelines)
 
@@ -32,9 +32,11 @@ Scan each terminal QR in **WhatsApp → Settings → Linked Devices → Link a D
 
 Send commands from the configured owner DM. For example, “Post a text Status from shop and share it with these two contacts,” or “Make shop my default account and turn off its group replies.” Hermes checks the prepared action and resolved targets against the owner message from the current turn. It can ask for missing details. A request to send to all contacts uses the contacts synced for the selected accounts and shows the size of that selection. Group changes follow the account's WhatsApp admin permissions. Open a new Hermes conversation if the tool list has not refreshed.
 
+Voice Status takes a selected local mono Ogg/Opus file and an audience. “All contacts” and group sends use explicit recipients resolved in the selected account. WhatsApp's native saved broadcast lists are outside that workflow. [Baileys Status support](https://github.com/WhiskeySockets/Baileys/blob/v7.0.0-rc14/README.md#broadcast-lists--stories)
+
 You can ask Hermes to forward a recent message from a named chat and account. The connected companion keeps a short in-memory window of messages available for forwarding and photo quotes. Message data from other accounts and chats cannot stand in for the selected original. View-once media is skipped.
 
-Ask Hermes for the status of a previous operation or to retry it. The operation ID keeps the same accounts and destinations during retries. For a send, `accepted` means WhatsApp acknowledged the request at the server. Confirm recipient visibility separately, especially for Status. A retry skips accepted destinations and ambiguous actions, and resumes destinations that had definitely failed or never started.
+Ask Hermes for the status of a previous operation or to retry it. The operation ID keeps the same accounts and destinations during retries. For a send, `accepted` means WhatsApp acknowledged the request at the server. Recipient visibility is checked separately. A retry skips accepted destinations and ambiguous actions, and resumes destinations that had definitely failed or never started. A repeated request with an unresolved receipt points back to the original operation. Group creation is settled only when WhatsApp returns the exact response for that creation request, including the group ID.
 
 If a device session stops working and must be linked again, run `hermes whatsapp-control repair shop` and scan the new QR from the same WhatsApp account. The plugin validates the identity before replacing the pairing and keeps the label, chatbot settings, and history. Remove an obsolete companion from Linked Devices if it is still listed.
 
@@ -52,7 +54,7 @@ hermes whatsapp-control configure shop '{"dm_mode":"allowlist","dm_allowlist":["
 
 Use group IDs ending in `@g.us` for `group_allowlist`. `require_mention` defaults to `true` and accepts a boolean or a map of group IDs to booleans. `exclude_chats` adds chats or senders to skip. `history_limit` sets the recent message count for the current account and chat, up to 100, with `0` disabling history. `handoff_seconds: 0` disables temporary handoff.
 
-Set `image_enabled` to interpret supported JPEG or PNG attachments and `voice_enabled` to control voice note input. Choose `reply_mode` as `text`, `voice`, or `match` to mirror an incoming voice note. Set audio commands from the local CLI as argument arrays, either inline or with `configure shop @policy.json`. `stt_command` reads `{input_path}` and prints a transcript to standard output. `tts_command` reads text from `{input_path}` and writes audio to `{output_path}`. Use mono Ogg/Opus output or install FFmpeg to convert supported audio. The chatbot falls back to text if synthesis fails or WhatsApp definitively rejects the voice note.
+Set `image_enabled` to interpret supported JPEG or PNG attachments and `voice_enabled` to control voice note input. Choose `reply_mode` as `text`, `voice`, or `match` to mirror an incoming voice note. The default voice output uses the Hermes profile's TTS configuration. You can override it per account with a local `tts_command` that reads `{input_path}` and writes `{output_path}`. Voice input uses the configured `stt_command`, which reads `{input_path}` and prints the transcript to standard output. Set these argument arrays with the local CLI and use [the example policy](examples/chatbot-policy.json) as a starting point. Use mono Ogg/Opus output or install FFmpeg to convert supported audio. The chatbot falls back to text if synthesis fails or WhatsApp definitively rejects the voice note. [Hermes voice and TTS settings](https://hermes-agent.nousresearch.com/docs/user-guide/features/tts)
 
 ## Stop, disable, and remove
 
@@ -85,5 +87,7 @@ Hermes sends the current owner request and the relevant prepared action to its c
 - Test chatbot settings for eligible and ineligible DMs and groups. Verify temporary handoff, the first new reply after expiry, voice note playback, and answers that rely on an attached photo. Test cancellation during download, model execution, and speech synthesis.
 - Run install, enable, disable, re-enable, update, and both removal paths during a real session. Verify process state, local files, and the correct companion on the handset.
 - Check the exact Git commit, its history, and any release artifacts for QR codes, account data, credentials, message logs, and media. Use synthetic fixtures in CI.
+
+Development checks cover macOS Apple Silicon with Hermes v0.22.7, the owner tool and context hooks from Hermes v0.23.1 with synthetic requests, and Linux CI. The lockfile includes GPL-3.0 `libsignal` and LGPL-3.0-or-later `libvips` dependencies installed by npm. The repository ships source and a lockfile. Dependency distributions keep their own license terms.
 
 The code in this repository is licensed under the [MIT License](LICENSE). Dependencies and their transitive dependencies retain their own licenses.

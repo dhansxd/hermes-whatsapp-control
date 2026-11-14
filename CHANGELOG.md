@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 development candidate
+
+- Use the Hermes profile's speech synthesis settings for voice replies, with the existing per-account command override.
+- Compose Voice Status from mono Ogg/Opus and a verified audience using the same send receipts as other Status media.
+- Track group creation by its exact WhatsApp response, and prevent a new request from repeating the same action while an earlier result is unresolved.
+- Add a sample chatbot policy and credential scanning in CI.
+
 ## 0.2.0 development candidate
 
 - Verify outbound actions and settings against the authenticated owner's current request. Freeze the selected accounts, recipients and attachment content before dispatch.

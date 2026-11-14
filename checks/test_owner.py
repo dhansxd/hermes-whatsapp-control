@@ -111,6 +111,62 @@ class OwnerTest(unittest.TestCase):
 
 
 class ServiceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_unconfirmed_dispatch_blocks_equivalent_new_owner_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = Service(Path(directory), None, lambda: True)
+            self.addCleanup(service.ledger.close)
+            self.addCleanup(service.bot.close)
+            service.accounts = {"shop": {}}
+            service.ready = {"shop": {"status": "connected"}}
+            sends = []
+
+            async def call(action, account, payload=None):
+                if action == "contacts":
+                    return []
+                if action == "send_result":
+                    return {"message_id": payload["message_id"], "status": "unknown"}
+                sends.append((action, account, payload))
+                raise BridgeError("Synthetic transport timeout", "unknown")
+
+            service.bridge.call = call
+            args = {"action": "send_text", "chat": "15550100111", "text": "Synthetic"}
+            first = await service.prepare_operation("owner-1", args)
+            result = await service.execute_operation("owner-1", first["operation_id"], retry=False)
+            self.assertEqual(result["results"][0]["state"], "unconfirmed")
+            duplicate = await service.prepare_operation("owner-2", args)
+            result = await service.execute_operation("owner-2", duplicate["operation_id"], retry=False)
+            self.assertEqual(result["results"][0]["state"], "blocked")
+            self.assertEqual(result["results"][0]["result"]["blocked_by_operation"], first["operation_id"])
+            await service.execute_operation("owner-3", first["operation_id"], retry=True)
+            self.assertEqual(len(sends), 1)
+
+    async def test_status_voice_and_send_use_only_their_actual_recipient_field(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = Service(root, None, lambda: True)
+            self.addCleanup(service.ledger.close)
+            self.addCleanup(service.bot.close)
+            service.accounts = {"shop": {}}
+            contact = "15550100101@s.whatsapp.net"
+            service.bridge.call = AsyncMock(return_value=[{"id": contact, "name": "Sample"}])
+            text = {"action": "send_text", "chat": contact, "audience": ["*"], "text": "Synthetic"}
+            result = await service.owner("text-turn", "prepare", text)
+            self.assertFalse(result["all_contacts"])
+            self.assertEqual(result["accounts"]["shop"][0]["chat"], contact)
+            self.assertEqual(result["lookup"]["shop"]["targets"], {contact: "Sample"})
+            with self.assertRaisesRegex(ValueError, "chats="):
+                await service.owner("text-turn", "prepare", {**text, "chat": "*"})
+            voice = root / "example.ogg"
+            voice.write_bytes(b"synthetic service fixture")
+            status = {"action": "post_status", "type": "voice", "path": str(voice), "audience": ["*"]}
+            result = await service.owner("status-turn", "prepare", status)
+            self.assertTrue(result["all_contacts"])
+            self.assertEqual(result["counts"], {"shop": 1})
+            self.assertEqual(result["accounts"]["shop"], [{"type": "voice", "path": str(voice)}])
+            plan = service.get_plan(result["operation_id"])[2]["accounts"]["shop"][0]
+            self.assertEqual(plan["audience"], [contact])
+            self.assertEqual(len(plan["expected_sha256"]), 64)
+
     async def test_multi_account_retry_keeps_scope_and_does_not_resend_success(self):
         with tempfile.TemporaryDirectory() as directory:
             service = Service(Path(directory), None, lambda: True)

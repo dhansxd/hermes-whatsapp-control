@@ -11,11 +11,13 @@ import makeWASocket, {
   Browsers,
   BufferJSON,
   DisconnectReason,
+  getBinaryNodeChild,
   getMediaKeys,
   initAuthCreds,
   jidNormalizedUser,
   proto,
 } from 'baileys';
+import { extractGroupMetadata } from 'baileys/lib/Socket/groups.js';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 
@@ -75,6 +77,15 @@ db.exec(`
     rejection_status INTEGER,
     PRIMARY KEY (account, id)
   );
+  CREATE TABLE IF NOT EXISTS group_creations (
+    account TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    stanza_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result TEXT,
+    PRIMARY KEY (account, request_id),
+    UNIQUE (account, stanza_id)
+  );
 `);
 const rootHash = createHash('sha256').update(await promisify(realpath)(dataDir)).digest('hex');
 const currentRoot = db.prepare('SELECT root_hash FROM runtime_identity WHERE id = 1').get()?.root_hash;
@@ -104,6 +115,11 @@ const getOutgoing = db.prepare('SELECT status, rejection_status FROM outgoing WH
 const startOutgoing = db.prepare("INSERT OR REPLACE INTO outgoing VALUES (?, ?, 'unknown', NULL)");
 const updateOutgoing = db.prepare('UPDATE outgoing SET status = ?, rejection_status = ? WHERE account = ? AND id = ?');
 const dropOutgoing = db.prepare('DELETE FROM outgoing WHERE account = ?');
+const readCreation = db.prepare('SELECT status,result FROM group_creations WHERE account = ? AND request_id = ?');
+const awaitingCreation = db.prepare("SELECT 1 FROM group_creations WHERE account = ? AND stanza_id = ? AND status = 'unknown'");
+const startCreation = db.prepare("INSERT INTO group_creations VALUES (?, ?, ?, 'unknown', NULL)");
+const finishCreation = db.prepare("UPDATE group_creations SET status = ?, result = ? WHERE account = ? AND stanza_id = ? AND status = 'unknown'");
+const dropCreations = db.prepare('DELETE FROM group_creations WHERE account = ?');
 const sockets = new Map();
 const logger = pino({ level: 'silent' });
 const maxMediaBytes = 15 * 1024 * 1024;
@@ -408,6 +424,9 @@ function openSocket(entry) {
     getMessage: async () => undefined,
   });
   entry.socket = socket;
+  socket.ws.on('CB:iq', (frame) => {
+    if (boundSocket(entry, socket) && !entry.stagedAuth) recordCreationReceipt(entry.account, frame);
+  });
   socket.ws.on('CB:ack,class:message', ({ attrs }) => {
     if (!boundSocket(entry, socket) || entry.stagedAuth || !attrs?.id) return;
     const reply = getOutgoing.get(entry.account, attrs.id);
@@ -553,9 +572,33 @@ async function localMedia(args) {
   }
 }
 
+async function checkStatusVoice(file) {
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null);
+  if (!handle) throw new Error('Expected a regular attachment file');
+  try {
+    if (!(await handle.stat()).isFile()) throw new Error('Expected a regular attachment file');
+    // Ogg Opus starts with a BOS page containing a single identification packet.
+    const header = Buffer.alloc(47);
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    if (bytesRead !== header.length || header.toString('ascii', 0, 4) !== 'OggS'
+        || header[4] !== 0 || header[5] !== 2 || header[26] !== 1 || header[27] !== 19
+        || header.toString('ascii', 28, 36) !== 'OpusHead' || header[36] !== 1 || header[37] !== 1
+        || header[46] !== 0) {
+      throw new Error('Voice Status requires a mono Ogg Opus audio file');
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
 async function sendFile(entry, chat, args, options) {
   const { expected_sha256: expected } = args;
-  if (expected === undefined) return send(entry, chat, await localMedia(args), args.message_id, options);
+  const voiceStatus = chat === 'status@broadcast' && args.type === 'voice';
+  if (expected === undefined) {
+    const content = await localMedia(args);
+    if (voiceStatus) await checkStatusVoice(args.path);
+    return send(entry, chat, content, args.message_id, options);
+  }
   if (typeof expected !== 'string' || !/^[a-f0-9]{64}$/.test(expected)) throw new Error('Invalid attachment digest');
   if (typeof args.path !== 'string' || !path.isAbsolute(args.path)) throw new Error('Expected an absolute attachment path');
   const snapshot = path.join(scratchDir, `send-${randomUUID()}`);
@@ -567,6 +610,7 @@ async function sendFile(entry, chat, args, options) {
     const measure = new Transform({ transform(chunk, _encoding, done) { hash.update(chunk); done(null, chunk); } });
     await pipeline(handle.createReadStream(), measure, createWriteStream(snapshot, { flags: 'wx', mode: 0o600 }));
     if (hash.digest('hex') !== expected) throw new Error('The attachment changed after the owner selected it');
+    if (voiceStatus) await checkStatusVoice(snapshot);
     const content = await localMedia({ ...args, path: snapshot, filename: path.basename(args.path) });
     return await send(entry, chat, content, args.message_id, options);
   } finally {
@@ -602,6 +646,61 @@ function groupSummary(group) {
       id, lid, phone: phoneNumber, admin: admin ?? null,
     })),
   };
+}
+
+function recordCreationReceipt(account, frame) {
+  const id = frame?.attrs?.id;
+  if (!id || frame.tag !== 'iq' || !['result', 'error'].includes(frame.attrs.type)) return;
+  if (!awaitingCreation.get(account, id)) return;
+  const error = getBinaryNodeChild(frame, 'error');
+  const status = Number(error?.attrs?.code);
+  if (error || frame.attrs.type === 'error') {
+    if (definitiveGroupRefusals.has(status)) {
+      finishCreation.run('rejected', JSON.stringify({ rejection_status: status }), account, id);
+    }
+    return;
+  }
+  if (!getBinaryNodeChild(frame, 'group')) return;
+  let group;
+  try {
+    group = groupSummary(extractGroupMetadata(frame));
+    jid(group.id, 'group');
+  } catch {
+    return;
+  }
+  finishCreation.run('accepted', JSON.stringify({ group }), account, id);
+}
+
+function groupCreationResult(account, requestId) {
+  const receipt = readCreation.get(account, requestId);
+  return { request_id: requestId, status: receipt?.status ?? 'unknown', ...JSON.parse(receipt?.result ?? '{}') };
+}
+
+async function createGroup(entry, args) {
+  const requestId = wireId(args.request_id);
+  const subject = textArgument(args.subject, 'a group subject');
+  const participants = Array.isArray(args.participants) && !args.participants.length ? [] : jids(args.participants);
+  const account = entry.account;
+  if (readCreation.get(account, requestId)) return groupCreationResult(account, requestId);
+
+  // Baileys' convenience groupCreate generates its group key and IQ ID internally.
+  // Use the same IQ with an explicit stanza ID so an authenticated reply can be
+  // stored even after the caller stopped waiting. Never reuse an uncertain ID.
+  const socket = entry.socket;
+  const id = socket.generateMessageTag();
+  startCreation.run(account, requestId, id);
+  try {
+    const response = await socket.query({
+      tag: 'iq', attrs: { id, type: 'set', xmlns: 'w:g2', to: '@g.us' },
+      content: [{ tag: 'create', attrs: { subject, key: requestId },
+        content: participants.map((jid) => ({ tag: 'participant', attrs: { jid } })) }],
+    });
+    if (response?.attrs?.id === id) recordCreationReceipt(account, response);
+  } catch {
+    // A known refusal is recorded from the correlated IQ, even when query()
+    // throws it. Connection failures keep the operation unresolved.
+  }
+  return groupCreationResult(account, requestId);
 }
 
 async function download(entry, { chat, id }) {
@@ -755,6 +854,7 @@ async function execute({ op, account, args = {} }) {
     return connect(account, true, expectedIds, saved?.phone || args.identity?.phone);
   }
   if (op === 'send_result') return sendResult(account, wireId(args.message_id));
+  if (op === 'group_create_result') return groupCreationResult(account, wireId(args.request_id));
   if (op === 'status') {
     const entry = sockets.get(account);
     if (entry) return accountStatus(entry);
@@ -768,7 +868,7 @@ async function execute({ op, account, args = {} }) {
   }
   if (op === 'remove_account') {
     if (sockets.has(account)) throw new Error('Disconnect this account before removing local data');
-    transaction(() => { dropAuth.run(account); dropContacts.run(account); dropOutgoing.run(account); });
+    transaction(() => { dropAuth.run(account); dropContacts.run(account); dropOutgoing.run(account); dropCreations.run(account); });
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     return { removed: true };
   }
@@ -834,7 +934,7 @@ async function execute({ op, account, args = {} }) {
     }
     case 'post_status': {
       const recipients = jids(args.audience);
-      if (!['text', 'image', 'video'].includes(args.type)) throw new Error('Unsupported Status media type');
+      if (!['text', 'image', 'video', 'voice'].includes(args.type)) throw new Error('Unsupported Status media type');
       const options = { broadcast: true, statusJidList: recipients, backgroundColor: '#303030', font: 0 };
       return args.type === 'text'
         ? send(entry, 'status@broadcast', { text: textArgument(args.text, 'Status text') }, args.message_id, options)
@@ -845,10 +945,7 @@ async function execute({ op, account, args = {} }) {
     case 'group_metadata':
       return groupSummary(await socket.groupMetadata(jid(args.chat, 'group')));
     case 'group_create':
-      return groupSummary(await socket.groupCreate(
-        textArgument(args.subject, 'a group subject'),
-        Array.isArray(args.participants) && !args.participants.length ? [] : jids(args.participants),
-      ));
+      return createGroup(entry, args);
     case 'group_members': {
       if (!['add', 'remove', 'promote', 'demote'].includes(args.action)) throw new Error('Unsupported participant action');
       const participants = jids(args.participants);
@@ -905,6 +1002,7 @@ const exposedErrors = new Set([
   'Disconnect the current WhatsApp device before pairing again', 'Unable to verify the original WhatsApp identity',
   'Message list limit must be between 1 and 30', 'The source message is not available in the recent messages for this chat',
   'Invalid attachment digest', 'The attachment changed after the owner selected it',
+  'Voice Status requires a mono Ogg Opus audio file',
 ]);
 const publicCodes = new Set([
   'offline', 'unpaired', 'timeout', 'connection_failed', 'session_unavailable', 'identity_unavailable',

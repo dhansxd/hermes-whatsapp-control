@@ -100,7 +100,7 @@ class OperationsTest(unittest.IsolatedAsyncioTestCase):
             return {"status": "accepted", "message_id": "unrelated-receipt"}
 
         for key, send in (("missing", result_missing_status), ("wrong-id", result_wrong_id)):
-            outcome = await ledger.run("send_text", "shop", payload, key, send)
+            outcome = await ledger.run("send_text", "shop", {**payload, "text": key}, key, send)
             self.assertEqual(outcome["status"], "unconfirmed")
 
     async def test_offline_and_invalid_are_distinct(self):
@@ -198,7 +198,7 @@ class OperationsTest(unittest.IsolatedAsyncioTestCase):
 
         unknown = await ledger.run("group_members", "shop", payload, "ambiguous", mismatch,
                                    target=f"{group}/{participant}")
-        rejected = await ledger.run("group_members", "shop", payload, "refused", forbidden,
+        rejected = await ledger.run("group_members", "shop", {**payload, "action": "promote"}, "refused", forbidden,
                                     target=f"{group}/{participant}")
         self.assertEqual(unknown["status"], "unconfirmed")
         self.assertEqual(rejected["member_result"]["status"], "403")
@@ -228,10 +228,70 @@ class OperationsTest(unittest.IsolatedAsyncioTestCase):
 
         async def matching_group(action, account, request):
             reads.append((action, account, request))
+            if action == "group_create_result":
+                return {"request_id": request["request_id"], "status": "unknown"}
             return {"id": group, "subject": "Fixture", "participants": [
                 {"id": "124356@lid", "phone": phone, "admin": "admin"}]}
 
         result = await ledger.reconcile("groups", matching_group)
         self.assertEqual([row["result"]["status"] for row in result],
                          ["unconfirmed", "satisfied", "unconfirmed", "satisfied"])
-        self.assertEqual(reads, [("group_metadata", "shop", {"chat": group})])
+        self.assertEqual(len(reads), 2)
+        self.assertIn(("group_metadata", "shop", {"chat": group}), reads)
+        self.assertIn(("group_create_result", "shop"), [read[:2] for read in reads])
+
+    async def test_group_creation_must_match_exact_receipt_across_restart(self):
+        participants = [f"1555010010{i}@s.whatsapp.net" for i in range(2)]
+        payload = {"subject": "Fixture", "participants": participants}
+        original = OperationLedger(self.db_path)
+        ids = []
+
+        async def lost(action, account, request):
+            self.assertEqual((action, account), ("group_create", "shop"))
+            ids.append(request["request_id"])
+            raise ConnectionError("No response")
+
+        try:
+            self.assertEqual((await original.run("group_create", "shop", payload, "first", lost))["status"], "unconfirmed")
+        finally:
+            original.close()
+        restarted = self.open()
+
+        async def wrong_group_receipt(action, account, request):
+            self.assertEqual((action, account, request), ("group_create_result", "shop", {"request_id": ids[0]}))
+            return {"request_id": "different", "status": "accepted", "group": {"id": "123456@g.us"}}
+
+        self.assertEqual((await restarted.reconcile("first", wrong_group_receipt))[0]["state"], "unconfirmed")
+        duplicate = await restarted.run("group_create", "shop", {**payload, "participants": participants[::-1]}, "second", lost)
+        self.assertEqual((duplicate["status"], duplicate["blocked_by_operation"]), ("blocked", "first"))
+        self.assertFalse(duplicate["retry_safe"])
+
+        async def exact_receipt(action, account, request):
+            return {"request_id": request["request_id"], "status": "accepted",
+                    "group": {"id": "123456@g.us", "subject": "Fixture"}}
+
+        result = (await restarted.reconcile("first", exact_receipt))[0]
+        self.assertEqual((result["state"], result["result"]["id"]), ("done", "123456@g.us"))
+        self.assertEqual((await restarted.run("group_create", "shop", payload, "first", lost))["id"], "123456@g.us")
+        self.assertEqual(len(ids), 1)
+
+        async def accepted(action, account, request):
+            return {"request_id": request["request_id"], "status": "accepted", "group": {"id": "234567@g.us"}}
+
+        self.assertEqual((await restarted.run("group_create", "shop", payload, "third", accepted))["id"], "234567@g.us")
+
+    async def test_new_operation_matching_uncertain_send_references_original(self):
+        ledger = self.open()
+        payload = {"chat": "15550100101@s.whatsapp.net", "text": "Fixture"}
+
+        async def lost(*args):
+            raise ConnectionError("No response")
+
+        async def should_not_send(*args):
+            self.fail("A new operation must not repeat the unresolved write")
+
+        await ledger.run("send_text", "shop", payload, "original", lost)
+        result = await ledger.run("send_text", "shop", payload, "duplicate", should_not_send)
+        self.assertEqual((result["status"], result["blocked_by_operation"]), ("blocked", "original"))
+        self.assertEqual((await ledger.reconcile("duplicate", should_not_send))[0]["state"], "blocked")
+        self.assertEqual(await ledger.run("send_text", "shop", payload, "duplicate", should_not_send), result)

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import sqlite3
 import uuid
 
@@ -11,6 +12,7 @@ from .runtime import BridgeError
 SEND_ACTIONS = {"send_text", "send_media", "post_status", "forward_message"}
 RETRYABLE = {"rejected", "unavailable"}
 KNOWN_FAILURES = {"unavailable", "invalid", "rejected"}
+GROUP_ID = re.compile(r"[0-9]+(?:-[0-9]+)?@g\.us\Z")
 
 
 def _digest(value):
@@ -27,6 +29,18 @@ def _failure(status, error=None):
     if error:
         result["error"] = error
     return result
+
+
+def _group_receipt(result, request_id):
+    if not isinstance(result, dict) or result.get("request_id") != request_id:
+        return None
+    status = result.get("status")
+    group = result.get("group")
+    if status == "accepted" and isinstance(group, dict) and GROUP_ID.fullmatch(str(group.get("id", ""))):
+        return "done", group
+    if status == "rejected":
+        return "rejected", {**result, **_failure("rejected", "WhatsApp declined group creation.")}
+    return None
 
 
 def _member_result(participant, changes):
@@ -47,6 +61,9 @@ def _member_result(participant, changes):
 
 
 def _group_check(action, payload):
+    if action == "group_create":
+        participants = sorted(set(payload.get("participants", [])))
+        return {"create_signature": _digest({"subject": payload.get("subject"), "participants": participants})}
     if action == "group_members" and len(payload.get("participants", [])) == 1:
         return {"chat": payload["chat"], "participant": payload["participants"][0], "action": payload["action"]}
     if action == "group_settings":
@@ -89,6 +106,8 @@ class OperationLedger:
                 if name not in columns:
                     self.db.execute(f"ALTER TABLE operations ADD COLUMN {name} TEXT")
             self.db.execute("CREATE INDEX IF NOT EXISTS operation_lookup ON operations(operation_id)")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS unresolved_targets ON operations(account,action,target)
+                WHERE state IN ('pending','partial')""")
 
     def close(self):
         self.db.close()
@@ -109,6 +128,17 @@ class OperationLedger:
         if state == "pending":
             return _failure("in_progress" if key in self._active else "unconfirmed")
         return recorded["result"]
+
+    def _unresolved_duplicate(self, key, account, action, target, signature, group_check):
+        rows = self.db.execute("""SELECT operation_id,value FROM operations
+            WHERE account=? AND action=? AND target IS ? AND key<>? AND state IN ('pending','partial')""",
+                              (account, action, target, key))
+        for operation_id, serialized in rows:
+            recorded = json.loads(serialized)
+            if (recorded["signature"] == signature or
+                    (action == "group_create" and group_check == recorded.get("group_check"))):
+                return operation_id or "unknown"
+        return None
 
     async def run(self, action, account, payload, operation_id, call, *, available=True, target=None):
         _check_id(operation_id)
@@ -136,29 +166,37 @@ class OperationLedger:
                 # not granular enough to retry individual members or settings safely.
                 return _failure("unconfirmed", "A previous aggregate operation must be checked in WhatsApp.")
 
-        message_id = "3EB0" + uuid.uuid4().hex[:18].upper() if action in SEND_ACTIONS else None
+        message_id = "3EB0" + uuid.uuid4().hex[:18].upper() if action in SEND_ACTIONS | {"group_create"} else None
         state = "pending" if available else "unavailable"
         result = None if available else _failure(state, "WhatsApp account is offline or being removed.")
         group_check = _group_check(action, payload)
+        blocked_by = self._unresolved_duplicate(key, account, action, target, signature, group_check)
+        if blocked_by:
+            state = "blocked"
+            result = {**_failure(state, "Check the previous unresolved WhatsApp operation first."),
+                      "blocked_by_operation": blocked_by}
         value = {"signature": signature, "result": result}
-        if group_check and available:
+        if group_check and state == "pending":
             value["group_check"] = group_check
         with self.db:
             self.db.execute("""INSERT INTO operations(key,account,state,value,operation_id,action,target,message_id)
                 VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
                 state=excluded.state,value=excluded.value,message_id=excluded.message_id""",
                 (key, account, state, json.dumps(value),
-                 operation_id, action, target, message_id if available else None))
-        if not available:
+                 operation_id, action, target, message_id if state == "pending" else None))
+        if state != "pending":
             return result
 
         self._active.add(key)
         try:
-            outgoing = {**payload, "message_id": message_id} if message_id else payload
+            id_key = "request_id" if action == "group_create" else "message_id"
+            outgoing = {**payload, id_key: message_id} if message_id else payload
             result = await call(action, account, outgoing)
             state = "done"
-            if message_id and (not isinstance(result, dict) or result.get("message_id") != message_id
-                               or result.get("status") != "accepted"):
+            if action == "group_create":
+                state, result = _group_receipt(result, message_id) or ("pending", _failure("unconfirmed"))
+            elif message_id and (not isinstance(result, dict) or result.get("message_id") != message_id
+                                 or result.get("status") != "accepted"):
                 state, result = "pending", _failure("unconfirmed")
             elif action == "group_members" and len(payload.get("participants", [])) == 1:
                 state, result = _member_result(payload["participants"][0], result or [])
@@ -183,25 +221,36 @@ class OperationLedger:
 
     def status(self, operation_id):
         _check_id(operation_id)
-        rows = self.db.execute("""SELECT key,account,action,target,state,value
+        rows = self.db.execute("""SELECT key,account,action,target,state,value,message_id
             FROM operations WHERE operation_id=? ORDER BY account,action,target""", (operation_id,))
         results = []
-        for key, account, action, target, state, value in rows:
+        for key, account, action, target, state, value, message_id in rows:
             result = self._known(key, state, json.loads(value))
+            if action == "group_create" and result.get("status") == "unconfirmed" and not message_id:
+                result["error"] = "This older group creation has no request receipt. Check WhatsApp before attempting it again."
             results.append({"account": account, "action": action, "target": target,
                             "state": result["status"] if state == "pending" else state, "result": result})
         return results
 
     async def reconcile(self, operation_id, call):
         _check_id(operation_id)
-        rows = self.db.execute("""SELECT key,account,state,value,message_id FROM operations
+        rows = self.db.execute("""SELECT key,account,action,state,value,message_id FROM operations
             WHERE operation_id=? AND state IN ('pending','partial')""", (operation_id,)).fetchall()
         groups = {}
-        for key, account, prior_state, value, message_id in rows:
+        for key, account, action, prior_state, value, message_id in rows:
             if key in self._active:
                 continue
             recorded = json.loads(value)
-            if message_id:
+            if action == "group_create" and message_id:
+                try:
+                    received = await call("group_create_result", account, {"request_id": message_id})
+                except (RuntimeError, OSError):
+                    continue
+                receipt = _group_receipt(received, message_id)
+                if receipt is None:
+                    continue
+                state, result = receipt
+            elif message_id:
                 try:
                     result = await call("send_result", account, {"message_id": message_id})
                 except (RuntimeError, OSError):
@@ -214,6 +263,8 @@ class OperationLedger:
                 if state == "rejected":
                     result = {**result, **_failure(state, "WhatsApp declined the send.")}
             elif check := recorded.get("group_check"):
+                if action == "group_create":
+                    continue
                 group_key = (account, check["chat"])
                 if group_key not in groups:
                     try:

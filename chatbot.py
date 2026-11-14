@@ -114,24 +114,72 @@ async def _run(argv, *, output_limit=0, timeout=45):
         raise
 
 
-async def _voice_file(command, reply, directory):
-    text_path = directory / "reply.txt"
-    output = directory / "synthesized.audio"
+def _hermes_speech(dispatch, reply, media_root):
+    # Keep this directory in the dispatch thread's custody. If a chat is paused
+    # while Hermes synthesizes audio, the thread still removes any late files.
+    with tempfile.TemporaryDirectory(prefix="speech-", dir=media_root) as temporary:
+        directory = Path(temporary)
+        raw = dispatch("text_to_speech", {"text": reply, "output_path": str(directory / "synthesized.mp3")})
+        result = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise ValueError("Hermes speech synthesis failed")
+        paths = result.get("file_paths") or [result.get("file_path")]
+        if not isinstance(paths, list) or not 1 <= len(paths) <= 32:
+            raise ValueError("invalid Hermes speech output")
+        clips = []
+        remaining = _MAX_AUDIO_BYTES
+        for item in paths:
+            if not isinstance(item, str) or not item:
+                raise ValueError("invalid Hermes speech output")
+            path = directory / item
+            if path.is_symlink() or not path.resolve().is_relative_to(directory):
+                raise ValueError("Hermes speech output is outside plugin storage")
+            if not path.is_file() or not 0 < path.stat().st_size <= remaining:
+                raise ValueError("invalid Hermes speech output")
+            with path.open("rb") as handle:
+                clip = handle.read(remaining + 1)
+            if not 0 < len(clip) <= remaining:
+                raise ValueError("invalid Hermes speech output")
+            clips.append(clip)
+            remaining -= len(clip)
+        return clips
+
+
+async def _voice_file(command, reply, directory, tts_dispatch):
     voice = directory / "reply.ogg"
-    text_path.write_text(reply, encoding="utf-8")
-    argv = [arg.replace("{input_path}", str(text_path)).replace("{output_path}", str(output))
-            for arg in command]
-    await _run(argv)
-    if output.is_symlink() or not output.is_file() or not 0 < output.stat().st_size <= _MAX_AUDIO_BYTES:
-        raise ValueError("invalid speech output")
-    with output.open("rb") as audio:
-        header = audio.read(47)
-    if (len(header) >= 47 and header.startswith(b"OggS\x00\x02")
-            and header[26:28] == b"\x01\x13" and header[28:38] == b"OpusHead\x01\x01"):
-        return output
-    await _run(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
-                "-i", str(output), "-map", "0:a:0", "-c:a", "libopus",
-                "-ar", "48000", "-ac", "1", "-fs", str(_MAX_AUDIO_BYTES), str(voice)])
+    if command:
+        text_path = directory / "reply.txt"
+        output = directory / "synthesized.audio"
+        text_path.write_text(reply, encoding="utf-8")
+        argv = [arg.replace("{input_path}", str(text_path)).replace("{output_path}", str(output))
+                for arg in command]
+        await _run(argv)
+        if output.is_symlink() or not output.is_file() or not 0 < output.stat().st_size <= _MAX_AUDIO_BYTES:
+            raise ValueError("invalid speech output")
+        inputs = [output]
+    else:
+        async with asyncio.timeout(45):
+            clips = await asyncio.to_thread(_hermes_speech, tts_dispatch, reply, directory.parent)
+        inputs = []
+        for index, clip in enumerate(clips):
+            output = directory / f"synthesized-{index}.audio"
+            output.write_bytes(clip)
+            inputs.append(output)
+    if len(inputs) == 1:
+        with inputs[0].open("rb") as audio:
+            header = audio.read(47)
+        if (len(header) >= 47 and header.startswith(b"OggS\x00\x02")
+                and header[26:28] == b"\x01\x13" and header[28:38] == b"OpusHead\x01\x01"):
+            return inputs[0]
+    argv = ["ffmpeg", "-nostdin", "-v", "error"]
+    for source in inputs:
+        argv.extend(["-protocol_whitelist", "file,pipe", "-i", str(source)])
+    if len(inputs) == 1:
+        argv.extend(["-map", "0:a:0"])
+    else:
+        streams = "".join(f"[{index}:a:0]" for index in range(len(inputs)))
+        argv.extend(["-filter_complex", f"{streams}concat=n={len(inputs)}:v=0:a=1[voice]", "-map", "[voice]"])
+    await _run([*argv, "-c:a", "libopus", "-ar", "48000", "-ac", "1", "-fs", str(_MAX_AUDIO_BYTES), str(voice)])
     if not voice.is_file() or not 0 < voice.stat().st_size < _MAX_AUDIO_BYTES:
         raise ValueError("invalid voice note")
     return voice
@@ -140,7 +188,7 @@ async def _voice_file(command, reply, directory):
 class Chatbot:
     def __init__(self, db_path, llm, transport, settings_for, is_active,
                  managed_identities=None, *, media_root=None,
-                 all_managed_identities=None, now=time.time):
+                 all_managed_identities=None, tts_dispatch=None, now=time.time):
         self._llm = llm
         self._transport = transport
         self._settings_for = settings_for
@@ -148,6 +196,7 @@ class Chatbot:
         self._managed_identities = managed_identities or (lambda _account: ())
         self._all_managed_identities = all_managed_identities or (lambda: ())
         self._media_root = Path(media_root).resolve() if media_root else None
+        self._tts_dispatch = tts_dispatch
         self._now = now
         self._last_pruned = 0
         self._chat_locks = WeakValueDictionary()
@@ -532,11 +581,11 @@ class Chatbot:
         mode = latest_settings.get("reply_mode", "text")
         command = latest_settings.get("tts_command")
         wants_voice = mode == "voice" or (mode == "match" and kind == "voice")
-        if self._media_root and wants_voice and command:
+        if self._media_root and wants_voice and (command or self._tts_dispatch):
             with tempfile.TemporaryDirectory(prefix="speech-", dir=self._media_root) as temp:
                 try:
-                    voice = await _voice_file(command, reply, Path(temp))
-                except (OSError, ValueError, TimeoutError):
+                    voice = await _voice_file(command, reply, Path(temp), self._tts_dispatch)
+                except (OSError, RuntimeError, ValueError, TimeoutError):
                     voice = None
                 try:
                     sent = await self._send(event, chat, generation, reply, voice)

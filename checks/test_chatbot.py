@@ -4,10 +4,12 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from chatbot import Chatbot
+from chatbot import Chatbot, _hermes_speech
 from settings import policy_patch
 
 
@@ -53,6 +55,8 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.downloaded = []
         self.sent = []
         self.voice_send_error = None
+        self.native_tts_calls = []
+        self.native_tts_result = "success"
         self.model = FakeLlm()
         self.settings = {
             "shop": {"dm_mode": "allowlist", "dm_allowlist": ["62811"], "history_limit": 2},
@@ -63,7 +67,24 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
 
     def create_bot(self):
         return Chatbot(self.directory / "chatbot.sqlite", self.model, self.transport, self.settings.get,
-                       lambda: self.active, media_root=self.media_root, now=lambda: self.now)
+                       lambda: self.active, media_root=self.media_root, tts_dispatch=self.native_tts,
+                       now=lambda: self.now)
+
+    def native_tts(self, tool_name, args):
+        self.native_tts_calls.append((tool_name, args))
+        self.assertEqual(tool_name, "text_to_speech")
+        self.assertEqual(set(args), {"text", "output_path"})
+        output = Path(args["output_path"])
+        self.assertEqual(output.parent.parent, self.media_root.resolve())
+        if self.native_tts_result == "failure":
+            return '{"success":false,"error":"unavailable fixture"}'
+        if self.native_tts_result == "outside":
+            output = self.directory / "outside.ogg"
+        else:
+            output = output.with_suffix(".ogg")
+        output.write_bytes(_OPUS)
+        return json.dumps({"success": True, "file_path": str(output), "file_paths": [str(output)],
+                           "media_tag": "MEDIA:/unused"})
 
     async def transport(self, op, account, args):
         if op == "download_media":
@@ -260,6 +281,79 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.settings["shop"]["tts_command"] = [str(self.directory / "missing-executable")]
         await self.bot.handle_event(self.event("voice-failure", text="", media={"type": "voice"}))
         self.assertEqual(self.sent[-1][0], "send_text")
+        self.assertEqual(list(self.media_root.iterdir()), [])
+        self.assertEqual(self.native_tts_calls, [])
+
+    async def test_voice_uses_native_hermes_speech_without_command_override(self):
+        self.settings["shop"].update(reply_mode="voice")
+        await self.bot.handle_event(self.event("native-voice"))
+        self.assertEqual(len(self.native_tts_calls), 1)
+        _, args = self.native_tts_calls[0]
+        self.assertEqual(args["text"], self.model.reply)
+        self.assertNotIn("tools", self.model.calls[-1])
+        op, _, payload, content = self.sent[-1]
+        self.assertEqual((op, payload["type"], content), ("send_media", "voice", _OPUS))
+        self.assertEqual(list(self.media_root.iterdir()), [])
+
+    async def test_native_speech_failure_or_untrusted_output_path_falls_back(self):
+        self.settings["shop"].update(reply_mode="voice")
+        for mode in ("failure", "outside"):
+            self.native_tts_result = mode
+            await self.bot.handle_event(self.event(mode))
+        self.assertEqual([send[0] for send in self.sent], ["send_text", "send_text"])
+        self.assertEqual(list(self.media_root.iterdir()), [])
+        self.assertEqual((self.directory / "outside.ogg").read_bytes(), _OPUS)
+
+    async def test_pause_during_native_tts_discards_the_completed_audio(self):
+        started, finish = Event(), Event()
+
+        def delayed_speech(tool_name, args):
+            started.set()
+            if not finish.wait(timeout=3):
+                raise ValueError("speech fixture was not released")
+            return self.native_tts(tool_name, args)
+
+        self.settings["shop"].update(reply_mode="voice")
+        self.bot._tts_dispatch = delayed_speech
+        task = asyncio.create_task(self.bot.handle_event(self.event("native-paused")))
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 3))
+            self.bot.pause("shop", "62811", 60)
+        finally:
+            finish.set()
+            await task
+        self.assertEqual(self.sent, [])
+        self.assertEqual(list(self.media_root.iterdir()), [])
+
+    async def test_cancel_native_tts_cleans_audio_written_after_cancellation(self):
+        started, finish, cleaned = Event(), Event(), Event()
+
+        def delayed_speech(tool_name, args):
+            started.set()
+            if not finish.wait(timeout=3):
+                raise ValueError("speech fixture was not released")
+            return self.native_tts(tool_name, args)
+
+        def track_cleanup(dispatch, reply, media_root):
+            try:
+                return _hermes_speech(dispatch, reply, media_root)
+            finally:
+                cleaned.set()
+
+        self.settings["shop"].update(reply_mode="voice")
+        self.bot._tts_dispatch = delayed_speech
+        with patch("chatbot._hermes_speech", track_cleanup):
+            task = asyncio.create_task(self.bot.handle_event(self.event("native-canceled")))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                self.active = False
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            finally:
+                finish.set()
+                self.assertTrue(await asyncio.to_thread(cleaned.wait, 3))
+        self.assertEqual(self.sent, [])
         self.assertEqual(list(self.media_root.iterdir()), [])
 
     async def test_voice_enable_can_change_without_editing_local_commands(self):

@@ -130,7 +130,16 @@ def run(ctx, entry, args):
             private_dir(root)
             st = Path(entry).stat()
             generation = (st.st_dev, st.st_ino)
-            run_service(root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation))
+
+            def dispatch_speech(name, payload):
+                from tools.registry import discover_builtin_tools, registry
+
+                if registry.get_entry(name) is None:
+                    discover_builtin_tools()
+                return ctx.dispatch_tool(name, payload)
+
+            run_service(root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation),
+                        tts_dispatch=dispatch_speech)
         elif args.action in {"pair", "repair"}:
             if not sys.stdout.isatty():
                 raise RuntimeError("Pairing requires a local interactive terminal for the QR.")

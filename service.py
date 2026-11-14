@@ -36,6 +36,19 @@ def file_digest(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def target_selection(action, args):
+    if action == "post_status":
+        return args.get("audience")
+    if action in SEND:
+        if "chats" in args:
+            return args["chats"]
+        if args.get("chat"):
+            if args["chat"] == "*":
+                raise ValueError("Select all synced contacts explicitly with chats=['*'].")
+            return [args["chat"]]
+    return None
+
+
 def job_target(action, payload):
     chat = payload.get("chat")
     if action == "group_members":
@@ -53,7 +66,7 @@ def results_list(status, key):
 
 
 class Service:
-    def __init__(self, root, llm, is_active):
+    def __init__(self, root, llm, is_active, *, tts_dispatch=None):
         self.root = root
         self.active = is_active
         self.stop = asyncio.Event()
@@ -72,7 +85,8 @@ class Service:
         with self.db:
             self.db.execute("CREATE TABLE IF NOT EXISTS plans(id TEXT PRIMARY KEY, turn TEXT, plan TEXT, authorized INTEGER DEFAULT 0)")
         self.bot = Chatbot(root / "chatbot.sqlite", llm, self.bot_transport, self.bot_settings,
-                           self.is_active, managed_identities=self.identities, media_root=root / "bridge" / "media")
+                           self.is_active, managed_identities=self.identities, media_root=root / "bridge" / "media",
+                           tts_dispatch=tts_dispatch)
 
     def is_active(self):
         return not self.stop.is_set() and not self.purging and self.active()
@@ -311,7 +325,7 @@ class Service:
             payload["limit"] = args["limit"]
         return await self.bridge.call(action, account, payload)
 
-    async def plan_account(self, account, action, args):
+    async def plan_account(self, account, action, args, targets):
         if account in self.removing:
             raise ValueError("The account is being removed or repaired.")
         if action == "configure":
@@ -344,16 +358,15 @@ class Service:
                 raise ValueError("Select the recent WhatsApp message to forward.")
             payload = {"source_chat": whatsapp_id(args.get("source_chat")), "source_id": args["source_id"]}
         if action in SEND:
-            chats = args.get("chats") or ([args["chat"]] if args.get("chat") else None)
-            return [{**payload, "chat": chat} for chat in await self.destinations(account, chats)]
+            return [{**payload, "chat": chat} for chat in await self.destinations(account, targets)]
         if action == "post_status":
-            if payload.get("type") not in {"text", "image", "video"}:
-                raise ValueError("Select text, image, or video for Status.")
+            if payload.get("type") not in {"text", "image", "video", "voice"}:
+                raise ValueError("Select text, image, video, or voice for Status.")
             if payload["type"] == "text" and (not isinstance(payload.get("text"), str) or not payload["text"].strip()):
                 raise ValueError("Supply Status text.")
             if payload["type"] != "text" and not payload.get("path"):
                 raise ValueError("Select a file to publish.")
-            payload["audience"] = await self.destinations(account, args.get("audience"), groups=False)
+            payload["audience"] = await self.destinations(account, targets, groups=False)
         if action in {"group_members", "group_settings"}:
             payload["chat"] = whatsapp_id(args.get("chat"))
             if not payload["chat"].endswith("@g.us"):
@@ -388,7 +401,8 @@ class Service:
         accounts = self.targets(args)
         if action == "set_default" and (len(accounts) != 1 or args.get("accounts") == ["*"] or not args.get("accounts")):
             raise ValueError("Select exactly one account label to use by default.")
-        operations = {account: await self.plan_account(account, action, args) for account in accounts}
+        targets = target_selection(action, args)
+        operations = {account: await self.plan_account(account, action, args, targets) for account in accounts}
         path = args.get("path")
         if path and action in {"send_media", "post_status"}:
             digest = await asyncio.to_thread(file_digest, path)
@@ -396,7 +410,7 @@ class Service:
                 for payload in jobs:
                     if payload.get("path"):
                         payload["expected_sha256"] = digest
-        all_contacts = ["*"] in (args.get("audience"), args.get("chats"))
+        all_contacts = targets == ["*"]
         names = await self.target_names(operations, action, all_contacts)
         plan = {"action": action, "accounts": operations,
                 "uses_default": args.get("accounts") is None,
@@ -634,7 +648,7 @@ class Service:
                 loop.remove_signal_handler(sig)
 
 
-def run_service(root, llm, active):
+def run_service(root, llm, active, *, tts_dispatch=None):
     # This lock also serializes state cleanup against startup.
     lock_dir = private_dir(socket_dir(root))
     with (lock_dir / "lock").open("a", encoding="utf-8") as lock:
@@ -646,4 +660,4 @@ def run_service(root, llm, active):
             raise RuntimeError("The worker lock changed during cleanup. Run setup or retry serve.")
         if not read_json(root / "setup.json").get("owner"):
             raise RuntimeError("Run hermes whatsapp-control setup first.")
-        asyncio.run(Service(root, llm, active).run())
+        asyncio.run(Service(root, llm, active, tts_dispatch=tts_dispatch).run())

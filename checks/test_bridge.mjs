@@ -17,6 +17,7 @@ const second = '15550100102@s.whatsapp.net';
 const group = '12000000000@g.us';
 const other = '12000000001@g.us';
 let sockets = 0;
+let stanzas = 0;
 export default function makeSocket({auth}) {
   const ev = new EventEmitter();
   const ws = new EventEmitter();
@@ -39,8 +40,45 @@ export default function makeSocket({auth}) {
     ]});
   });
   return {ev,ws,user,end:async()=>end(),logout:async()=>end(),
-    async sendMessage(chat, content, {messageId:id}) {
+    generateMessageTag: () => 'synthetic-stanza-' + (++stanzas),
+    async query(node) {
+      const id = node.attrs.id;
+      const create = node.content[0];
+      if (node.tag !== 'iq' || node.attrs.xmlns !== 'w:g2' || node.attrs.to !== '@g.us' ||
+          node.attrs.type !== 'set' || create.tag !== 'create' || !create.attrs.key) {
+        throw Error('Unexpected group creation request');
+      }
+      const subject = create.attrs.subject;
+      const groupNode = { tag:'group', attrs:{ id:'12000000002', subject }, content:create.content };
+      if (subject === 'Wrong receipt') {
+        const frame = { tag:'iq', attrs:{ id:'not-the-right-stanza', type:'result' }, content:[groupNode] };
+        ws.emit('CB:iq', frame);
+        return frame;
+      }
+      const frame = subject === 'Refused group'
+        ? { tag:'iq', attrs:{ id, type:'error' }, content:[{ tag:'error', attrs:{ code:'403' } }] }
+        : { tag:'iq', attrs:{ id, type:'result' }, content:[groupNode] };
+      if (subject === 'Delayed group') {
+        setTimeout(() => ws.emit('CB:iq', frame), 60);
+        return undefined;
+      }
+      ws.emit('CB:iq', frame);
+      if (subject === 'Refused group') throw Object.assign(new Error('protocol error'), {data:403});
+      return frame;
+    },
+    async sendMessage(chat, content, options) {
+      const {messageId:id} = options;
       const attrs = {id,from:chat};
+      if (chat === 'status@broadcast' && content.audio) {
+        if (!options.broadcast || options.statusJidList.length !== 1 || options.statusJidList[0] !== first) {
+          throw Error('Voice Status changed the selected audience');
+        }
+        if (!content.ptt || content.mimetype !== 'audio/ogg; codecs=opus' || !options.backgroundColor) {
+          throw Error('Voice Status is missing PTT metadata');
+        }
+        const file = await readFile(content.audio.url);
+        if (file.toString('ascii', 28, 36) !== 'OpusHead') throw Error('Expected the selected voice file');
+      }
       if (content.document) {
         if (content.fileName !== 'notice.txt') throw Error('Document name was not preserved');
         if ((await readFile(content.document.url,'utf8')) !== 'synthetic attachment') throw Error('Wrong snapshot');
@@ -98,6 +136,11 @@ function bridge(root) {
 const group = '12000000000@g.us';
 const other = '12000000001@g.us';
 const target = '15550100103@s.whatsapp.net';
+const monoOpus = Buffer.from(
+  'T2dnUwACAAAAAAAAAACE1o34AAAAAP4Cp1gBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAITWjfgBAAAABMu8rQE8' +
+  'T3B1c1RhZ3MMAAAATGF2ZjYzLjEuMTAyAQAAABwAAABlbmNvZGVyPUxhdmM2My4xLjEwMiBsaWJvcHVzT2dnUwAEeAwAAAAA' +
+  'AACE1o34AgAAAGAIrhsEAwMDA/j//vj//vj//g==', 'base64',
+);
 
 // The fake socket drives real bridge framing, cache and SQLite; no QR or message leaves the test.
 test('re-pair, forward, quoted image, receipts, and copied-profile guard', { timeout: 20000 }, async (t) => {
@@ -164,4 +207,69 @@ test('re-pair, forward, quoted image, receipts, and copied-profile guard', { tim
     { message_id: 'REJECTED_A1', status: 'rejected', rejection_status: 403 });
   assert.equal((await restarted.request('send_result', 'shop', { message_id: 'FORWARD_A1' })).result.status, 'accepted');
   await restarted.close();
+});
+
+test('group creation reconciles only exact IQ responses and keeps receipts across restart', { timeout: 20000 }, async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-group-receipt-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const live = bridge(temp);
+  t.after(live.close);
+  assert.equal((await live.request('pair')).ok, true);
+  const request = (subject, request_id) => live.request('group_create', 'shop', { subject, participants:[target], request_id });
+  const lookup = (request_id, account = 'shop') => live.request('group_create_result', account, { request_id });
+
+  assert.equal((await request('Wrong receipt', 'GROUP_WRONG01')).result.status, 'unknown');
+  assert.equal((await lookup('GROUP_WRONG01')).result.status, 'unknown');
+  assert.deepEqual((await request('Refused group', 'GROUP_REFUSED01')).result,
+    { request_id:'GROUP_REFUSED01', status:'rejected', rejection_status:403 });
+  assert.equal((await request('Delayed group', 'GROUP_DELAYED01')).result.status, 'unknown');
+  // The first request is unresolved and its repeated request ID must not trigger a new IQ.
+  assert.equal((await request('Immediate duplicate', 'GROUP_DELAYED01')).result.status, 'unknown');
+  const end = Date.now() + 1000;
+  let result;
+  do {
+    result = (await lookup('GROUP_DELAYED01')).result;
+    if (result.status !== 'unknown') break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  } while (Date.now() < end);
+  assert.equal(result.status, 'accepted');
+  assert.equal(result.group.id, '12000000002@g.us');
+  assert.equal(result.group.subject, 'Delayed group');
+  assert.equal(result.group.participants[0].id, target);
+  assert.equal((await lookup('GROUP_DELAYED01', 'other')).result.status, 'unknown');
+
+  await live.close();
+  const restarted = bridge(temp);
+  t.after(restarted.close);
+  assert.deepEqual((await restarted.request('group_create_result', 'shop', { request_id:'GROUP_DELAYED01' })).result, result);
+  assert.equal((await restarted.request('remove_account')).ok, true);
+  assert.equal((await restarted.request('group_create_result', 'shop', { request_id:'GROUP_DELAYED01' })).result.status, 'unknown');
+  await restarted.close();
+});
+
+test('Voice Status uses the selected audience and rejects incompatible media before dispatch', { timeout: 20000 }, async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-voice-status-test-'));
+  const live = bridge(path.join(temp, 'profile'));
+  t.after(async () => {
+    await live.close();
+    await rm(temp, { recursive: true, force: true });
+  });
+  assert.equal((await live.request('pair')).ok, true);
+  const voice = path.join(temp, 'sample.ogg');
+  await writeFile(voice, monoOpus);
+  const audience = ['15550100101'];
+  const base = { type: 'voice', path: voice, audience, message_id: 'VOICE_STATUS_1' };
+  const valid = await live.request('post_status', 'shop', { ...base, expected_sha256: createHash('sha256').update(monoOpus).digest('hex') });
+  assert.deepEqual(valid.result, { message_id: base.message_id, status: 'accepted' });
+  const invalid = { ...base, message_id: 'VOICE_STATUS_2' };
+  const stereoOpus = Buffer.from(monoOpus);
+  stereoOpus[37] = 2;
+  await writeFile(voice, stereoOpus);
+  const rejected = await live.request('post_status', 'shop', invalid);
+  assert.equal(rejected.code, 'invalid');
+  assert.match(rejected.error, /mono Ogg Opus/);
+  // A corrected file can use the same wire ID because the invalid file never reached the socket.
+  await writeFile(voice, monoOpus);
+  assert.equal((await live.request('post_status', 'shop', invalid)).result.status, 'accepted');
+  assert.deepEqual(await readdir(path.join(temp, 'profile', 'scratch')), []);
 });

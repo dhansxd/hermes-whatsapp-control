@@ -5,6 +5,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/pr
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -14,6 +15,12 @@ import { readFile } from 'node:fs/promises';
 export * from ${JSON.stringify(import.meta.resolve('baileys'))};
 const first = '15550100101@s.whatsapp.net';
 const second = '15550100102@s.whatsapp.net';
+const saved = '15550100104@s.whatsapp.net';
+const historical = '15550100105@s.whatsapp.net';
+const nameless = '15550100106@s.whatsapp.net';
+const savedLid = '4021@lid';
+const savedLidOnly = '4022@lid';
+const legacy = '15550100107@s.whatsapp.net';
 const group = '12000000000@g.us';
 const other = '12000000001@g.us';
 let sockets = 0;
@@ -31,6 +38,39 @@ export default function makeSocket({auth}) {
     auth.creds.me = user;
     ev.emit('creds.update',{});
     ev.emit('connection.update',{connection:'open'});
+    ev.emit('contacts.upsert', [
+      { id: saved, name: 'Saved contact' },
+      { id: savedLidOnly, lid: savedLidOnly, name: 'Saved LID-only contact' },
+      { id: nameless },
+      { id: user.id, name: 'Own account' },
+      ...(process.env.WA_FIXTURE_RESYNC === '1' ? [{ id: legacy, name: 'Resynced contact' }] : []),
+    ]);
+    ev.emit('messaging-history.set', { contacts: [
+      { id: historical, name: 'History only' },
+      { id: saved, name: 'Historical display name' },
+      { id: savedLid, phoneNumber: saved, name: 'Historical alias' },
+      { id: '1234567890123456789012345@lid', phoneNumber: saved, name: 'Malformed alias' },
+    ] });
+    if (process.env.WA_FIXTURE_SAVED_ALIASES === '1') {
+      const authoritative = '15550100108@s.whatsapp.net';
+      const conflicting = '15550100109@s.whatsapp.net';
+      const mapped = '15550100110@s.whatsapp.net';
+      ev.emit('contacts.upsert', [
+        { id: authoritative, phoneNumber: authoritative, lid: '4024@lid', name: 'Authoritative PN' },
+        { id: '4024@lid', name: 'Authoritative LID' },
+        { id: conflicting, lid: '4025@lid', name: 'Conflicting PN' },
+        { id: '4025@lid', name: 'Conflicting LID' },
+        { id: '4026@lid', name: 'Mapped LID' },
+        { id: '4027@lid', name: 'Unambiguous event mapping' },
+      ]);
+      ev.emit('lid-mapping.update', { lid: '4025@lid', pn: mapped });
+      ev.emit('lid-mapping.update', { lid: '4026@lid', pn: mapped });
+      ev.emit('lid-mapping.update', { lid: '4027@lid', pn: '15550100111@s.whatsapp.net' });
+      ev.emit('messaging-history.set', { contacts: [
+        { id: savedLidOnly, phoneNumber: historical, name: 'History-supplied phone' },
+        { id: '4024@lid', phoneNumber: historical, name: 'Stale phone for confirmed alias' },
+      ] });
+    }
     ev.emit('messages.upsert',{type:'notify',messages:[
       message(group,'IMAGE_ID',{imageMessage:image}),
       message(group,'QUOTE_IMAGE_ID',{extendedTextMessage:{text:'what is this?', contextInfo:{stanzaId:'IMAGE_ID',quotedMessage:{imageMessage:image}}}}),
@@ -109,9 +149,9 @@ if (mod.registerHooks) mod.registerHooks({ resolve: ${resolver} });
 else mod.register(${JSON.stringify(loader)});`;
 const bridgeScript = fileURLToPath(new URL('../bridge.mjs', import.meta.url));
 
-function bridge(root) {
+function bridge(root, env = process.env) {
   const child = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hook)}`, bridgeScript, root],
-    { stdio: ['pipe', 'pipe', 'inherit'] });
+    { env, stdio: ['pipe', 'pipe', 'inherit'] });
   const closed = new Promise((resolve, reject) => child.on('error', reject).on('close', resolve));
   const pending = new Map();
   const events = [];
@@ -141,6 +181,68 @@ const monoOpus = Buffer.from(
   'T3B1c1RhZ3MMAAAATGF2ZjYzLjEuMTAyAQAAABwAAABlbmNvZGVyPUxhdmM2My4xLjEwMiBsaWJvcHVzT2dnUwAEeAwAAAAA' +
   'AACE1o34AgAAAGAIrhsEAwMDA/j//vj//vj//g==', 'base64',
 );
+
+test('contact roster distinguishes saved names from history and empty upserts', { timeout: 20000 }, async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-contacts-test-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const legacy = '15550100107@s.whatsapp.net';
+  const legacyLid = '4023@lid';
+  const old = new DatabaseSync(path.join(temp, 'transport.sqlite3'));
+  try {
+    old.exec('CREATE TABLE contacts (account TEXT, id TEXT, value TEXT, PRIMARY KEY (account, id))');
+    old.prepare('INSERT INTO contacts VALUES (?, ?, ?)').run('shop', legacy, JSON.stringify({
+      id: legacy, phone: legacy, lid: legacyLid, name: 'Legacy contact name', confirmed: true,
+    }));
+  } finally {
+    old.close();
+  }
+  const live = bridge(temp);
+  try {
+    assert.equal((await live.request('pair')).ok, true);
+    const { result } = await live.request('contacts');
+    assert.deepEqual(result.map(({ phone, name, lid, saved }) => ({ phone, name, lid, saved }))
+      .sort((a, b) => (a.phone || a.lid).localeCompare(b.phone || b.lid)), [
+      { phone: '15550100104@s.whatsapp.net', name: 'Saved contact', lid: '4021@lid', saved: true },
+      { phone: '15550100105@s.whatsapp.net', name: 'History only', lid: '', saved: false },
+      { phone: legacy, name: 'Legacy contact name', lid: legacyLid, saved: false },
+      { phone: '', name: 'Saved LID-only contact', lid: '4022@lid', saved: true },
+    ]);
+  } finally {
+    await live.close();
+  }
+  const restarted = bridge(temp, { ...process.env, WA_FIXTURE_RESYNC: '1' });
+  try {
+    assert.equal((await restarted.request('connect')).ok, true);
+    const { result } = await restarted.request('contacts');
+    assert.deepEqual(result.find(({ id }) => id === legacy), {
+      id: legacy, phone: legacy, lid: legacyLid, name: 'Resynced contact', saved: true,
+    });
+  } finally {
+    await restarted.close();
+  }
+});
+
+test('saved contact query keeps original addresses and only unambiguous confirmed aliases', { timeout: 20000 }, async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-saved-aliases-test-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const live = bridge(temp, { ...process.env, WA_FIXTURE_SAVED_ALIASES: '1' });
+  try {
+    assert.equal((await live.request('pair')).ok, true);
+    const { result } = await live.request('contacts', 'shop', { saved_only: true });
+    assert.deepEqual(result.map(({ id, phone, lid, saved }) => [id, phone, lid, saved]), [
+      ['15550100104@s.whatsapp.net', '15550100104@s.whatsapp.net', '', true],
+      ['15550100108@s.whatsapp.net', '15550100108@s.whatsapp.net', '4024@lid', true],
+      ['15550100109@s.whatsapp.net', '15550100109@s.whatsapp.net', '', true],
+      ['4022@lid', '', '4022@lid', true],
+      ['4024@lid', '15550100108@s.whatsapp.net', '4024@lid', true],
+      ['4025@lid', '', '4025@lid', true],
+      ['4026@lid', '', '4026@lid', true],
+      ['4027@lid', '15550100111@s.whatsapp.net', '4027@lid', true],
+    ]);
+  } finally {
+    await live.close();
+  }
+});
 
 // The fake socket drives real bridge framing, cache and SQLite; no QR or message leaves the test.
 test('re-pair, forward, quoted image, receipts, and copied-profile guard', { timeout: 20000 }, async (t) => {

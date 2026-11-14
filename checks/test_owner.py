@@ -17,7 +17,7 @@ SPEC = importlib.util.spec_from_file_location(
 PLUGIN = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = PLUGIN
 SPEC.loader.exec_module(PLUGIN)
-from whatsapp_control_test.service import Service
+from whatsapp_control_test.service import Service, file_digest
 from whatsapp_control_test.owner_request import OwnerRequests, verify_request
 from whatsapp_control_test.runtime import BridgeError
 from whatsapp_control_test.settings import write_json
@@ -155,6 +155,21 @@ class OwnerTest(unittest.TestCase):
     owner = "15550100100"
     sender = owner + "@s.whatsapp.net"
 
+    def test_attachment_changed_after_path_validation_is_rejected_before_hashing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            attachment = Path(directory) / "selected.pdf"
+            outside = Path(directory) / "other.pdf"
+            outside.write_bytes(b"fixture")
+            attachment.symlink_to(outside)
+            with self.assertRaises(OSError), patch("hashlib.file_digest") as digest:
+                file_digest(attachment)
+            digest.assert_not_called()
+            attachment.unlink()
+            os.mkfifo(attachment)
+            with self.assertRaisesRegex(ValueError, "regular attachment"), patch("hashlib.file_digest") as digest:
+                file_digest(attachment)
+            digest.assert_not_called()
+
     def check(self, changes=None, *, fixed_chat=None):
         values = {
             "PLATFORM": "whatsapp", "CHAT_TYPE": "dm", "CHAT_ID": self.sender,
@@ -230,7 +245,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
 
             async def call(action, account, payload=None):
                 if action == "contacts":
-                    return [{"id": "15550100111@s.whatsapp.net"}]
+                    return [{"id": "15550100111@s.whatsapp.net", "saved": True}]
                 sends.append((action, account, payload["chat"]))
                 return {"message_id": payload["message_id"], "status": "accepted"}
 
@@ -318,12 +333,20 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(service.bot.close)
             service.accounts = {"shop": {}}
             contact = "15550100101@s.whatsapp.net"
-            service.bridge.call = AsyncMock(return_value=[{"id": contact, "name": "Sample"}])
+            historical = "15550100102@s.whatsapp.net"
+            service.bridge.call = AsyncMock(return_value=[
+                {"id": contact, "name": "Sample", "saved": True},
+                {"id": historical, "name": "History only", "saved": False},
+                {"id": "15550100103@s.whatsapp.net", "name": "Unconfirmed"},
+                "15550100104@s.whatsapp.net",
+            ])
             text = {"action": "send_text", "chat": contact, "audience": ["*"], "text": "Synthetic"}
             result = await service.owner("text-turn", "prepare", text)
             self.assertFalse(result["all_contacts"])
             self.assertEqual(result["accounts"]["shop"][0]["chat"], contact)
             self.assertEqual(result["lookup"]["shop"]["targets"], {contact: "Sample"})
+            explicit = await service.owner("historical-turn", "prepare", {**text, "chat": historical})
+            self.assertEqual(explicit["lookup"]["shop"]["targets"], {historical: "History only"})
             with self.assertRaisesRegex(ValueError, "chats="):
                 await service.owner("text-turn", "prepare", {**text, "chat": "*"})
             voice = root / "example.ogg"
@@ -336,6 +359,41 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
             plan = service.get_plan(result["operation_id"])[2]["accounts"]["shop"][0]
             self.assertEqual(plan["audience"], [contact])
             self.assertEqual(len(plan["expected_sha256"]), 64)
+            service.bridge.call.assert_awaited_with("contacts", "shop", {"saved_only": True})
+
+            saved_id = "5021@lid"
+            service.bridge.call = AsyncMock(return_value=[{"id": saved_id, "phone": historical, "saved": True}])
+            result = await service.owner("saved-lid-turn", "prepare", status)
+            plan = service.get_plan(result["operation_id"])[2]["accounts"]["shop"][0]
+            self.assertEqual(plan["audience"], [saved_id])
+
+    async def test_legacy_all_contact_plan_keeps_receipts_without_retrying_its_old_audience(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = Service(Path(directory), None, lambda: True)
+            self.addCleanup(service.ledger.close)
+            self.addCleanup(service.bot.close)
+            service.accounts = {"shop": {}}
+            service.ready = {"shop": {"status": "connected"}}
+            service.bridge.call = AsyncMock(side_effect=[
+                [{"id": "15550100101@s.whatsapp.net", "saved": True}],
+                BridgeError("Synthetic rejection", "rejected"),
+            ])
+            prepared = await service.prepare_operation("original", {
+                "action": "send_text", "chats": ["*"], "text": "Synthetic",
+            })
+            identifier = prepared["operation_id"]
+            result = await service.execute_operation("original", identifier, retry=False)
+            self.assertEqual(result["results"][0]["state"], "rejected")
+            _, _, plan = service.get_plan(identifier)
+            del plan["saved_contacts_only"]
+            with service.db:
+                service.db.execute("UPDATE plans SET plan=? WHERE id=?", (json.dumps(plan), identifier))
+
+            status = await service.operation_status(identifier)
+            self.assertEqual(status["results"], result["results"])
+            with self.assertRaisesRegex(ValueError, "older contact list"):
+                await service.execute_operation("retry", identifier, retry=True)
+            self.assertEqual(service.bridge.call.await_count, 2)
 
     async def test_unlink_preserves_other_accounts_receipts_and_retry_scope(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -528,7 +586,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
             async def call(op, account, args=None):
                 calls.append((op, account, args))
                 if op == "contacts":
-                    return [{"id": chat} for chat in contacts]
+                    return [{"id": chat, "saved": True} for chat in contacts]
                 if op == "logout":
                     return {"unlink_requested": True, "remote_unlink_confirmed": False}
                 if op == "send_text":

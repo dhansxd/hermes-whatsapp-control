@@ -1,15 +1,20 @@
 """Private local protocol and plugin activation checks."""
 
 import asyncio
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import stat
 
 from .settings import PLUGIN, private_dir
 
 
 MAX_FRAME = 2 * 1024 * 1024
+_BRIDGE_TIMEOUT = 50
+_DOWNLOAD_NAME = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.(?:jpg|png|webp|ogg|bin)\Z")
 
 
 class ServiceStopped(RuntimeError):
@@ -94,6 +99,7 @@ class Bridge:
         self.process = None
         self.reader = None
         self.pending = {}
+        self.downloads = {}
         self.sequence = 0
 
     async def start(self):
@@ -107,6 +113,32 @@ class Bridge:
         )
         self.reader = asyncio.create_task(self._read())
 
+    def _discard_download(self, result):
+        raw = result.get("path") if isinstance(result, dict) else None
+        if not isinstance(raw, str):
+            return
+        path = Path(raw)
+        if not _DOWNLOAD_NAME.fullmatch(path.name):
+            return
+        try:
+            root = self.root.resolve(strict=True)
+            if self.root.is_symlink() or path.parent not in {self.root / "bridge" / "media", root / "bridge" / "media"}:
+                return
+            # Use directory descriptors so swapping a scratch directory cannot redirect unlink.
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            with ExitStack() as opened:
+                descriptor = None
+                for name in (root, "bridge", "media"):
+                    descriptor = os.open(name, flags, dir_fd=descriptor)
+                    opened.callback(os.close, descriptor)
+                    if os.fstat(descriptor).st_uid != os.getuid():
+                        return
+                info = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+                    os.unlink(path.name, dir_fd=descriptor)
+        except (OSError, RuntimeError, ValueError):
+            pass
+
     async def _read(self):
         try:
             while line := await self.process.stdout.readline():
@@ -114,7 +146,15 @@ class Bridge:
                 if message.get("event"):
                     self.on_event(message)
                     continue
-                pending = self.pending.get(message.get("id"))
+                identifier = message.get("id")
+                pending = self.pending.get(identifier)
+                if identifier in self.downloads:
+                    expiry = self.downloads.pop(identifier)
+                    if expiry:
+                        expiry.cancel()
+                    if message.get("ok") and (pending is None or pending.done()):
+                        self._discard_download(message.get("result"))
+                        continue
                 if pending is not None and not pending.done():
                     if message.get("ok"):
                         pending.set_result(message.get("result"))
@@ -124,6 +164,10 @@ class Bridge:
         except (OSError, ValueError):
             pass
         finally:
+            for expiry in self.downloads.values():
+                if expiry:
+                    expiry.cancel()
+            self.downloads.clear()
             for pending in self.pending.values():
                 if not pending.done():
                     pending.set_exception(RuntimeError("WhatsApp transport stopped before returning a result."))
@@ -134,16 +178,34 @@ class Bridge:
                               "unavailable")
         self.sequence += 1
         identifier = str(self.sequence)
-        pending = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        pending = loop.create_future()
         self.pending[identifier] = pending
+        if op == "download_media":
+            self.downloads[identifier] = None
+        sent, received = False, False
         try:
             self.process.stdin.write(encode_frame({"id": identifier, "op": op, "account": account, "args": args or {}}))
+            sent = True
             await self.process.stdin.drain()
-            return await asyncio.wait_for(pending, 180 if op in {"pair", "repair"} else 50)
+            result = await asyncio.wait_for(pending, 180 if op in {"pair", "repair"} else _BRIDGE_TIMEOUT)
+            received = True
+            return result
         except TimeoutError as error:
             raise RuntimeError("WhatsApp did not confirm the result in time.") from error
         finally:
             self.pending.pop(identifier, None)
+            if op == "download_media" and not received:
+                if pending.done() and not pending.cancelled() and pending.exception() is None:
+                    self._discard_download(pending.result())
+                if identifier in self.downloads:
+                    if sent:
+                        # A Node download normally settles within 30 seconds. Keep only the request ID
+                        # for a bounded window to reclaim a file that was already in flight.
+                        self.downloads[identifier] = loop.call_later(
+                            _BRIDGE_TIMEOUT, self.downloads.pop, identifier, None)
+                    else:
+                        self.downloads.pop(identifier)
 
     async def close(self):
         if self.process is None:

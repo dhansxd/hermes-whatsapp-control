@@ -8,6 +8,7 @@ import json
 import mimetypes
 import os
 import signal
+import stat
 import sys
 from pathlib import Path
 
@@ -32,7 +33,10 @@ def whatsapp_id(raw, *, groups=True):
 
 
 def file_digest(path):
-    with Path(path).open("rb") as handle:
+    # Recheck at the point of reading, after the gateway has validated the path.
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("Select a regular attachment file.")
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
@@ -330,7 +334,9 @@ class Service:
     def synced_recipients(self, contacts):
         normalized = []
         for contact in contacts:
-            raw = contact if isinstance(contact, str) else contact.get("phone") or contact.get("id")
+            if not isinstance(contact, dict) or contact.get("saved") is not True:
+                continue
+            raw = contact.get("id")
             try:
                 normalized.append(whatsapp_id(raw, groups=False))
             except ValueError:
@@ -489,7 +495,8 @@ class Service:
                 continue
             records = []
             try:
-                records = results_list(await self.bridge.call("contacts", account), "contacts")
+                options = {"saved_only": True} if all_contacts else None
+                records = results_list(await self.bridge.call("contacts", account, options), "contacts")
             except (RuntimeError, OSError):
                 if all_contacts:
                     raise
@@ -508,6 +515,7 @@ class Service:
                 "uses_default": scope is None,
                 "all_accounts": scope == ["*"],
                 "all_contacts": all_contacts,
+                "saved_contacts_only": all_contacts,
                 "lookup": names}
         self.check_active()
         if any(self.accounts.get(account) is not pairing for account, pairing in pairings.items()):
@@ -620,6 +628,8 @@ class Service:
             raise ValueError("This operation must be authorized in its owner turn.")
         if operation_id in self.active_plans or (authorized and not retry):
             return await self.operation_status(operation_id)
+        if plan["all_contacts"] and plan.get("saved_contacts_only") is not True:
+            raise ValueError("This operation used an older contact list. Check its receipt status and select recipients in a new request.")
         action = plan["action"]
         if not plan["accounts"].keys() <= self.accounts.keys():
             raise ValueError("An account from this operation was unlinked.")

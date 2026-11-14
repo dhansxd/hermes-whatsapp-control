@@ -74,34 +74,32 @@ def cleanup(root, purge):
     if not purge:
         show({"stopping": True, "data_retained": root.exists()})
         return
-    saved_accounts = sorted(read_json(root / "accounts.json")) if root.exists() else []
-    if not results and saved_accounts:
-        results = [{"account": account, "local_removed": True, "remote_unlinked": False} for account in saved_accounts]
-    if directory.is_dir() and not directory.is_symlink() and directory.stat().st_uid == os.getuid():
-        with (directory / "lock").open("a", encoding="utf-8") as lock:
-            deadline = time.monotonic() + 12
-            while True:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError as error:
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("The worker has not exited. Stop it before purging.") from error
-                    time.sleep(0.1)
-            if root.exists():
-                if root.is_symlink() or root.stat().st_uid != os.getuid():
-                    raise ValueError("Plugin data directory ownership could not be verified.")
-                shutil.rmtree(root)
-            path.unlink(missing_ok=True)
-            (directory / "lock").unlink()
+    lock_path = private_dir(directory) / "lock"
+    with lock_path.open("a", encoding="utf-8") as lock:
+        deadline = time.monotonic() + 12
+        while True:
             try:
-                directory.rmdir()
-            except OSError:
-                pass
-    elif root.exists():
-        if root.is_symlink() or root.stat().st_uid != os.getuid():
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("The worker has not exited. Stop it before purging.") from error
+                time.sleep(0.1)
+        if not lock_path.exists() or not os.path.samestat(os.fstat(lock.fileno()), lock_path.stat()):
+            raise RuntimeError("The worker lock changed during cleanup. Retry purging.")
+        if root.is_symlink() or (root.exists() and root.stat().st_uid != os.getuid()):
             raise ValueError("Plugin data directory ownership could not be verified.")
-        shutil.rmtree(root)
+        if root.exists():
+            if not results:
+                results = [{"account": account, "local_removed": True, "remote_unlinked": False}
+                           for account in sorted(read_json(root / "accounts.json"))]
+            shutil.rmtree(root)
+        path.unlink(missing_ok=True)
+        lock_path.unlink()
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
     show({"local_data_removed": True, "accounts": results,
           "note": "Confirm devices with remote_unlinked=false in WhatsApp Linked Devices."})
 
@@ -156,11 +154,15 @@ def run(ctx, entry, args):
             show(invoke(root, "configure", {"accounts": [account_id(args.account)], "policy": json.loads(raw)}))
         elif args.action == "cleanup":
             cleanup(root, args.purge)
-        elif args.action == "status" and not (socket_dir(root) / "rpc").exists():
-            accounts = read_json(root / "accounts.json")
-            default = read_json(root / "setup.json").get("default_account")
-            show({"running": False, "default_account": default if default in accounts else None,
-                  "accounts": {account: {"status": "offline"} for account in accounts}})
+        elif args.action == "status":
+            try:
+                status = invoke(root, "status")
+            except ServiceStopped:
+                accounts = read_json(root / "accounts.json")
+                default = read_json(root / "setup.json").get("default_account")
+                status = {"running": False, "default_account": default if default in accounts else None,
+                          "accounts": {account: {"status": "offline"} for account in accounts}}
+            show(status)
         else:
             show(invoke(root, args.action))
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

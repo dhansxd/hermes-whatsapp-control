@@ -67,6 +67,12 @@ db.exec(`
     value TEXT NOT NULL,
     PRIMARY KEY (account, id)
   );
+  CREATE TABLE IF NOT EXISTS contact_aliases (
+    account TEXT NOT NULL,
+    lid TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    PRIMARY KEY (account, lid, phone)
+  );
   CREATE TABLE IF NOT EXISTS runtime_identity (
     id INTEGER PRIMARY KEY CHECK (id = 1), root_hash TEXT NOT NULL
   );
@@ -111,6 +117,14 @@ const putContact = db.prepare(`
   ON CONFLICT (account, id) DO UPDATE SET value = excluded.value
 `);
 const dropContacts = db.prepare('DELETE FROM contacts WHERE account = ?');
+const saveContactAlias = db.prepare('INSERT OR IGNORE INTO contact_aliases VALUES (?, ?, ?)');
+const listContactAliases = db.prepare(`
+  SELECT lid, phone FROM (
+    SELECT lid, phone, count(*) OVER (PARTITION BY lid) lids, count(*) OVER (PARTITION BY phone) phones
+    FROM contact_aliases WHERE account = ?
+  ) WHERE lids = 1 AND phones = 1
+`);
+const dropContactAliases = db.prepare('DELETE FROM contact_aliases WHERE account = ?');
 const getOutgoing = db.prepare('SELECT status, rejection_status FROM outgoing WHERE account = ? AND id = ?');
 const startOutgoing = db.prepare("INSERT OR REPLACE INTO outgoing VALUES (?, ?, 'unknown', NULL)");
 const updateOutgoing = db.prepare('UPDATE outgoing SET status = ?, rejection_status = ? WHERE account = ? AND id = ?');
@@ -208,6 +222,9 @@ function normalized(value, fallback = '') {
   return jidNormalizedUser(value) || fallback;
 }
 
+const phoneJid = /^\d{1,24}(?:-\d{1,24})?@s\.whatsapp\.net$/;
+const lidJid = /^\d{1,24}(?:-\d{1,24})?@lid$/;
+
 function jid(value, domain) {
   const id = typeof value === 'string' && /^\d{5,20}$/.test(value)
     ? `${value}@s.whatsapp.net`
@@ -292,21 +309,29 @@ function rejectPairing(entry, socket, error) {
   });
 }
 
-function updateContacts(account, changes, confirmed = false) {
+function updateContacts(account, changes, fromContactSync = false, fromAliasSync = false) {
   if (!changes?.length) return;
   transaction(() => {
     for (const change of changes) {
       const id = normalized(change.id);
       if (!id.endsWith('@lid') && !id.endsWith('@s.whatsapp.net')) continue;
       const old = decode(getContact.get(account, id));
+      const named = typeof change.name === 'string' && Boolean(change.name.trim());
+      // A legacy confirmed flag could come from an empty upsert followed by chat history.
+      const saved = old?.saved === true || (fromContactSync && named);
       const contact = {
         id,
         lid: normalized(change.lid, old?.lid ?? (id.endsWith('@lid') ? id : '')),
         phone: normalized(change.phoneNumber, old?.phone ?? (id.endsWith('@s.whatsapp.net') ? id : '')),
-        name: typeof change.name === 'string' ? change.name : (old?.name ?? ''),
-        confirmed: confirmed || Boolean(old?.confirmed),
+        name: named && (fromContactSync || !old?.saved) ? change.name : (old?.name ?? ''),
+        saved,
       };
       putContact.run(account, id, JSON.stringify(contact));
+      if ((fromContactSync && named) || fromAliasSync) {
+        const lid = lidJid.test(id) ? id : normalized(change.lid);
+        const phone = phoneJid.test(id) ? id : normalized(change.phoneNumber);
+        if (lidJid.test(lid) && phoneJid.test(phone)) saveContactAlias.run(account, lid, phone);
+      }
     }
   });
 }
@@ -440,7 +465,7 @@ function openSocket(entry) {
   });
   socket.ev.on('lid-mapping.update', ({ lid, pn }) => {
     if (!boundSocket(entry, socket) || entry.stagedAuth) return;
-    updateContacts(entry.account, [{ id: lid, phoneNumber: pn }, { id: pn, lid }]);
+    updateContacts(entry.account, [{ id: lid, phoneNumber: pn }, { id: pn, lid }], false, true);
   });
   socket.ev.on('contacts.upsert', (contacts) => {
     if (boundSocket(entry, socket) && !entry.stagedAuth) updateContacts(entry.account, contacts, true);
@@ -868,7 +893,13 @@ async function execute({ op, account, args = {} }) {
   }
   if (op === 'remove_account') {
     if (sockets.has(account)) throw new Error('Disconnect this account before removing local data');
-    transaction(() => { dropAuth.run(account); dropContacts.run(account); dropOutgoing.run(account); dropCreations.run(account); });
+    transaction(() => {
+      dropAuth.run(account);
+      dropContacts.run(account);
+      dropContactAliases.run(account);
+      dropOutgoing.run(account);
+      dropCreations.run(account);
+    });
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     return { removed: true };
   }
@@ -882,14 +913,36 @@ async function execute({ op, account, args = {} }) {
     const contacts = new Map();
     const own = sockets.get(account)?.identity ?? identity(decode(getKey.get(account, 'creds', 'current'))?.me);
     const ownIds = new Set([own?.id, own?.phone, own?.lid].filter(Boolean));
+    const savedOnly = args.saved_only === true;
+    const aliases = new Map();
+    if (savedOnly) {
+      for (const { lid, phone } of listContactAliases.all(account)) {
+        aliases.set(lid, phone);
+        aliases.set(phone, lid);
+      }
+    }
     for (const row of listContacts.all(account)) {
       const contact = decode(row);
-      if ((!contact.confirmed && !contact.name) || [contact.id, contact.phone, contact.lid].some((id) => ownIds.has(id))) continue;
-      const key = contact.phone || contact.id;
-      if (!contacts.has(key) || contact.name) {
-        const { confirmed: _confirmed, ...publicContact } = contact;
-        contacts.set(key, publicContact);
+      const saved = contact.saved === true;
+      if (savedOnly) {
+        const { id, name } = contact;
+        if (!saved || !name?.trim() || (!phoneJid.test(id) && !lidJid.test(id))) continue;
+        const alias = aliases.get(id);
+        if (ownIds.has(id) || ownIds.has(alias)) continue;
+        contacts.set(id, { id, name, saved, phone: phoneJid.test(id) ? id : alias || '',
+          lid: lidJid.test(id) ? id : alias || '' });
+        continue;
       }
+      if (!contact.name?.trim() || [contact.id, contact.phone, contact.lid].some((id) => ownIds.has(id))) continue;
+      if (!phoneJid.test(contact.id) && !lidJid.test(contact.id)) continue;
+      const phone = phoneJid.test(contact.phone) ? contact.phone : '';
+      const lid = lidJid.test(contact.lid) ? contact.lid : '';
+      const key = phone || contact.id;
+      const previous = contacts.get(key);
+      const current = { id: contact.id, name: contact.name, phone, lid };
+      const preferred = previous?.saved && !saved ? previous : current;
+      contacts.set(key, { ...preferred, lid: preferred.lid || previous?.lid || lid,
+        saved: saved || Boolean(previous?.saved) });
     }
     return [...contacts.values()];
   }

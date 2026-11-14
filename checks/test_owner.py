@@ -45,6 +45,8 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
             async def worker(root, verb, request):
                 if request["action"] == "prepare":
                     return {"operation_id": "frozen-op", "action": "send_text", "accounts": {"shop": []}}
+                if request["action"] == "operation_status":
+                    return {"operation": None, "results": []}
                 return {"operation_id": "frozen-op"}
 
             fake_rpc = AsyncMock(side_effect=worker)
@@ -139,6 +141,14 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                 llm.acomplete_structured.side_effect = record_internal_turn
                 self.assertIn("changed before execution", (await dispatch("turn-4"))["error"])
                 self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["prepare"])
+
+                record("turn-5", "Coba ulang operasi tadi", "message-5")
+                llm.reset_mock()
+                fake_rpc.reset_mock()
+                error = await dispatch("turn-5", action="retry_operation")
+                self.assertIn("Only receipt status can be checked", error["error"])
+                self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["operation_status"])
+                llm.acomplete_structured.assert_not_awaited()
 
 
 class OwnerTest(unittest.TestCase):
@@ -326,6 +336,185 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
             plan = service.get_plan(result["operation_id"])[2]["accounts"]["shop"][0]
             self.assertEqual(plan["audience"], [contact])
             self.assertEqual(len(plan["expected_sha256"]), 64)
+
+    async def test_unlink_preserves_other_accounts_receipts_and_retry_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = Service(root, None, lambda: True)
+            self.addCleanup(service.db.close)
+            self.addCleanup(service.bot.close)
+            service.accounts = {"shop": {}, "personal": {}}
+            service.ready = {label: {"status": "connected"} for label in service.accounts}
+            first, second = "15550100101@s.whatsapp.net", "15550100102@s.whatsapp.net"
+            sends = []
+            settled = False
+
+            async def bridge(action, account, payload=None):
+                if action == "contacts":
+                    return [{"id": first, "name": f"{account} contact"}]
+                if action == "send_result":
+                    self.assertEqual(account, "personal")
+                    self.assertEqual(payload["message_id"], sends[2][2])
+                    return {"message_id": payload["message_id"], "status": "accepted"}
+                if action == "send_text":
+                    sends.append((account, payload["chat"], payload["message_id"]))
+                    if account == "personal" and not settled:
+                        if payload["chat"] == first:
+                            raise BridgeError("Synthetic timeout", "unknown")
+                        raise BridgeError("Synthetic rejection", "rejected")
+                    return {"message_id": payload["message_id"], "status": "accepted"}
+                return {}
+
+            service.bridge.call = bridge
+            # The wildcard uses the stored account order, with shop first.
+            plan = await service.prepare_operation("turn-1", {
+                "action": "send_text", "accounts": ["*"], "chats": [first, second], "text": "Synthetic",
+            })
+            operation_id = plan["operation_id"]
+            await service.execute_operation("turn-1", operation_id, retry=False)
+            await service.unlink("shop")
+            stored = service.get_plan(operation_id)[2]
+            self.assertEqual(list(stored["accounts"]), ["personal"])
+            self.assertEqual(list(stored["lookup"]), ["personal"])
+            repeated = await service.prepare_operation("repeat-turn", {
+                "action": "send_text", "accounts": ["personal"], "chat": first, "text": "Synthetic",
+            })
+            blocked = await service.execute_operation("repeat-turn", repeated["operation_id"], retry=False)
+            self.assertEqual(blocked["results"][0]["result"]["blocked_by_operation"], operation_id)
+            status = await service.operation_status(operation_id)
+            self.assertTrue(status["operation"]["scope_changed"])
+            self.assertEqual([result["state"] for result in status["results"]], ["done", "rejected"])
+            service.accounts["shop"] = {"_identity": {"id": "15550100115@s.whatsapp.net"}}
+            service.ready["shop"] = {"status": "connected"}
+            self.assertEqual((await service.operation_status(operation_id))["operation"]["counts"], {"personal": 2})
+            settled = True
+            retried = await service.execute_operation("retry-turn", operation_id, retry=True)
+            self.assertEqual([result["state"] for result in retried["results"]], ["done", "done"])
+            self.assertEqual([(account, chat) for account, chat, _ in sends], [
+                ("shop", first), ("shop", second), ("personal", first), ("personal", second), ("personal", second),
+            ])
+
+    async def test_unlink_prevents_recreating_an_old_approval_with_a_reused_label(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = Service(Path(directory), None, lambda: True)
+            self.addCleanup(service.db.close)
+            self.addCleanup(service.bot.close)
+            service.accounts = {"shop": {}}
+            service.bridge.call = AsyncMock(return_value={})
+            args = {"action": "send_text", "accounts": ["shop"], "chat": "15550100101", "text": "Synthetic"}
+            prepared = await service.prepare_operation("turn-1", args)
+            await service.unlink("shop")
+            service.accounts["shop"] = {"_identity": {"id": "15550100116@s.whatsapp.net"}}
+            service.ready["shop"] = {"status": "connected"}
+            with self.assertRaisesRegex(ValueError, "unlinked"):
+                await service.prepare_operation("turn-1", args)
+            with self.assertRaisesRegex(ValueError, "unlinked"):
+                await service.execute_operation("turn-1", prepared["operation_id"], retry=False)
+            self.assertFalse(any(call.args[0] == "send_text" for call in service.bridge.call.await_args_list))
+
+    async def test_prepare_detects_unlink_during_recipient_lookup_even_when_label_is_reused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = Service(Path(directory), None, lambda: True)
+            self.addCleanup(service.db.close)
+            self.addCleanup(service.bot.close)
+            service.accounts = {"shop": {}}
+            looking_up, resume_lookup = asyncio.Event(), asyncio.Event()
+
+            async def bridge(action, account, payload=None):
+                if action == "contacts":
+                    looking_up.set()
+                    await resume_lookup.wait()
+                    return []
+                return {}
+
+            service.bridge.call = bridge
+            args = {"action": "send_text", "accounts": ["shop"], "chat": "15550100101", "text": "Synthetic"}
+            preparing = asyncio.create_task(service.prepare_operation("turn-1", args))
+            await asyncio.wait_for(looking_up.wait(), 3)
+            try:
+                await service.unlink("shop")
+                service.accounts["shop"] = {"_identity": {"id": "15550100116@s.whatsapp.net"}}
+            finally:
+                resume_lookup.set()
+            with self.assertRaisesRegex(ValueError, "unlinked"):
+                await preparing
+            self.assertEqual(service.db.execute("SELECT COUNT(*) FROM plans").fetchone(), (0,))
+
+    async def test_existing_orphan_receipt_can_be_checked_but_cannot_be_retried(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = Service(Path(directory), None, lambda: True)
+            self.addCleanup(service.db.close)
+            self.addCleanup(service.bot.close)
+            service.accounts = {"personal": {}}
+            service.ready = {"personal": {"status": "connected"}}
+            sent_id = None
+
+            async def bridge(action, account, payload=None):
+                nonlocal sent_id
+                if action == "send_text":
+                    self.assertIsNone(sent_id)
+                    sent_id = payload["message_id"]
+                    raise BridgeError("Synthetic timeout", "unknown")
+                if action == "send_result":
+                    self.assertEqual((account, payload["message_id"]), ("personal", sent_id))
+                    return {"message_id": sent_id, "status": "accepted"}
+                return []
+
+            service.bridge.call = bridge
+            args = {"action": "send_text", "chat": "15550100101", "text": "Synthetic"}
+            plan = await service.prepare_operation("turn-1", args)
+            operation_id = plan["operation_id"]
+            await service.execute_operation("turn-1", operation_id, retry=False)
+            with service.db:
+                service.db.execute("DELETE FROM plans WHERE id=?", (operation_id,))
+            status = await service.operation_status(operation_id)
+            self.assertIsNone(status["operation"])
+            self.assertEqual(status["results"][0]["state"], "done")
+            with self.assertRaisesRegex(ValueError, "original plan is unavailable"):
+                await service.prepare_operation("turn-1", args)
+            with self.assertRaisesRegex(ValueError, "was not found"):
+                await service.execute_operation("retry", operation_id, retry=True)
+
+    async def test_unlink_drains_chatbot_work_only_for_the_removed_account(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = Service(Path(directory), None, lambda: True)
+            self.addCleanup(service.db.close)
+            self.addCleanup(service.bot.close)
+            service.accounts = {"shop": {}, "personal": {}}
+            active = {label: asyncio.Event() for label in service.accounts}
+            completed = []
+            old_jobs = {}
+
+            async def handle(event):
+                account = event["account"]
+                old_jobs[account] = asyncio.current_task()
+                active[account].set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    completed.append(account)
+
+            async def bridge(action, account, payload=None):
+                if action == "logout":
+                    self.assertEqual(completed, ["shop"])
+                    service.on_event({"event": "message", "account": "shop"})
+                return {}
+
+            service.bot.handle_event = handle
+            service.bridge.call = bridge
+            for account in active:
+                service.on_event({"event": "message", "account": account})
+            try:
+                await asyncio.wait_for(asyncio.gather(*(event.wait() for event in active.values())), 3)
+                await service.unlink("shop")
+                await asyncio.sleep(0)
+                self.assertEqual(service.jobs, {old_jobs["personal"]})
+                self.assertTrue(old_jobs["shop"].cancelled())
+            finally:
+                tasks = list(service.jobs)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def test_multi_account_retry_keeps_scope_and_does_not_resend_success(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -157,20 +157,24 @@ class OperationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await ledger.run("send_text", "shop", payload, "concurrent", accepted))["status"],
                          "accepted")
 
-    async def test_duplicate_tracks_original_send_from_pending_through_acceptance(self):
+    async def test_verified_aliases_block_pending_send_across_turns_until_exact_acceptance(self):
         ledger = self.open()
         started, release = asyncio.Event(), asyncio.Event()
         payload = {"chat": "15550100101@s.whatsapp.net", "text": "Fixture"}
+        alias_payload = {**payload, "chat": "4021@lid"}
+        sends = []
 
         async def send(action, account, request):
+            sends.append(request)
             started.set()
             await release.wait()
             raise BridgeError("Lost response", "unknown")
 
         async def never_send(*args):
-            self.fail("Equivalent owner turn must not send twice")
+            self.fail("An unresolved send to a verified alias must not repeat")
 
-        original = asyncio.create_task(ledger.run("send_text", "shop", payload, "original", send, turn="owner"))
+        original = asyncio.create_task(ledger.run("send_text", "shop", alias_payload, "original", send,
+                                                  turn="owner", effect_payload=payload))
         await started.wait()
         try:
             duplicate = await ledger.run("send_text", "shop", payload, "second", never_send, turn="owner")
@@ -182,16 +186,36 @@ class OperationsTest(unittest.IsolatedAsyncioTestCase):
             await original
         unresolved, = ledger.status("second")
         self.assertEqual(unresolved["result"]["original_state"], "unconfirmed")
+        blocked = await ledger.run("send_text", "shop", payload, "third", never_send, turn="owner-2")
+        self.assertEqual((blocked["status"], blocked["blocked_by_operation"]), ("blocked", "original"))
 
-        async def acknowledge(action, account, request):
+        async def wrong_ack(action, account, request):
             self.assertEqual((action, account), ("send_result", "shop"))
+            self.assertEqual(request["message_id"], sends[0]["message_id"])
+            return {"status": "accepted", "message_id": "different"}
+
+        unresolved, = await ledger.reconcile("second", wrong_ack)
+        self.assertEqual(unresolved["result"]["original_state"], "unconfirmed")
+
+        async def exact_ack(action, account, request):
+            self.assertEqual((action, account), ("send_result", "shop"))
+            self.assertEqual(request["message_id"], sends[0]["message_id"])
             return {"status": "accepted", "message_id": request["message_id"]}
 
-        result, = await ledger.reconcile("second", acknowledge)
+        result, = await ledger.reconcile("second", exact_ack)
         receipt, = ledger.status("original")
         self.assertEqual(result["state"], "duplicate")
         self.assertEqual(result["result"]["original_state"], "done")
         self.assertEqual(result["result"]["original_result"], receipt["result"])
+
+        async def send_again(action, account, request):
+            sends.append(request)
+            return {"status": "accepted", "message_id": request["message_id"]}
+
+        repeated = await ledger.run("send_text", "shop", payload, "fourth", send_again, turn="owner-3")
+        self.assertEqual(repeated["status"], "accepted")
+        self.assertEqual([request["chat"] for request in sends], [alias_payload["chat"], payload["chat"]])
+        self.assertNotEqual(repeated["message_id"], receipt["result"]["message_id"])
 
     async def test_same_turn_default_and_explicit_recipients_share_send_receipt(self):
         root = self.db_path.parent
@@ -323,7 +347,8 @@ class OperationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await ledger.reconcile("not-sure", never_call))[0]["state"], "unconfirmed")
         with self.assertRaises(ValueError):
             await ledger.run("send_text", "shop", {**payload, "text": "Changed"}, "complete", never_call)
-        ledger.forget_account("shop")
+        with ledger.db:
+            ledger.forget_account("shop")
         self.assertEqual(ledger.status("complete"), [])
 
     async def test_group_result_without_matching_participant_is_unconfirmed(self):
@@ -433,7 +458,7 @@ class OperationsTest(unittest.IsolatedAsyncioTestCase):
             self.fail("A new operation must not repeat the unresolved write")
 
         await ledger.run("send_text", "shop", payload, "original", lost)
-        result = await ledger.run("send_text", "shop", payload, "duplicate", should_not_send)
+        result = await ledger.run("send_text", "shop", payload, "duplicate", should_not_send, turn="owner")
         self.assertEqual((result["status"], result["blocked_by_operation"]), ("blocked", "original"))
         self.assertEqual((await ledger.reconcile("duplicate", should_not_send))[0]["state"], "blocked")
         self.assertEqual(await ledger.run("send_text", "shop", payload, "duplicate", should_not_send), result)

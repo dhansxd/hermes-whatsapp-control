@@ -199,6 +199,10 @@ def register(ctx):
                 retry = action == "retry_operation"
                 if retry:
                     prepared = (await worker("operation_status", args))["operation"]
+                    if prepared is None:
+                        raise ValueError("The original plan is unavailable. Only receipt status can be checked.")
+                    if not prepared["accounts"]:
+                        raise ValueError("All accounts from this operation were unlinked.")
                 else:
                     prepared = await worker("prepare", args)
                 await verify_request(ctx.llm, current, previous, prepared, retry=retry)

@@ -123,6 +123,7 @@ class Service:
         self.ready = {}
         self.qr_writer = {}
         self.jobs = set()
+        self.chatbot_jobs = {}
         self.active_plans = {}
         self.clients = set()
         self.account_changes = asyncio.Lock()
@@ -175,13 +176,16 @@ class Service:
             writer = self.qr_writer[account]
             if not writer.is_closing() and event.get("terminal"):
                 writer.write(encode_frame({"event": "qr", "terminal": event["terminal"]}))
-        elif event.get("event") == "message" and self.is_active() and account in self.accounts:
+        elif (event.get("event") == "message" and self.is_active()
+              and account in self.accounts and account not in self.removing):
             task = asyncio.create_task(self.bot.handle_event(event))
             self.jobs.add(task)
+            self.chatbot_jobs[task] = account
             task.add_done_callback(self.job_done)
 
     def job_done(self, task):
         self.jobs.discard(task)
+        self.chatbot_jobs.pop(task, None)
         if not task.cancelled() and task.exception() is not None:
             print("WhatsApp Control: chatbot processing failed.", file=sys.stderr)
 
@@ -269,6 +273,11 @@ class Service:
             self.removing.discard(account)
 
     async def remove_account(self, account):
+        tasks = [task for task, label in self.chatbot_jobs.items() if label == account]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         try:
             logout = await self.bridge.call("logout", account)
         except (RuntimeError, OSError):
@@ -278,10 +287,19 @@ class Service:
         self.accounts.pop(account, None)
         self.ready.pop(account, None)
         self.bot.forget_account(account)
-        self.ledger.forget_account(account)
         with self.db:
-            self.db.execute("DELETE FROM plans WHERE EXISTS (SELECT 1 FROM json_each(plans.plan, '$.accounts') WHERE key=?)",
-                            (account,))
+            self.ledger.forget_account(account)
+            rows = self.db.execute("""SELECT id, authorized, plan FROM plans
+                WHERE EXISTS (SELECT 1 FROM json_each(plans.plan, '$.accounts') WHERE key=?)""", (account,)).fetchall()
+            for operation_id, authorized, serialized in rows:
+                plan = json.loads(serialized)
+                # Reserve the original ID so a later prepare cannot reuse an old approval.
+                plan["accounts"] = {label: jobs for label, jobs in plan["accounts"].items()
+                                    if authorized and label != account}
+                plan["lookup"] = {label: detail for label, detail in plan.get("lookup", {}).items()
+                                  if label in plan["accounts"]}
+                plan["scope_changed"] = True
+                self.db.execute("UPDATE plans SET plan=? WHERE id=?", (json.dumps(plan, ensure_ascii=False), operation_id))
         setup = read_json(self.root / "setup.json")
         if setup.get("default_account") == account:
             setup.pop("default_account")
@@ -345,7 +363,8 @@ class Service:
         self.check_active()
         normalized = policy_patch(patch, local=local)
         for account in accounts:
-            self.accounts[account] = {**self.accounts[account], **normalized}
+            # A pairing keeps its object identity until unlink, even when its policy changes.
+            self.accounts[account].update(normalized)
             if "history_limit" in normalized:
                 self.bot.trim_history(account, normalized["history_limit"])
         self.save_accounts()
@@ -448,10 +467,13 @@ class Service:
         # Hash action-specific normalized inputs before resolving a wildcard or
         # default. Repeating a turn cannot rescope an already prepared send.
         operation_id = hashlib.sha256(json.dumps([turn, action, scope, jobs], sort_keys=True).encode()).hexdigest()[:24]
-        row = self.db.execute("SELECT plan FROM plans WHERE id=?", (operation_id,)).fetchone()
-        if row:
-            return self.preview(operation_id, json.loads(row[0]))
+        _, _, saved = self.get_plan(operation_id, required=False)
+        if saved:
+            if saved.get("scope_changed"):
+                raise ValueError("An account from this operation was unlinked. Use a new request to send again.")
+            return self.preview(operation_id, saved)
         accounts = self.targets({"accounts": scope})
+        pairings = {account: self.accounts[account] for account in accounts}
         if action == "set_default" and (len(accounts) != 1 or scope in (None, ["*"])):
             raise ValueError("Select exactly one account label to use by default.")
         if any(account in self.removing for account in accounts):
@@ -488,10 +510,20 @@ class Service:
                 "all_contacts": all_contacts,
                 "lookup": names}
         self.check_active()
+        if any(self.accounts.get(account) is not pairing for account, pairing in pairings.items()):
+            raise ValueError("An account was unlinked while preparing this operation.")
+        if self.removing.intersection(accounts):
+            raise ValueError("An account from this operation is being repaired or removed.")
         with self.db:
-            self.db.execute("INSERT OR IGNORE INTO plans(id,turn,plan) VALUES (?,?,?)",
-                            (operation_id, turn, json.dumps(plan, ensure_ascii=False)))
-        return self.preview(operation_id, self.get_plan(operation_id)[2])
+            self.db.execute("""INSERT OR IGNORE INTO plans(id,turn,plan) SELECT ?,?,?
+                WHERE NOT EXISTS (SELECT 1 FROM operations WHERE operation_id=?)""",
+                            (operation_id, turn, json.dumps(plan, ensure_ascii=False), operation_id))
+        _, _, saved = self.get_plan(operation_id, required=False)
+        if saved is None:
+            raise ValueError("The original plan is unavailable. Only receipt status can be checked.")
+        if saved.get("scope_changed"):
+            raise ValueError("An account from this operation was unlinked. Use a new request to send again.")
+        return self.preview(operation_id, saved)
 
     async def target_names(self, operations, action, all_contacts, contact_lists):
         lookup = {}
@@ -530,12 +562,14 @@ class Service:
             lookup[account] = details
         return lookup
 
-    def get_plan(self, operation_id):
+    def get_plan(self, operation_id, *, required=True):
         if not isinstance(operation_id, str) or not operation_id:
             raise ValueError("Select the WhatsApp operation ID.")
         row = self.db.execute("SELECT turn,authorized,plan FROM plans WHERE id=?", (operation_id,)).fetchone()
         if not row:
-            raise ValueError("WhatsApp operation ID was not found.")
+            if required:
+                raise ValueError("WhatsApp operation ID was not found.")
+            return None, False, None
         return row[0], bool(row[1]), json.loads(row[2])
 
     def preview(self, operation_id, plan):
@@ -551,20 +585,37 @@ class Service:
         elif plan["all_contacts"] and action == "post_status":
             accounts = {account: [{field: data for field, data in jobs[0].items() if field != "audience"}]
                         for account, jobs in accounts.items()}
-        return {"operation_id": operation_id, "action": action, "accounts": accounts, "counts": counts,
-                "all_contacts": plan["all_contacts"], "all_accounts": plan["all_accounts"],
-                "uses_default": plan["uses_default"],
-                "lookup": plan.get("lookup", {})}
+        preview = {"operation_id": operation_id, "action": action, "accounts": accounts, "counts": counts,
+                   "all_contacts": plan["all_contacts"], "all_accounts": plan["all_accounts"],
+                   "uses_default": plan["uses_default"], "lookup": plan.get("lookup", {})}
+        if plan.get("scope_changed"):
+            preview.update(all_accounts=False, scope_changed=True)
+        return preview
+
+    async def reconcile(self, operation_id):
+        pairings = dict(self.accounts)
+
+        async def call(action, account, payload):
+            if account not in pairings or self.accounts.get(account) is not pairings[account] or account in self.removing:
+                raise RuntimeError("An account from this operation is unavailable.")
+            return await self.bridge.call(action, account, payload)
+
+        return await self.ledger.reconcile(operation_id, call)
 
     async def operation_status(self, operation_id):
-        _, authorized, plan = self.get_plan(operation_id)
-        return {"operation": self.preview(operation_id, plan), "authorized": authorized,
+        results = await self.reconcile(operation_id)
+        _, authorized, plan = self.get_plan(operation_id, required=False)
+        if plan is None and not results:
+            raise ValueError("WhatsApp operation ID was not found.")
+        return {"operation": self.preview(operation_id, plan) if plan else None, "authorized": authorized,
                 "running": operation_id in self.active_plans,
-                "results": await self.ledger.reconcile(operation_id, self.bridge.call)}
+                "results": results}
 
     async def execute_operation(self, turn, operation_id, *, retry):
         self.check_active()
         prepared_turn, authorized, plan = self.get_plan(operation_id)
+        if not plan["accounts"]:
+            raise ValueError("An account from this operation was unlinked.")
         if (not retry and turn != prepared_turn) or (retry and not authorized):
             raise ValueError("This operation must be authorized in its owner turn.")
         if operation_id in self.active_plans or (authorized and not retry):
@@ -575,7 +626,7 @@ class Service:
         self.active_plans[operation_id] = set(plan["accounts"])
         try:
             if retry:
-                await self.ledger.reconcile(operation_id, self.bridge.call)
+                await self.reconcile(operation_id)
             for account in plan["accounts"]:
                 if account in self.removing:
                     raise ValueError("An account from this operation is being repaired or removed.")

@@ -40,6 +40,8 @@ Ask Hermes for the status of a previous operation or to retry it. The operation 
 
 When one owner turn repeats a send to the same account and recipient, `duplicate` points to the original operation and shows its current receipt. Matching phone and LID addresses requires an unambiguous pair in the sending account's synced contacts.
 
+While a send is unconfirmed, a later request with the same verified recipient and content points to the original operation. Unlinking one account removes its data from that operation. The operation ID still shows receipts for accounts that remain linked, and retries stay within those accounts and their originally selected recipients. If an older version already removed the plan, the surviving receipts can still be checked by operation ID.
+
 If a device session stops working and must be linked again, run `hermes whatsapp-control repair shop` and scan the new QR from the same WhatsApp account. The plugin validates the identity before replacing the pairing and keeps the label, chatbot settings, and history. Remove an obsolete companion from Linked Devices if it is still listed.
 
 ## Chatbot behavior

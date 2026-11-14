@@ -107,6 +107,7 @@ class OperationLedger:
                     self.db.execute(f"ALTER TABLE operations ADD COLUMN {name} TEXT")
             self.db.execute("CREATE INDEX IF NOT EXISTS operation_lookup ON operations(operation_id)")
             self.db.execute("CREATE INDEX IF NOT EXISTS turn_effects ON operations(turn,effect)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS pending_effects ON operations(effect) WHERE state='pending'")
             self.db.execute("""CREATE INDEX IF NOT EXISTS unresolved_targets ON operations(account,action,target)
                 WHERE state IN ('pending','partial')""")
 
@@ -114,8 +115,7 @@ class OperationLedger:
         self.db.close()
 
     def forget_account(self, account):
-        with self.db:
-            self.db.execute("DELETE FROM operations WHERE account=?", (account,))
+        self.db.execute("DELETE FROM operations WHERE account=?", (account,))
 
     def _record(self, key, signature, state, result, group_check):
         value = {"signature": signature, "result": result}
@@ -140,7 +140,12 @@ class OperationLedger:
             return result
         return recorded["result"]
 
-    def _unresolved_duplicate(self, key, account, action, target, signature, group_check):
+    def _unresolved_duplicate(self, key, account, action, target, signature, group_check, effect):
+        if effect:
+            row = self.db.execute("""SELECT operation_id FROM operations
+                WHERE effect=? AND key<>? AND state='pending' LIMIT 1""", (effect, key)).fetchone()
+            if row:
+                return row[0] or "unknown"
         rows = self.db.execute("""SELECT operation_id,value FROM operations
             WHERE account=? AND action=? AND target IS ? AND key<>? AND state IN ('pending','partial')""",
                               (account, action, target, key))
@@ -191,7 +196,7 @@ class OperationLedger:
         if prior_turn_effect:
             state = "duplicate"
             result = {**_failure(state), "original_operation": prior_turn_effect[1]}
-        elif blocked_by := self._unresolved_duplicate(key, account, action, target, signature, group_check):
+        elif blocked_by := self._unresolved_duplicate(key, account, action, target, signature, group_check, effect):
             state = "blocked"
             result = {**_failure(state, "Check the previous unresolved WhatsApp operation first."),
                       "blocked_by_operation": blocked_by}

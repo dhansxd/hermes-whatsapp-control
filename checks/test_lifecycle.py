@@ -1,3 +1,6 @@
+import argparse
+import asyncio
+from contextlib import suppress
 import fcntl
 import importlib.util
 from pathlib import Path
@@ -16,7 +19,29 @@ SPEC = importlib.util.spec_from_file_location(
 PLUGIN = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = PLUGIN
 SPEC.loader.exec_module(PLUGIN)
-from whatsapp_control_lifecycle_test import cli
+from whatsapp_control_lifecycle_test import cli, runtime, service
+from whatsapp_control_lifecycle_test.settings import read_json, write_json
+
+
+class FakeBridge:
+    def __init__(self, root, on_event):
+        self.on_event = on_event
+
+    async def start(self):
+        self.reader = asyncio.create_task(asyncio.Event().wait())
+
+    async def call(self, action, account, args=None):
+        if action == "ping":
+            return {}
+        if action in {"connect", "pair"}:
+            if action == "pair":
+                self.on_event({"event": "qr", "account": account, "terminal": "Synthetic QR"})
+            return {"identity": {"id": "15550100123@s.whatsapp.net"}, "status": "connected"}
+        raise AssertionError(action)
+
+    async def close(self):
+        self.reader.cancel()
+        await asyncio.gather(self.reader, return_exceptions=True)
 
 
 class LifecycleTest(unittest.TestCase):
@@ -86,3 +111,113 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(self.show.call_args.args[0], {
             "running": False, "default_account": "shop", "accounts": {"shop": {"status": "offline"}},
         })
+
+    def test_setup_can_pair_in_one_terminal_without_a_running_gateway(self):
+        parser = argparse.ArgumentParser()
+        cli.add_arguments(parser)
+        args = parser.parse_args(["setup", "--owner", "15550100111", "--account", "shop"])
+        constants = SimpleNamespace(get_hermes_home=lambda: self.root.parent)
+        with patch.dict(sys.modules, {"hermes_constants": constants}), \
+                patch.object(cli, "runtime_path", return_value=self.root), \
+                patch.object(runtime, "socket_dir", return_value=self.directory), \
+                patch.object(service, "socket_dir", return_value=self.directory), \
+                patch.object(service, "Bridge", FakeBridge), \
+                patch.object(cli, "active_install", return_value=True), \
+                patch.object(cli, "prepare"), patch("sys.stdout.isatty", return_value=True), \
+                patch("builtins.print") as output:
+            cli.run(SimpleNamespace(llm=None, plugin_id="hermes-whatsapp-control"), str(ROOT / "__init__.py"), args)
+
+        output.assert_any_call("Synthetic QR", flush=True)
+        self.assertIn("shop", read_json(self.root / "accounts.json"))
+        self.assertFalse((self.directory / "rpc").exists())
+
+
+class GatewayLifecycleTest(unittest.IsolatedAsyncioTestCase):
+    async def test_gateway_owns_worker_lifetime_and_preserves_pairing(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = runtime.runtime_path(home)
+        root.mkdir(parents=True)
+        write_json(root / "setup.json", {"owner": "15550100111"})
+        write_json(root / "accounts.json", {"shop": {"instructions": "Synthetic policy"}})
+        directory = home / "worker"
+        platforms = {}
+        ctx = SimpleNamespace(
+            plugin_id="hermes-whatsapp-control", llm=None,
+            register_hook=lambda *args: None, register_middleware=lambda *args: None,
+            register_tool=lambda *args, **kwargs: None, register_cli_command=lambda *args: None,
+            register_platform=lambda **kwargs: platforms.update(kwargs),
+        )
+
+        class Base:
+            def __init__(self, config, platform):
+                self.platform = platform
+
+            def _mark_connected(self):
+                self.connected = True
+
+            def _mark_disconnected(self):
+                self.connected = False
+
+        modules = {
+            "gateway.config": SimpleNamespace(Platform=str),
+            "gateway.platforms.base": SimpleNamespace(BasePlatformAdapter=Base, SendResult=SimpleNamespace),
+            "gateway.session_context": SimpleNamespace(get_session_env=lambda key: None),
+            "hermes_constants": SimpleNamespace(get_hermes_home=lambda: home),
+            "hermes_cli.config": SimpleNamespace(load_config_readonly=lambda: {
+                "plugins": {"enabled": ["hermes-whatsapp-control"]},
+            }),
+        }
+        loop = asyncio.get_running_loop()
+        with patch.dict(sys.modules, modules), patch.object(runtime, "socket_dir", return_value=directory), \
+                patch.object(service, "socket_dir", return_value=directory), \
+                patch.object(service, "Bridge", FakeBridge), \
+                patch.object(loop, "add_signal_handler") as add_signal, \
+                patch.object(loop, "remove_signal_handler") as remove_signal:
+            PLUGIN.register(ctx)
+            self.assertEqual(platforms.get("name"), "whatsapp_control")
+            adapter = platforms["adapter_factory"](None)
+            self.addAsyncCleanup(adapter.disconnect)
+            self.assertTrue(await adapter.connect())
+            self.assertTrue(await adapter.connect())
+            status = await runtime.request_worker(root, "status")
+            self.assertTrue(status["running"])
+            shutting_down = asyncio.Event()
+            finish_shutdown = asyncio.Event()
+            bridge_closed = asyncio.Event()
+
+            async def close_bridge(bridge):
+                shutting_down.set()
+                await finish_shutdown.wait()
+                await FakeBridge.close(bridge)
+                bridge_closed.set()
+
+            with patch.object(service, "Bridge", type("SlowBridge", (FakeBridge,), {"close": close_bridge})):
+                await adapter.disconnect()
+                self.assertTrue(await adapter.connect())
+                await runtime.request_worker(root, "stop")
+                await asyncio.wait_for(shutting_down.wait(), timeout=1)
+                closing = asyncio.create_task(adapter.disconnect())
+                await asyncio.sleep(0)
+                try:
+                    self.assertFalse(closing.done())
+                    finish_shutdown.set()
+                    await asyncio.wait_for(closing, timeout=1)
+                finally:
+                    finish_shutdown.set()
+                    with suppress(asyncio.CancelledError):
+                        await closing
+            self.assertTrue(bridge_closed.is_set())
+            self.assertFalse((directory / "rpc").exists())
+            self.assertTrue(await adapter.connect())
+            self.assertTrue((await runtime.request_worker(root, "status"))["running"])
+            reader, writer = await asyncio.open_unix_connection(directory / "rpc")
+            try:
+                await asyncio.wait_for(adapter.disconnect(), timeout=1)
+                self.assertEqual(await reader.read(), b"")
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            add_signal.assert_not_called()
+            remove_signal.assert_not_called()
+
+        self.assertEqual(read_json(root / "accounts.json")["shop"]["instructions"], "Synthetic policy")

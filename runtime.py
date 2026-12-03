@@ -64,13 +64,13 @@ def encode_frame(payload):
 async def request_worker(root, action, args=None, on_event=None):
     directory = socket_dir(root)
     if directory.is_symlink() or not directory.is_dir() or directory.stat().st_uid != os.getuid():
-        raise ServiceStopped("WhatsApp Control service is stopped. Start it with 'hermes whatsapp-control serve'.")
+        raise ServiceStopped("WhatsApp Control service is stopped. Start or restart the Hermes gateway.")
     try:
         reader, writer = await asyncio.wait_for(
             asyncio.open_unix_connection(directory / "rpc", limit=MAX_FRAME), timeout=3
         )
     except (FileNotFoundError, ConnectionRefusedError, TimeoutError) as error:
-        raise ServiceStopped("WhatsApp Control service is stopped. Start it with 'hermes whatsapp-control serve'.") from error
+        raise ServiceStopped("WhatsApp Control service is stopped. Start or restart the Hermes gateway.") from error
     try:
         writer.write(encode_frame({"action": action, "args": args or {}}))
         await writer.drain()

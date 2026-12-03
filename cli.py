@@ -23,6 +23,7 @@ def add_arguments(parser):
     setup.add_argument("--owner", required=True, help="Owner's WhatsApp number with country code")
     setup.add_argument("--owner-chat", help="Optional exact owner DM ID")
     setup.add_argument("--command-account", help="Optional number that receives the owner's commands")
+    setup.add_argument("--account", help="Pair this account after saving owner settings")
     commands.add_parser("serve", help="Start the service in this terminal")
     pair = commands.add_parser("pair", help="Pair one WhatsApp account using a local QR")
     pair.add_argument("account")
@@ -59,6 +60,38 @@ def show(result):
 
 def invoke(root, action, args=None, event=None):
     return asyncio.run(request_worker(root, action, args, event))
+
+
+async def pair_in_terminal(ctx, entry, root, action, account):
+    from .service import WorkerBusy, start_worker
+
+    args = {"account": account}
+
+    def show_qr(event):
+        print(event["terminal"], flush=True)
+
+    try:
+        return await request_worker(root, action, args, show_qr)
+    except ServiceStopped:
+        pass
+    prepare(entry)
+    info = Path(entry).stat()
+    generation = (info.st_dev, info.st_ino)
+    try:
+        _, shutdown = await start_worker(root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation),
+                                        reconnect=False)
+    except WorkerBusy:
+        return await request_worker(root, action, args, show_qr)
+    try:
+        return await request_worker(root, action, args, show_qr)
+    finally:
+        await shutdown()
+
+
+def pairing_label(account):
+    if not sys.stdout.isatty():
+        raise RuntimeError("Pairing requires a local interactive terminal for the QR.")
+    return account_id(account)
 
 
 def cleanup(root, purge):
@@ -109,6 +142,7 @@ def run(ctx, entry, args):
     root = runtime_path(get_hermes_home())
     try:
         if args.action == "setup":
+            account = pairing_label(args.account) if args.account is not None else None
             prepare(entry)
             owner = phone_number(args.owner)
             command_account = phone_number(args.command_account)
@@ -121,7 +155,11 @@ def run(ctx, entry, args):
             write_json(setup_file, {
                 **read_json(setup_file), "owner": owner, "owner_chat": args.owner_chat, "command_account": command_account,
             })
-            show({"ready": True, "next": "hermes whatsapp-control serve"})
+            if account:
+                pairing = asyncio.run(pair_in_terminal(ctx, entry, root, "pair", account))
+                show({"ready": True, "pairing": pairing, "next": "Start or restart the Hermes gateway."})
+            else:
+                show({"ready": True, "next": "hermes whatsapp-control pair ACCOUNT"})
         elif args.action == "serve":
             from .service import run_service
 
@@ -134,10 +172,8 @@ def run(ctx, entry, args):
 
             run_service(root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation))
         elif args.action in {"pair", "repair"}:
-            if not sys.stdout.isatty():
-                raise RuntimeError("Pairing requires a local interactive terminal for the QR.")
-            show(invoke(root, args.action, {"account": account_id(args.account)},
-                        lambda event: print(event["terminal"], flush=True)))
+            account = pairing_label(args.account)
+            show(asyncio.run(pair_in_terminal(ctx, entry, root, args.action, account)))
         elif args.action == "unlink":
             show(invoke(root, "unlink", {"account": account_id(args.account)}))
         elif args.action == "configure":

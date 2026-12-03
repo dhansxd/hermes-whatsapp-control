@@ -5,6 +5,7 @@ from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
+import shutil
 
 from .settings import PLUGIN, JID, phone_number, read_json
 from .owner_request import OwnerRequests, verify_request
@@ -141,6 +142,22 @@ def register(ctx):
     from .cli import add_arguments, run
 
     entry = __file__
+    root = runtime_path(get_hermes_home())
+    install = Path(entry).stat()
+    generation = (install.st_dev, install.st_ino)
+
+    def adapter_factory(config):
+        from .adapter import ControlAdapter
+
+        return ControlAdapter(config, root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation))
+
+    ctx.register_platform(
+        name="whatsapp_control", label="WhatsApp Control", adapter_factory=adapter_factory,
+        check_fn=lambda: shutil.which("node") is not None,
+        is_connected=lambda _: bool(read_json(root / "setup.json").get("owner")),
+        env_enablement_fn=lambda: {"install_generation": list(generation)},
+    )
+
     requests = OwnerRequests()
     tool_turn = ContextVar("whatsapp_control_tool_turn", default="")
 

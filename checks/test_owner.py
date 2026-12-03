@@ -41,6 +41,7 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                 register_hook=lambda name, handler: registered.update(hook=handler),
                 register_middleware=lambda name, handler: registered.update(middleware=handler),
                 register_cli_command=lambda *args: None,
+                register_platform=lambda **kwargs: None,
             )
             async def worker(root, verb, request):
                 if request["action"] == "prepare":

@@ -126,10 +126,10 @@ def results_list(status, key):
 
 
 class Service:
-    def __init__(self, root, llm, is_active):
+    def __init__(self, root, llm, is_active, *, stop=None):
         self.root = root
         self.active = is_active
-        self.stop = asyncio.Event()
+        self.stop = stop if stop is not None else asyncio.Event()
         self.purging = False
         self.ready = {}
         self.qr_writer = {}
@@ -759,9 +759,20 @@ class Service:
         pause = self.bot.extend_pause if action == "extend_pause" else self.bot.pause
         return {"paused_until": pause(account, chat, seconds)}
 
-    async def request(self, reader, writer):
-        task = asyncio.current_task()
+    def accept(self, reader, writer):
+        if self.stop.is_set():
+            writer.close()
+            return
+        task = asyncio.create_task(self.request(reader, writer))
         self.clients.add(task)
+
+        def client_done(completed):
+            self.clients.discard(completed)
+            writer.close()
+
+        task.add_done_callback(client_done)
+
+    async def request(self, reader, writer):
         finished = False
         try:
             frame = json.loads(await asyncio.wait_for(reader.readline(), 5))
@@ -811,7 +822,6 @@ class Service:
                     await writer.drain()
             finally:
                 writer.close()
-                self.clients.discard(task)
                 if finished:
                     self.stop.set()
 
@@ -820,56 +830,93 @@ class Service:
             await asyncio.sleep(0.5)
         self.stop.set()
 
-    async def run(self):
-        self.check_active()
+    async def run(self, *, started=None, reconnect=True):
         directory = private_dir(socket_dir(self.root))
         socket_path = directory / "rpc"
         # The profile lock is held before unlinking a socket left by a prior process.
         socket_path.unlink(missing_ok=True)
         server = None
         background = []
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, self.stop.set)
         try:
+            self.check_active()
             await self.bridge.start()
             await self.bridge.call("ping", None)
-            server = await asyncio.start_unix_server(self.request, socket_path, limit=MAX_FRAME)
+            server = await asyncio.start_unix_server(self.accept, socket_path, limit=MAX_FRAME)
             socket_path.chmod(0o600)
             async def stop_on_transport_exit():
                 await asyncio.shield(self.bridge.reader)
                 self.stop.set()
 
             background = [asyncio.create_task(self.watch()), asyncio.create_task(stop_on_transport_exit())]
-            background += [asyncio.create_task(self.connect(account)) for account in self.accounts]
+            if reconnect:
+                background += [asyncio.create_task(self.connect(account)) for account in self.accounts]
+            if started is not None:
+                started.set_result(None)
             await self.stop.wait()
         finally:
             self.stop.set()
             if server:
                 server.close()
-                await server.wait_closed()
             tasks = list(self.jobs | self.clients) + background
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if server:
+                await server.wait_closed()
             await self.bridge.close()
             socket_path.unlink(missing_ok=True)
             self.bot.close()
             self.ledger.close()
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                loop.remove_signal_handler(sig)
 
 
-def run_service(root, llm, active):
+class WorkerBusy(RuntimeError):
+    pass
+
+
+async def run_worker(root, llm, active, *, started=None, stop=None, reconnect=True, signals=False):
     # This lock also serializes state cleanup against startup.
     lock_dir = private_dir(socket_dir(root))
     with (lock_dir / "lock").open("a", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise RuntimeError("The WhatsApp Control service is already running.") from error
+            raise WorkerBusy("The WhatsApp Control service is already running or starting.") from error
         if not (lock_dir / "lock").exists() or not os.path.samestat(os.fstat(lock.fileno()), (lock_dir / "lock").stat()):
             raise RuntimeError("The worker lock changed during cleanup. Run setup or retry serve.")
         if not read_json(root / "setup.json").get("owner"):
             raise RuntimeError("Run hermes whatsapp-control setup first.")
-        asyncio.run(Service(root, llm, active).run())
+        worker = Service(root, llm, active, stop=stop)
+        loop = asyncio.get_running_loop()
+        handlers = (signal.SIGINT, signal.SIGTERM) if signals else ()
+        for sig in handlers:
+            loop.add_signal_handler(sig, worker.stop.set)
+        try:
+            await worker.run(started=started, reconnect=reconnect)
+        finally:
+            for sig in handlers:
+                loop.remove_signal_handler(sig)
+
+
+async def start_worker(root, llm, active, *, reconnect=True):
+    started = asyncio.get_running_loop().create_future()
+    stop = asyncio.Event()
+    worker = asyncio.create_task(run_worker(root, llm, active, started=started, stop=stop, reconnect=reconnect))
+    try:
+        await asyncio.wait((worker, started), return_when=asyncio.FIRST_COMPLETED)
+        if worker.done():
+            await worker
+            raise RuntimeError("The WhatsApp Control service stopped during startup.")
+    except BaseException:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
+
+    async def shutdown():
+        stop.set()
+        await asyncio.shield(worker)
+
+    return worker, shutdown
+
+
+def run_service(root, llm, active):
+    asyncio.run(run_worker(root, llm, active, signals=True))

@@ -33,6 +33,14 @@ def account_id(value):
     return value
 
 
+def effective_default_account(accounts, configured):
+    if isinstance(configured, str) and configured in accounts:
+        return configured
+    if len(accounts) == 1:
+        return next(iter(accounts))
+    return None
+
+
 def private_dir(root):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.is_symlink() or root.stat().st_uid != os.getuid():

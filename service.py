@@ -15,7 +15,9 @@ from pathlib import Path
 from .chatbot import Chatbot
 from .operations import OperationLedger
 from .runtime import Bridge, BridgeError, MAX_FRAME, encode_frame, socket_dir
-from .settings import JID, account_id, phone_number, policy_patch, private_dir, read_json, write_json
+from .settings import (
+    JID, account_id, effective_default_account, phone_number, policy_patch, private_dir, read_json, write_json,
+)
 
 
 SEND = {"send_text", "send_media", "forward_message"}
@@ -216,7 +218,7 @@ class Service:
 
     def default_account(self):
         selected = read_json(self.root / "setup.json").get("default_account")
-        return selected if selected in self.accounts else None
+        return effective_default_account(self.accounts, selected)
 
     async def connect(self, account):
         try:
@@ -327,8 +329,6 @@ class Service:
         if accounts is None:
             if default := self.default_account():
                 return [default]
-            if len(self.accounts) == 1:
-                return list(self.accounts)
         if not isinstance(accounts, list) or not accounts:
             raise ValueError("Select the account by label.")
         if accounts == ["*"]:
@@ -499,6 +499,7 @@ class Service:
                 raise ValueError("An account from this operation was unlinked. Use a new request to send again.")
             return self.preview(operation_id, saved)
         accounts = self.targets({"accounts": scope})
+        default_account = self.default_account()
         if "quote_id" in jobs[0] and (len(accounts) != 1 or scope == ["*"]):
             raise ValueError("Select one account for a quoted reply.")
         pairings = {account: self.accounts[account] for account in accounts}
@@ -553,6 +554,7 @@ class Service:
             operations[account][0]["quote_key"] = {"from_me": quote["from_me"], "participant": quote.get("participant")}
         plan = {"action": action, "accounts": operations,
                 "uses_default": scope is None,
+                "default_account": default_account,
                 "all_accounts": scope == ["*"],
                 "all_contacts": all_contacts,
                 "saved_contacts_only": all_contacts,
@@ -643,7 +645,8 @@ class Service:
                         for account, jobs in accounts.items()}
         preview = {"operation_id": operation_id, "action": action, "accounts": accounts, "counts": counts,
                    "all_contacts": plan["all_contacts"], "all_accounts": plan["all_accounts"],
-                   "uses_default": plan["uses_default"], "lookup": plan.get("lookup", {})}
+                   "uses_default": plan["uses_default"], "default_account": plan.get("default_account"),
+                   "lookup": plan.get("lookup", {})}
         if plan.get("scope_changed"):
             preview.update(all_accounts=False, scope_changed=True)
         return preview

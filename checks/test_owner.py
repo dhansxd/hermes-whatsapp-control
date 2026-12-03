@@ -235,6 +235,35 @@ class OwnerTest(unittest.TestCase):
 
 
 class ServiceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_status_post_proves_the_same_effective_default_as_account_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = Service(root, None, lambda: True)
+            self.addCleanup(service.bot.close)
+            self.addCleanup(service.ledger.close)
+            service.bridge.call = AsyncMock(return_value=[])
+            service.accounts["bot"] = {}
+            args = {"action": "post_status", "type": "text", "text": "Synthetic",
+                    "audience": [OwnerTest.owner]}
+            self.assertEqual((await service.status())["default_account"], "bot")
+            self.assertEqual(service.targets({}), ["bot"])
+            implicit = await service.prepare_operation("implicit", args)
+            explicit = await service.prepare_operation("explicit", {**args, "accounts": ["bot"]})
+            for proposal in (implicit, explicit):
+                self.assertEqual(proposal["default_account"], "bot")
+                self.assertEqual(list(proposal["accounts"]), ["bot"])
+
+            service.accounts["personal"] = {}
+            self.assertIsNone((await service.status())["default_account"])
+            self.assertEqual(await service.prepare_operation("explicit", {**args, "accounts": ["bot"]}), explicit)
+            with self.assertRaisesRegex(ValueError, "Select the account by label"):
+                await service.prepare_operation("no-default", args)
+            write_json(root / "setup.json", {"default_account": "personal"})
+            self.assertEqual(service.targets({}), ["personal"])
+            other = await service.prepare_operation("other", {**args, "accounts": ["bot"]})
+            self.assertEqual(other["default_account"], "personal")
+            self.assertEqual(list(other["accounts"]), ["bot"])
+
     async def test_bridge_manual_reply_commits_pause_before_next_ready_task(self):
         with tempfile.TemporaryDirectory() as directory:
             service = Service(Path(directory), None, lambda: True)

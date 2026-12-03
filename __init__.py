@@ -22,11 +22,12 @@ READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata
 SCHEMA = {
     "name": "whatsapp_control",
     "description": (
-        "Execute explicit WhatsApp requests from the verified owner. When the owner asks for an action "
-        "and supplies the required details, call this tool in the same turn without asking for confirmation again. "
-        "Ask only for details needed to resolve an unclear request. Look up paired accounts "
-        "with status and their local WhatsApp IDs with contacts or group_list. Omit the label to use "
-        "the owner's default or only paired account. Select '*' only when the owner requests all accounts. "
+        "Run explicit WhatsApp owner commands without asking again. "
+        "Call this tool in the same turn when the verified owner supplies the required details. "
+        "If the owner omits the account, omit accounts and use the effective default. The only paired account "
+        "is automatically the default. Ask for a sender only if there is no default and the action needs one. "
+        "Look up paired accounts with status and WhatsApp IDs with contacts or group_list. "
+        "Select '*' only when the owner requests all accounts. "
         "Use set_dm_reply with one contact's phone or LID in chat and enabled true or false when the owner "
         "asks to enable or disable automatic replies for that contact. Use configure to set an overall policy. "
         "Use recent_messages to locate an original message for forwarding or a quoted text reply. "
@@ -39,7 +40,8 @@ SCHEMA = {
         "type": "object",
         "properties": {
             "action": {"type": "string", "enum": sorted(OWNER_ACTIONS)},
-            "accounts": {"type": "array", "items": {"type": "string"}},
+            "accounts": {"type": "array", "items": {"type": "string"},
+                         "description": "Omit when the owner did not choose a sender. Uses the effective default."},
             "chat": {"type": "string", "description": "WhatsApp chat ID, or phone number for a DM."},
             "chats": {"type": "array", "items": {"type": "string"}, "description": "Explicit destinations, or ['*'] when the owner asks for all synced contacts."},
             "enabled": {"type": "boolean", "description": "For set_dm_reply, enable or disable automatic DM replies for this contact."},

@@ -99,7 +99,7 @@ class LifecycleTest(unittest.TestCase):
     def test_status_reports_retained_accounts_after_interrupted_worker(self):
         self.root.mkdir()
         (self.root / "accounts.json").write_text('{"shop": {}}', encoding="utf-8")
-        (self.root / "setup.json").write_text('{"default_account": "shop"}', encoding="utf-8")
+        (self.root / "setup.json").write_text('{}', encoding="utf-8")
         self.directory.mkdir()
         with socket.socket(socket.AF_UNIX) as stale:
             stale.bind(str(self.directory / "rpc"))

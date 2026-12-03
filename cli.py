@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from .runtime import ServiceStopped, active_install, request_worker, runtime_path, socket_dir
-from .settings import JID, account_id, phone_number, private_dir, read_json, write_json
+from .settings import JID, account_id, effective_default_account, phone_number, private_dir, read_json, write_json
 
 
 def add_arguments(parser):
@@ -189,7 +189,7 @@ def run(ctx, entry, args):
             except ServiceStopped:
                 accounts = read_json(root / "accounts.json")
                 default = read_json(root / "setup.json").get("default_account")
-                status = {"running": False, "default_account": default if default in accounts else None,
+                status = {"running": False, "default_account": effective_default_account(accounts, default),
                           "accounts": {account: {"status": "offline"} for account in accounts}}
             show(status)
         else:

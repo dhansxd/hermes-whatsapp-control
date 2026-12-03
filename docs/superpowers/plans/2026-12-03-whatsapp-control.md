@@ -62,6 +62,23 @@
 
 ## Verification record
 
+### Independent Control pairing and cleanup, 4 December 2026 WIB
+
+Compared [baseline `ed3c2bc`](https://github.com/dhansxd/hermes-whatsapp-control/commit/ed3c2bcf54312c789ceeb070cc84c4edc4ba76bb) with [candidate `1ffcd8f`](https://github.com/dhansxd/hermes-whatsapp-control/commit/1ffcd8fe2173345f73f389d1e0be41aa24cb04f2) on macOS arm64. The automated suites used Python 3.12.15 and Node 22.23.5. The native CLI checks used Hermes v0.23.5 (`a428f534`), Python 3.14.9, and Baileys 7.0.0-rc14.
+
+| Scenario | Result |
+| --- | --- |
+| Fresh setup and adding a linked account | The baseline required an owner phone. The candidate accepts a label and a QR, and reconnects saved accounts without an owner. Adding another account keeps any explicitly configured owner and owner DM. |
+| Account reply policies | The baseline treated the old gateway number as an exclusion across all accounts. The candidate honors each account's selected contacts and exclusions, including when it encounters this legacy setting. Owner authorization still applies to the owner tool. |
+| Cross-profile directory links | On the baseline, a redirected data directory could reach another worker or modify its settings. The candidate rejects calls and cleanup through redirected Control data directories. An alias to the Hermes home itself still resolves to the original profile. |
+| Same phone on two companion sessions | A synthetic bridge test paired two Control accounts and gave the stock session the same phone as the first account. Removing the first Control link preserved the stock credentials and the second link across a worker restart. |
+| Native Hermes plugin manager | In disposable profiles, install, disable, enable, update, remove and pinned reinstall preserved four stock WhatsApp session files, its platform settings and the profile's environment file. Ordinary remove retained Control data. Explicit purge removed it. Native CLI setup and purge also rejected a Control data directory redirected into the stock session. |
+| Standalone worker and live QR | With the stock gateway stopped in the test profile, the real worker started, reported its status and stopped successfully. Baileys rendered an upstream WhatsApp pairing QR for a new account label. Cancelling before scanning left zero linked accounts. |
+
+The candidate passed 88 Python tests, 11 Node tests, bridge syntax validation and the Hermes public API import check. The Python suite also passed on 3.14.9, which emitted the same SQLite connection resource warning observed on the baseline. Real recipient delivery and unlinking a companion from a handset while the stock gateway uses the same number remain open device checks.
+
+### Earlier checks
+
 Run the repository's offline CI checks, including `npm run check`, `node --test checks/test_bridge.mjs`, and `python -m unittest discover -s checks -v`. Use the workflow's pinned Hermes API manifest for `checks/check_hermes_api.py`.
 
 For each behavior change, record the baseline and candidate SHA, scenario, expected and observed results, Hermes/Python/Node versions, OS, and whether the test used synthetic events or linked test devices. Use the intended Hermes profile for normal use and isolate clean-install smoke tests from live accounts. For bug fixes, record the failing scenario on the affected commit and passing result on the candidate. For preserved behavior, repeat the same scenario on the known-working commit and candidate. Release notes can claim only the workflows that were verified.

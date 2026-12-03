@@ -74,14 +74,14 @@ If you want photos or voice notes to inform the text reply, use `image_enabled` 
 | --- | --- |
 | Stop Control and retain pairing | `hermes whatsapp-control stop`. To run it again, restart the Hermes gateway. |
 | Disable the plugin | `hermes plugins disable hermes-whatsapp-control`. Follow any Hermes gateway restart instruction. |
-| Enable again | `hermes plugins enable hermes-whatsapp-control`. Follow any Hermes gateway restart instruction. Existing valid sessions reconnect. |
+| Enable again | `hermes plugins enable hermes-whatsapp-control`. Restart the Hermes gateway. Existing valid sessions reconnect. |
 | Remove one linked account | `hermes whatsapp-control unlink LABEL` while the worker is running. Verify on the handset if remote unlink is unconfirmed. |
 | Remove and retain local sessions | `hermes plugins remove hermes-whatsapp-control`. Hermes keeps the plugin's durable data. |
 | Remove and purge local sessions | Run `hermes whatsapp-control cleanup --purge` before removing. While Control is running, purge attempts to unlink each companion before deleting local plugin data. |
 
 If purge reports `remote_unlinked: false`, remove the matching companion in **Linked Devices**. [Hermes durable plugin state](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins#store-durable-state) · [Unlink a WhatsApp device](https://faq.whatsapp.com/834124628020911/?helpref=hc_fnav)
 
-For an unpinned install, use `hermes plugins update hermes-whatsapp-control`. For a pinned install, use `hermes plugins install OWNER/REPO --force --ref NEW_FULL_COMMIT_SHA`. Restart the gateway after update when Hermes requires it. When upgrading from a version that used a terminal worker, stop that worker once before handing it to the gateway. [Hermes plugin management](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
+For an unpinned install, use `hermes plugins update hermes-whatsapp-control`. For a pinned install, use `hermes plugins install OWNER/REPO --force --ref NEW_FULL_COMMIT_SHA`. Restart the gateway after update. When upgrading from a version that used a terminal worker, stop that worker once before handing it to the gateway. [Hermes plugin management](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
 
 The first v0.2.0 start associates an existing transport database with the profile path. Start it in the original profile first. To use a copy at a different path, keep the original pairing with the original profile, purge the copied plugin data, then set up and link a new companion in the copy. Pending v0.1.0 sends have no stored WhatsApp receipt ID and must be checked in WhatsApp before being sent again.
 

@@ -251,6 +251,7 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.bot.close()
         path = self.directory / "chatbot.sqlite"
         with sqlite3.connect(path) as legacy:
+            legacy.execute("ALTER TABLE pauses DROP COLUMN changed_at")
             legacy.execute("ALTER TABLE pauses DROP COLUMN resumed_at")
             legacy.execute("INSERT INTO pauses VALUES (?, ?, ?, ?)",
                            ("shop", "62811@s.whatsapp.net", 1200, 3))
@@ -271,6 +272,25 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.now = 1011
         self.bot.handle_manual_reply(self.event("after-resume", from_me=True, manual_outbound=True))
         self.assertEqual(self.bot.paused_until("shop", "99411@lid"), 2811)
+
+    async def test_learning_dm_alias_keeps_a_newer_resume(self):
+        self.bot.handle_manual_reply(self.event("manual-lid", from_me=True, manual_outbound=True, sender_alt=""))
+        self.assertEqual(self.bot.paused_until("shop", "99411@lid"), 2800)
+        self.now = 1005
+        self.bot.resume("shop", "+62811")
+        self.now = 1006
+        await self.bot.handle_event(self.event("first-phone-mapping"))
+        self.assertEqual(self.bot.paused_until("shop", "99411@lid"), 0)
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_learning_dm_alias_preserves_a_pause_newer_than_resume(self):
+        self.bot.resume("shop", "+62811")
+        self.now = 1005
+        self.bot.handle_manual_reply(self.event("manual-lid", from_me=True, manual_outbound=True, sender_alt=""))
+        self.now = 1006
+        await self.bot.handle_event(self.event("first-phone-mapping"))
+        self.assertEqual(self.bot.paused_until("shop", "+62811"), 2805)
+        self.assertFalse(self.sent)
 
     async def test_handoff_and_manual_resume_resolve_both_dm_addresses(self):
         self.bot.pause("shop", "99411@lid", 60)

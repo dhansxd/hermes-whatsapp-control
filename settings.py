@@ -12,7 +12,8 @@ PHONE = re.compile(r"[1-9][0-9]{5,14}\Z")
 JID = re.compile(r"[0-9]+(?:-[0-9]+)?@(?:s\.whatsapp\.net|lid|g\.us)\Z")
 
 POLICY_TYPES = {
-    "dm_mode": str, "dm_allowlist": list, "group_mode": str, "group_allowlist": list,
+    "dm_mode": str, "dm_allowlist": list, "dm_contact_replies": dict,
+    "group_mode": str, "group_allowlist": list,
     "require_mention": (bool, dict), "exclude_chats": list, "instructions": str,
     "history_limit": int, "handoff_seconds": int, "image_enabled": bool,
     "voice_enabled": bool, "stt_command": list, "reply_mode": str,
@@ -77,6 +78,11 @@ def policy_patch(patch, *, local=False):
         if key in {"dm_allowlist", "group_allowlist", "exclude_chats"}:
             if not all(isinstance(entry, str) and (phone_number(entry) or JID.fullmatch(entry)) for entry in value):
                 raise ValueError(f"{key} must contain WhatsApp phone numbers or chat IDs.")
+        if key == "dm_contact_replies":
+            if not all(isinstance(chat, str) and type(flag) is bool
+                       and (phone_number(chat) or (JID.fullmatch(chat) and not chat.endswith("@g.us")))
+                       for chat, flag in value.items()):
+                raise ValueError("dm_contact_replies must map WhatsApp DM IDs or phone numbers to booleans.")
         if key == "require_mention" and isinstance(value, dict):
             if not all(JID.fullmatch(chat) and chat.endswith("@g.us") and type(flag) is bool for chat, flag in value.items()):
                 raise ValueError("require_mention mapping must be group IDs to booleans.")

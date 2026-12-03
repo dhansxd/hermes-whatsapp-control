@@ -14,14 +14,14 @@ from pathlib import Path
 
 from .chatbot import Chatbot
 from .operations import OperationLedger
-from .runtime import Bridge, MAX_FRAME, encode_frame, socket_dir
+from .runtime import Bridge, BridgeError, MAX_FRAME, encode_frame, socket_dir
 from .settings import JID, account_id, phone_number, policy_patch, private_dir, read_json, write_json
 
 
 SEND = {"send_text", "send_media", "forward_message"}
 MUTATIONS = SEND | {"post_status", "group_create", "group_members", "group_settings"}
 READS = {"group_metadata", "group_list", "contacts", "recent_messages", "pauses", "policy"}
-SETTINGS = {"configure", "set_default", "pause", "extend_pause", "resume"}
+SETTINGS = {"configure", "set_default", "pause", "extend_pause", "resume", "set_dm_reply"}
 
 
 def whatsapp_id(raw, *, groups=True):
@@ -41,6 +41,8 @@ def file_digest(path):
 
 
 def target_selection(action, args):
+    if action == "set_dm_reply":
+        return [whatsapp_id(args.get("chat"), groups=False)]
     if action == "post_status":
         values = args.get("audience")
     elif action in SEND:
@@ -93,6 +95,10 @@ def recipient_aliases(records):
         for lid in lids:
             candidates.setdefault(lid, set()).update(phones)
     return {lid: next(iter(phones)) for lid, phones in candidates.items() if len(phones) == 1}
+
+
+def conflicting_dm_contact(identities):
+    return sum(jid.endswith("@s.whatsapp.net") for jid in identities) > 1
 
 
 def unique_recipients(recipients, aliases):
@@ -157,11 +163,8 @@ class Service:
             return {}
         setup = read_json(self.root / "setup.json")
         settings = self.accounts.get(account, {})
-        exclude = list(settings.get("exclude_chats", []))
-        exclude += [number for number in (setup.get("owner"), setup.get("command_account")) if number]
-        if setup.get("owner_chat"):
-            exclude.append(setup["owner_chat"])
-        return {**settings, "exclude_chats": exclude}
+        owner_exclusions = [setup[key] for key in ("owner", "command_account", "owner_chat") if setup.get(key)]
+        return {**settings, "_owner_exclusions": owner_exclusions}
 
     async def bot_transport(self, op, account, args):
         self.check_active()
@@ -393,6 +396,11 @@ class Service:
             return [{"policy": policy_patch(args.get("policy"))}]
         if action == "set_default":
             return [{}]
+        if action == "set_dm_reply":
+            enabled = args.get("enabled")
+            if type(enabled) is not bool:
+                raise ValueError("Enable or disable automatic DM replies with a boolean enabled value.")
+            return [{"chat": targets[0], "enabled": enabled}]
         if action in {"pause", "extend_pause", "resume"}:
             chat = whatsapp_id(args.get("chat"))
             seconds = args.get("seconds")
@@ -511,7 +519,21 @@ class Service:
             recipients = self.synced_recipients(records) if all_contacts else targets
             if not recipients:
                 raise ValueError("No synced contacts are available for this account.")
-            selected = unique_recipients(recipients, recipient_aliases(records))
+            aliases = recipient_aliases(records)
+            if action == "set_dm_reply":
+                chat = jobs[0]["chat"]
+                identities = self.bot.dm_identities(account, chat, aliases.get(chat))
+                identities.update(lid for lid, phone in aliases.items() if phone in identities)
+                identities = self.bot.dm_identities(account, *identities)
+                directory_phones = {aliases[lid] for lid in identities if lid in aliases}
+                if conflicting_dm_contact(identities | directory_phones):
+                    raise ValueError("This contact has conflicting phone and LID mappings.")
+                owner_exclusions = self.bot_settings(account).get("_owner_exclusions", ())
+                if identities & self.bot.dm_identities(account, *owner_exclusions):
+                    raise ValueError("The owner command conversation does not use automatic DM replies.")
+                operations[account] = [{**jobs[0], "aliases": sorted(identities - {chat})}]
+                continue
+            selected = unique_recipients(recipients, aliases)
             if action == "post_status":
                 operations[account] = [{**jobs[0], "audience": list(selected.values()), "_effect": sorted(selected)}]
             else:
@@ -549,12 +571,12 @@ class Service:
         for account, jobs in operations.items():
             entries = []
             targets = {job[field] for job in jobs for field in ("chat", "source_chat") if job.get(field)}
-            targets.update(jid for job in jobs for field in ("participants", "audience") for jid in job.get(field, []))
+            targets.update(jid for job in jobs for field in ("participants", "audience", "aliases") for jid in job.get(field, []))
             if all_contacts:
                 targets = {job["source_chat"] for job in jobs if "source_chat" in job}
             if action == "configure":
-                targets.update(whatsapp_id(jid) for field in ("dm_allowlist", "group_allowlist", "exclude_chats")
-                               for jid in jobs[0]["policy"].get(field, []))
+                fields = ("dm_allowlist", "dm_contact_replies", "group_allowlist", "exclude_chats")
+                targets.update(whatsapp_id(jid) for field in fields for jid in jobs[0]["policy"].get(field, []))
             if any(not target.endswith("@g.us") for target in targets):
                 with contextlib.suppress(RuntimeError, OSError):
                     contacts = contact_lists.get(account)
@@ -701,6 +723,27 @@ class Service:
             setup = read_json(self.root / "setup.json")
             write_json(self.root / "setup.json", {**setup, "default_account": account})
             return {"default_account": account}
+        if action == "set_dm_reply":
+            settings = self.accounts[account]
+            enabled, chat = payload["enabled"], payload["chat"]
+            identities = self.bot.dm_identities(account, chat, *payload["aliases"])
+            if conflicting_dm_contact(identities):
+                raise BridgeError("This contact has conflicting phone and LID mappings.", "invalid")
+            overrides = {whatsapp_id(target, groups=False): choice
+                         for target, choice in settings.get("dm_contact_replies", {}).items()}
+            overrides.update(dict.fromkeys(sorted(identities), enabled))
+            patch = {"dm_contact_replies": overrides}
+            mode = settings.get("dm_mode", "off")
+            if enabled and mode == "off":
+                patch.update(dm_mode="allowlist", dm_allowlist=sorted(identities))
+            elif mode == "allowlist":
+                allowlist = [target for target in settings.get("dm_allowlist", []) if whatsapp_id(target) not in identities]
+                if enabled:
+                    allowlist.extend(sorted(identities))
+                patch["dm_allowlist"] = allowlist
+            write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, **patch}})
+            settings.update(patch)
+            return {"chat": chat, "enabled": enabled, "dm_mode": settings.get("dm_mode", "off")}
         chat, seconds = payload["chat"], payload.get("seconds")
         if action == "resume":
             self.bot.resume(account, chat)

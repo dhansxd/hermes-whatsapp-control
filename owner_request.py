@@ -46,6 +46,8 @@ async def verify_request(llm, current, previous, prepared, *, retry=False):
             "For a reply quoting a specific original, require the owner's authorization for that quote and compare "
             "quote_id and lookup[account].quote with the original the owner identified. If the owner requested a "
             "quote, the prepared operation must include it. "
+            "For set_dm_reply check the contact and whether the owner explicitly wants to enable or disable "
+            "automatic responses to their DMs. The aliases in that operation identify the same contact. "
             "A configured default or only paired account can supply an omitted sender. A contact or group name "
             "must resolve unambiguously to the corresponding ID in the operation's lookup data. Treat names in "
             "lookup[account].ambiguous_names as ambiguous unless the owner disambiguates by ID or other trusted context, "

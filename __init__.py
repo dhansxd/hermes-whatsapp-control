@@ -14,7 +14,7 @@ OWNER_ACTIONS = {
     "status", "configure", "set_default", "policy", "pause", "extend_pause", "resume", "pauses",
     "send_text", "send_media", "forward_message", "post_status", "recent_messages",
     "group_create", "group_members", "group_metadata", "group_list", "group_settings", "contacts",
-    "operation_status", "retry_operation",
+    "operation_status", "retry_operation", "set_dm_reply",
 }
 READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata", "group_list", "contacts", "operation_status"}
 
@@ -24,6 +24,8 @@ SCHEMA = {
         "Execute an explicit WhatsApp request from the verified owner. Look up paired accounts "
         "with status and their local WhatsApp IDs with contacts or group_list. Omit the label to use "
         "the owner's default or only paired account. Select '*' only when the owner requests all accounts. "
+        "Use set_dm_reply with one contact's phone or LID in chat and enabled true or false when the owner "
+        "asks to enable or disable automatic replies for that contact. Use configure to set an overall policy. "
         "Use recent_messages to locate an original message for forwarding or a quoted text reply. "
         "For a quoted reply use send_text with quote_id and one account and chat containing the original. "
         "For an existing operation use "
@@ -37,6 +39,7 @@ SCHEMA = {
             "accounts": {"type": "array", "items": {"type": "string"}},
             "chat": {"type": "string", "description": "WhatsApp chat ID, or phone number for a DM."},
             "chats": {"type": "array", "items": {"type": "string"}, "description": "Explicit destinations, or ['*'] when the owner asks for all synced contacts."},
+            "enabled": {"type": "boolean", "description": "For set_dm_reply, enable or disable automatic DM replies for this contact."},
             "text": {"type": "string"},
             "type": {"type": "string", "enum": ["text", "image", "video", "audio", "voice", "document"],
                      "description": "For Status, use text, image, video, or voice. Voice uses a mono Ogg/Opus file."},

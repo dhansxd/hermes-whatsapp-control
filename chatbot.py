@@ -181,8 +181,8 @@ class Chatbot:
                 return matched[0]
         return chat
 
-    def _sender_identities(self, account, event):
-        candidates = _identities((event.get("sender"), event.get("sender_alt")))
+    def dm_identities(self, account, *values):
+        candidates = _identities(values)
         for identity in tuple(candidates):
             if identity.endswith("@lid"):
                 candidates.add(self._resolve_chat(account, identity))
@@ -282,11 +282,13 @@ class Chatbot:
             return False
         chat = _jid(event["chat"])
         account = event["account"]
-        sender = self._sender_identities(account, event)
+        sender = self.dm_identities(account, event.get("sender"), event.get("sender_alt"))
         if not sender:
             return False
-        if (sender | {chat}) & _identities(settings.get("exclude_chats")):
+        targets = sender | {chat}
+        if targets & _identities(settings.get("_owner_exclusions")):
             return False
+        excluded = bool(targets & _identities(settings.get("exclude_chats")))
         if self._db.execute("SELECT 1 FROM replies_sent WHERE message = ?", (event["id"],)).fetchone():
             return False
         own = _identities(event.get("self_ids") or self._managed_identities(account))
@@ -295,10 +297,17 @@ class Chatbot:
         chat_type = event.get("chat_type")
         if chat_type == "dm" and chat.endswith(("@s.whatsapp.net", "@lid")):
             mode = settings.get("dm_mode", "off")
-            return mode == "all" or (
-                mode == "allowlist" and bool(sender & _identities(settings.get("dm_allowlist")))
-            )
-        if chat_type != "group" or not chat.endswith("@g.us"):
+            if mode == "allowlist":
+                if not sender & _identities(settings.get("dm_allowlist")):
+                    return False
+            elif mode != "all":
+                return False
+            decisions = {flag for target, flag in settings.get("dm_contact_replies", {}).items()
+                         if _jid(target) in targets}
+            if decisions:
+                return False not in decisions
+            return not excluded
+        if excluded or chat_type != "group" or not chat.endswith("@g.us"):
             return False
         mode = settings.get("group_mode", "off")
         if mode not in ("allowlist", "all"):
@@ -409,9 +418,10 @@ class Chatbot:
         if not _jid(event["chat"]).endswith(("@s.whatsapp.net", "@lid")):
             return
         own = _identities(event.get("self_ids") or self._managed_identities(account))
-        owner = settings.get("_owner_exclusions", settings.get("exclude_chats"))
+        owner = settings.get("_owner_exclusions")
         protected = own | _identities(owner) | _identities(self._all_managed_identities())
-        if ({chat, _jid(event["chat"])} | self._sender_identities(account, event)) & protected:
+        peer = self.dm_identities(account, event["chat"], event.get("sender"), event.get("sender_alt"))
+        if peer & protected:
             return
         if self._db.execute("SELECT 1 FROM replies_sent WHERE message = ?", (event["id"],)).fetchone():
             return

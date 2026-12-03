@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 const fakeBaileys = `
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
+import { generateWAMessage } from ${JSON.stringify(import.meta.resolve('baileys'))};
 export * from ${JSON.stringify(import.meta.resolve('baileys'))};
 const first = '15550100101@s.whatsapp.net';
 const second = '15550100102@s.whatsapp.net';
@@ -23,6 +24,9 @@ const savedLidOnly = '4022@lid';
 const legacy = '15550100107@s.whatsapp.net';
 const group = '12000000000@g.us';
 const other = '12000000001@g.us';
+const quoteChat = '15550100103@s.whatsapp.net';
+const quoteParticipant = '4065@lid';
+const quoteFixtures = process.env.WA_FIXTURE_TEXT_QUOTES;
 let sockets = 0;
 let stanzas = 0;
 export default function makeSocket({auth}) {
@@ -89,6 +93,14 @@ export default function makeSocket({auth}) {
       message(other,'SPOOF_IMAGE_ID',{extendedTextMessage:{text:'wrong chat', contextInfo:{remoteJid:group,stanzaId:'IMAGE_ID',quotedMessage:{imageMessage:image}}}}),
       message(group,'PRIVATE_IMAGE_ID',{imageMessage:{...image,viewOnce:true}}),
       message(group,'TEXT_ID',{conversation:'synthetic forward'}),
+      ...(quoteFixtures && user.id === first ? [
+        message(quoteChat, 'DM_QUOTE_ID', { conversation: 'original in the DM' }),
+        {
+          ...message(group, 'GROUP_QUOTE_ID', { extendedTextMessage: { text: 'original in the group' } }),
+          key: { remoteJid: group, id: 'GROUP_QUOTE_ID', fromMe: false,
+            participant: quoteFixtures === 'collision' ? '4066@lid' : quoteParticipant, participantAlt: quoteChat },
+        },
+      ] : []),
     ]});
   });
   return {ev,ws,user,end:async()=>end(),logout:async()=>end(),
@@ -142,6 +154,18 @@ export default function makeSocket({auth}) {
       }
       if (content.forward) {
         if (content.forward.message?.conversation !== 'synthetic forward' || !content.force) throw Error('Expected a native forward');
+      }
+      if (content.text === 'Reply to the original') {
+        const sent = await generateWAMessage(chat, content, { ...options, userJid: user.id });
+        const quote = sent.message.extendedTextMessage?.contextInfo;
+        const matches = chat === group
+          ? quote?.stanzaId === 'GROUP_QUOTE_ID' && quote.participant === quoteParticipant
+            && quote.quotedMessage?.extendedTextMessage?.text === 'original in the group'
+          : chat === quoteChat && quote?.stanzaId === 'DM_QUOTE_ID' && quote.participant === quoteChat
+            && quote.quotedMessage?.conversation === 'original in the DM';
+        if (attrs.error === undefined && (!matches || quote.remoteJid)) attrs.error = '422';
+        ws.emit('CB:ack,class:message', { attrs });
+        return sent;
       }
       ws.emit('CB:ack,class:message',{attrs});
       const sent = {key:{id,remoteJid:chat,fromMe:true},message:{conversation:content.text ?? 'synthetic forwarded'}};
@@ -351,6 +375,63 @@ test('only live owner DM sends unknown to Control are marked as manual', { timeo
   } finally {
     await restarted.close();
   }
+});
+
+test('text replies carry the original message and author in a native WhatsApp quote', { timeout: 20000 }, async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-text-quote-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const live = bridge(temp, { ...process.env, WA_FIXTURE_TEXT_QUOTES: 'original' });
+  t.after(live.close);
+  assert.equal((await live.request('pair')).ok, true);
+  const text = 'Reply to the original';
+  const dm = { chat: target, text, quote_id: 'DM_QUOTE_ID',
+    quote_key: { from_me: false, participant: null }, message_id: 'DM_REPLY_1' };
+  const quoted = { chat: group, text, quote_id: 'GROUP_QUOTE_ID',
+    quote_key: { from_me: false, participant: '4065@lid' }, message_id: 'GROUP_REPLY_1' };
+  for (const args of [dm, quoted]) {
+    const outcome = await live.request('send_text', 'shop', args);
+    assert.equal(outcome.ok, true, outcome.error);
+    assert.deepEqual(outcome.result, {
+      message_id: args.message_id, status: 'accepted',
+    });
+  }
+});
+
+test('quoted text uses only the prepared original and preserves an accepted receipt without the cache', { timeout: 20000 }, async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-quote-receipt-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const live = bridge(temp, { ...process.env, WA_FIXTURE_TEXT_QUOTES: 'original' });
+  t.after(live.close);
+  assert.equal((await live.request('pair')).ok, true);
+  assert.equal((await live.request('pair', 'personal')).ok, true);
+  const dm = { chat: target, text: 'Reply to the original', quote_id: 'DM_QUOTE_ID',
+    quote_key: { from_me: false, participant: null }, message_id: 'MISSING_QUOTE' };
+  const expectMissing = async (transport, account, args) => {
+    const outcome = await transport.request('send_text', account, args);
+    assert.equal(outcome.code, 'invalid');
+    assert.match(outcome.error, /quoted message.*not available/i);
+    assert.equal((await transport.request('send_result', account, args)).result.status, 'unknown');
+  };
+  await expectMissing(live, 'shop', { ...dm, chat: other });
+  await expectMissing(live, 'personal', dm);
+  await expectMissing(live, 'shop', { ...dm, quote_id: 'STILL_MISSING' });
+  await expectMissing(live, 'shop', { ...dm, chat: group, quote_id: 'TEXT_ID' });
+  const cached = { ...dm, message_id: 'CACHED_REPLY_1' };
+  const original = await live.request('send_text', 'shop', cached);
+  assert.equal(original.result.status, 'accepted');
+  await live.close();
+
+  const restarted = bridge(temp, { ...process.env, WA_FIXTURE_TEXT_QUOTES: 'collision' });
+  t.after(restarted.close);
+  assert.equal((await restarted.request('connect')).ok, true);
+  await expectMissing(restarted, 'shop', { ...dm, chat: group, quote_id: 'GROUP_QUOTE_ID',
+    quote_key: { from_me: false, participant: '4065@lid' } });
+  await restarted.close();
+  const empty = bridge(temp, { ...process.env, WA_FIXTURE_TEXT_QUOTES: '' });
+  t.after(empty.close);
+  assert.equal((await empty.request('connect')).ok, true);
+  assert.deepEqual((await empty.request('recent_messages', 'shop', { chat: target })).result, []);
+  assert.deepEqual((await empty.request('send_text', 'shop', cached)).result, original.result);
 });
 
 test('group creation reconciles only exact IQ responses and keeps receipts across restart', { timeout: 20000 }, async (t) => {

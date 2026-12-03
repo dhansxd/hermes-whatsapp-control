@@ -288,6 +288,86 @@ class OperationsTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "source message is unavailable"):
             await service.prepare_operation("owner", {**args, "source_chat": phone})
 
+    async def test_quote_preview_and_retry_keep_the_selected_account_chat_and_original_message(self):
+        root = self.db_path.parent
+        write_json(root / "setup.json", {"default_account": "shop"})
+        service = Service(root, None, lambda: True)
+        self.addCleanup(service.ledger.close)
+        self.addCleanup(service.bot.close)
+        service.accounts = {"shop": {}, "personal": {}}
+        service.ready = {account: {"status": "connected"} for account in service.accounts}
+        chat = "12000000000@g.us"
+        quote = {"id": "original", "type": "text", "text": "Original question", "from_me": False,
+                 "participant": "4065@lid"}
+        sends = []
+
+        async def bridge(action, account, payload=None):
+            if action == "group_list":
+                return [{"id": chat, "subject": "Fixture group"}]
+            if action == "recent_messages":
+                self.assertEqual((account, payload), ("shop", {"chat": chat, "message_id": "original"}))
+                return [quote]
+            self.assertEqual(action, "send_text")
+            sends.append((account, dict(payload)))
+            if len(sends) == 1:
+                raise BridgeError("Rejected by WhatsApp", "rejected")
+            return {"status": "accepted", "message_id": payload["message_id"]}
+
+        service.bridge.call = bridge
+        args = {"action": "send_text", "text": "My answer", "chat": chat, "quote_id": "original"}
+        plan = await service.owner("initial", "prepare", args)
+        self.assertEqual(plan["accounts"]["shop"], [{"chat": chat, "text": "My answer", "quote_id": "original"}])
+        self.assertEqual(plan["lookup"]["shop"]["quote"], quote)
+        identifier = plan["operation_id"]
+        result = await service.owner("initial", "execute", {"operation_id": identifier})
+        self.assertEqual(result["results"][0]["state"], "rejected")
+        write_json(root / "setup.json", {"default_account": "personal"})
+        self.assertEqual((await service.owner("retry", "operation_status", {"operation_id": identifier}))["operation"], plan)
+        retry = {"operation_id": identifier, "retry": True, "accounts": ["personal"], "quote_id": "different"}
+        accepted = await service.owner("retry", "execute", retry)
+        self.assertEqual(accepted["results"][0]["state"], "done")
+        self.assertEqual(await service.owner("retry-again", "execute", retry), accepted)
+        self.assertEqual(len(sends), 2)
+        for account, payload in sends:
+            self.assertEqual(account, "shop")
+            self.assertEqual({key: value for key, value in payload.items() if key != "message_id"},
+                             {"chat": chat, "text": "My answer", "quote_id": "original",
+                              "quote_key": {"from_me": False, "participant": "4065@lid"}})
+
+    async def test_quote_requires_one_destination_and_a_cached_original_in_the_selected_chat(self):
+        service = Service(self.db_path.parent, None, lambda: True)
+        self.addCleanup(service.ledger.close)
+        self.addCleanup(service.bot.close)
+        service.accounts = {"shop": {}, "personal": {}}
+        service.ready = {account: {"status": "connected"} for account in service.accounts}
+        first, other = "15550100101@s.whatsapp.net", "15550100102@s.whatsapp.net"
+
+        async def bridge(action, account, payload=None):
+            if action == "contacts":
+                return []
+            self.assertEqual(action, "recent_messages")
+            if account == "shop" and payload == {"chat": first, "message_id": "original"}:
+                return [{"id": "original", "type": "text", "text": "Original in DM", "from_me": False}]
+            return []
+
+        service.bridge.call = bridge
+        args = {"action": "send_text", "accounts": ["shop"], "chat": first, "quote_id": "original", "text": "Answer"}
+        plan = await service.owner("dm", "prepare", args)
+        self.assertEqual(plan["lookup"]["shop"].get("quote"),
+                         {"id": "original", "type": "text", "text": "Original in DM", "from_me": False})
+        for changes, reason in [
+            ({"accounts": ["personal"]}, "unavailable"),
+            ({"chat": other}, "unavailable"),
+            ({"quote_id": "missing"}, "unavailable"),
+            ({"quote_id": ""}, "quote"),
+            ({"chats": [first, other]}, "one destination"),
+            ({"chats": ["*"]}, "one destination"),
+            ({"accounts": ["shop", "personal"]}, "one account"),
+            ({"accounts": ["*"]}, "one account"),
+        ]:
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, reason):
+                await service.owner("invalid", "prepare", {**args, **changes})
+
     async def test_status_audience_uses_verified_recipients_independent_of_alias_order(self):
         root = self.db_path.parent
         service = Service(root, None, lambda: True)

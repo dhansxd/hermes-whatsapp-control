@@ -24,7 +24,9 @@ SCHEMA = {
         "Execute an explicit WhatsApp request from the verified owner. Look up paired accounts "
         "with status and their local WhatsApp IDs with contacts or group_list. Omit the label to use "
         "the owner's default or only paired account. Select '*' only when the owner requests all accounts. "
-        "Use recent_messages to locate a WhatsApp message for forwarding. For an existing operation use "
+        "Use recent_messages to locate an original message for forwarding or a quoted text reply. "
+        "For a quoted reply use send_text with quote_id and one account and chat containing the original. "
+        "For an existing operation use "
         "operation_status with its returned operation_id, or retry_operation if the owner wants to retry. "
         "If authorization reports unclear details, ask the owner to clarify."
     ),
@@ -41,6 +43,7 @@ SCHEMA = {
             "path": {"type": "string", "description": "Path of the owner's explicitly selected file."},
             "source_chat": {"type": "string", "description": "WhatsApp source chat on the same sending account."},
             "source_id": {"type": "string", "description": "Message ID returned by recent_messages."},
+            "quote_id": {"type": "string", "description": "For send_text, the original message ID from recent_messages in the same account and destination chat."},
             "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "How many recent messages to search."},
             "caption": {"type": "string"},
             "audience": {"type": "array", "items": {"type": "string"}, "description": "Explicit Status recipients. Use ['*'] only if the owner explicitly selects all synced contacts."},

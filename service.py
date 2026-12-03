@@ -404,6 +404,12 @@ class Service:
             if not isinstance(args.get("text"), str) or not args["text"].strip():
                 raise ValueError("Supply message text.")
             payload = {"text": args["text"]}
+            if "quote_id" in args:
+                if not isinstance(args["quote_id"], str) or not args["quote_id"].strip():
+                    raise ValueError("Select the recent WhatsApp message to quote.")
+                if len(targets) != 1 or targets == ["*"]:
+                    raise ValueError("Select one destination chat for a quoted reply.")
+                payload["quote_id"] = args["quote_id"]
         if action == "send_media":
             if not args.get("path"):
                 raise ValueError("Select a file to send.")
@@ -478,6 +484,8 @@ class Service:
                 raise ValueError("An account from this operation was unlinked. Use a new request to send again.")
             return self.preview(operation_id, saved)
         accounts = self.targets({"accounts": scope})
+        if "quote_id" in jobs[0] and (len(accounts) != 1 or scope == ["*"]):
+            raise ValueError("Select one account for a quoted reply.")
         pairings = {account: self.accounts[account] for account in accounts}
         if action == "set_default" and (len(accounts) != 1 or scope in (None, ["*"])):
             raise ValueError("Select exactly one account label to use by default.")
@@ -510,6 +518,10 @@ class Service:
                 operations[account] = [{**jobs[0], "chat": jid, "_effect": canonical}
                                        for canonical, jid in selected.items()]
         names = await self.target_names(operations, action, all_contacts, contact_lists)
+        if "quote_id" in jobs[0]:
+            account, = accounts
+            quote = names[account]["quote"]
+            operations[account][0]["quote_key"] = {"from_me": quote["from_me"], "participant": quote.get("participant")}
         plan = {"action": action, "accounts": operations,
                 "uses_default": scope is None,
                 "all_accounts": scope == ["*"],
@@ -566,6 +578,13 @@ class Service:
                 details["source"] = next((message for message in cached if message.get("id") == source["source_id"]), None)
                 if details["source"] is None:
                     raise ValueError("The selected source message is unavailable in this account's recent messages.")
+            if "quote_id" in jobs[0]:
+                chat, quote_id = jobs[0]["chat"], jobs[0]["quote_id"]
+                cached = await self.bridge.call("recent_messages", account, {"chat": chat, "message_id": quote_id})
+                quote = next((message for message in cached if message.get("id") == quote_id), None)
+                if quote is None or (chat.endswith("@g.us") and not quote["from_me"] and not quote.get("participant")):
+                    raise ValueError("The quoted message is unavailable in this account and destination chat.")
+                details["quote"] = quote
             lookup[account] = details
         return lookup
 
@@ -583,7 +602,8 @@ class Service:
         action = plan["action"]
         counts = {account: len(jobs[0]["audience"]) if action == "post_status" else len(jobs)
                   for account, jobs in plan["accounts"].items()}
-        accounts = {account: [{key: value for key, value in job.items() if key not in {"expected_sha256", "_effect"}}
+        accounts = {account: [{key: value for key, value in job.items()
+                               if key not in {"expected_sha256", "_effect", "quote_key"}}
                               for job in jobs]
                     for account, jobs in plan["accounts"].items()}
         if plan["all_contacts"] and action in SEND:

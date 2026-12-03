@@ -419,6 +419,7 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
     if (live || cacheOwn) {
       rememberMessage(entry, chat, key.id, {
         ...supported, chat, id: key.id, timestamp, from_me: Boolean(key.fromMe),
+        ...(isGroup && !key.fromMe && sender ? { participant: sender } : {}),
         text: String(text || content.videoMessage?.caption || content.documentMessage?.caption || '').slice(0, 500),
         media, attachment,
       });
@@ -825,13 +826,24 @@ function sendResult(account, id) {
     ...(receipt?.rejection_status == null ? {} : { rejection_status: receipt.rejection_status }) };
 }
 
-async function send(entry, chat, content, messageId, options = {}) {
+async function send(entry, chat, content, messageId, { quoteId, quoteKey, ...options } = {}) {
   const id = messageId == null ? `3EB0${randomUUID().replaceAll('-', '').slice(0, 18).toUpperCase()}` : wireId(messageId);
   if (requireSocket(entry.account) !== entry) throw connectionError('WhatsApp connection changed', 'offline');
   const socket = entry.socket;
   const previous = getOutgoing.get(entry.account, id);
   if (previous?.status === 'accepted') return sendResult(entry.account, id);
   if (previous?.status === 'unknown') throw connectionError('The previous send did not return a receipt', 'unknown');
+  if (quoteId !== undefined) {
+    const cached = storedMessage(entry, chat, textArgument(quoteId, 'a message ID'));
+    if (!cached || (chat.endsWith('@g.us') && !cached.from_me && !cached.participant)
+        || quoteKey?.from_me !== cached.from_me || quoteKey?.participant !== (cached.participant ?? null)) {
+      throw new Error('The quoted message is not available in this account and destination chat');
+    }
+    options.quoted = {
+      key: { id: cached.id, remoteJid: chat, fromMe: cached.from_me, participant: cached.participant },
+      message: structuredClone(cached.message),
+    };
+  }
   startOutgoing.run(entry.account, id);
   let notified;
   const ack = new Promise((resolve) => { notified = resolve; });
@@ -962,12 +974,14 @@ async function execute({ op, account, args = {} }) {
   const socket = entry.socket;
   switch (op) {
     case 'send_text':
-      return send(entry, jid(args.chat), { text: textArgument(args.text, 'message text') }, args.message_id);
+      return send(entry, jid(args.chat), { text: textArgument(args.text, 'message text') }, args.message_id,
+        { quoteId: args.quote_id, quoteKey: args.quote_key });
     case 'send_media':
       return sendFile(entry, jid(args.chat), args);
     case 'recent_messages': {
       const chat = jid(args.chat);
-      const summary = ({ id, type, timestamp, text, from_me }) => ({ id, type, timestamp, text, from_me });
+      const summary = ({ id, type, timestamp, text, from_me, participant }) => (
+        { id, type, timestamp, text, from_me, ...(participant ? { participant } : {}) });
       if (args.message_id !== undefined) {
         const message = storedMessage(entry, chat, textArgument(args.message_id, 'a message ID'));
         return message ? [summary(message)] : [];
@@ -1056,6 +1070,7 @@ const exposedErrors = new Set([
   'Incoming media failed integrity verification',
   'Disconnect the current WhatsApp device before pairing again', 'Unable to verify the original WhatsApp identity',
   'Message list limit must be between 1 and 30', 'The source message is not available in the recent messages for this chat',
+  'The quoted message is not available in this account and destination chat',
   'Invalid attachment digest', 'The attachment changed after the owner selected it',
   'Voice Status requires a mono Ogg Opus audio file',
 ]);

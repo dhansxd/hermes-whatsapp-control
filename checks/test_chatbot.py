@@ -197,7 +197,7 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         await self.model.started.wait()
         manual = self.event("owner-first", from_me=True, manual_outbound=True)
         try:
-            await asyncio.wait_for(self.bot.handle_event(manual), timeout=0.5)
+            self.bot.handle_manual_reply(manual)
         finally:
             self.model.finish.set()
             await pending
@@ -205,9 +205,9 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, [])
 
         self.now = 1100
-        await self.bot.handle_event(manual)
+        self.bot.handle_manual_reply(manual)
         self.assertEqual(self.bot.paused_until("shop", "99411@lid"), 2800)
-        await self.bot.handle_event(self.event("owner-second", from_me=True, manual_outbound=True))
+        self.bot.handle_manual_reply(self.event("owner-second", from_me=True, manual_outbound=True))
         self.assertEqual(self.bot.paused_until("shop", "99411@lid"), 2900)
 
         self.bot.close()
@@ -241,9 +241,9 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
             self.event("self", from_me=True, manual_outbound=True,
                        chat="62822@s.whatsapp.net", sender="62822@s.whatsapp.net", sender_alt=""),
         ):
-            await self.bot.handle_event(event)
+            self.bot.handle_manual_reply(event)
         self.settings["shop"]["_owner_exclusions"] = ["62811"]
-        await self.bot.handle_event(self.event("owner-dm", from_me=True, manual_outbound=True))
+        self.bot.handle_manual_reply(self.event("owner-dm", from_me=True, manual_outbound=True))
         self.assertEqual(self.bot.active_pauses("shop"), {})
         self.assertEqual(len(self.sent), 1)
 
@@ -266,10 +266,10 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.bot.resume("shop", "99411@lid")
         self.bot.close()
         self.bot = self.create_bot()
-        await self.bot.handle_event(self.event("delayed", from_me=True, manual_outbound=True, timestamp=1005))
+        self.bot.handle_manual_reply(self.event("delayed", from_me=True, manual_outbound=True, timestamp=1005))
         self.assertEqual(self.bot.active_pauses("shop"), {})
         self.now = 1011
-        await self.bot.handle_event(self.event("after-resume", from_me=True, manual_outbound=True))
+        self.bot.handle_manual_reply(self.event("after-resume", from_me=True, manual_outbound=True))
         self.assertEqual(self.bot.paused_until("shop", "99411@lid"), 2811)
 
     async def test_handoff_and_manual_resume_resolve_both_dm_addresses(self):

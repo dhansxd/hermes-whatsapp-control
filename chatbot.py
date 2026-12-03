@@ -414,12 +414,16 @@ class Chatbot:
         )
         return True
 
-    def _pause_for_manual_reply(self, event, settings):
-        if (not settings or not self._is_active() or settings.get("enabled") is False
-                or event.get("event") != "message" or event.get("live") is not True
-                or event.get("from_me") is not True or event.get("chat_type") != "dm"):
+    def handle_manual_reply(self, event):
+        if (event.get("manual_outbound") is not True or event.get("event") != "message"
+                or event.get("live") is not True or event.get("from_me") is not True
+                or event.get("chat_type") != "dm" or not self._is_active()
+                or not all(isinstance(event.get(key), str) and event[key] for key in ("account", "chat", "id"))):
             return
         account = event["account"]
+        settings = self._settings_for(account)
+        if not settings or settings.get("enabled") is False:
+            return
         chat = _chat_key(event)
         if not _jid(event["chat"]).endswith(("@s.whatsapp.net", "@lid")):
             return
@@ -446,10 +450,6 @@ class Chatbot:
             return
         account = event["account"]
         settings = self._settings_for(account) or {}
-        if event.get("manual_outbound") is True:
-            # A pause must reach the send guard even while this chat is generating a reply.
-            self._pause_for_manual_reply(event, settings)
-            return
         if (self._is_active() and event.get("event") == "message" and event.get("live") is True
                 and not event.get("from_me") and event.get("chat_type") == "dm"
                 and settings.get("dm_mode") in {"all", "allowlist"}):

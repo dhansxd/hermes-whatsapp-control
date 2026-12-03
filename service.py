@@ -8,6 +8,7 @@ import json
 import mimetypes
 import os
 import signal
+import sqlite3
 import stat
 import sys
 from pathlib import Path
@@ -184,6 +185,13 @@ class Service:
                 writer.write(encode_frame({"event": "qr", "terminal": event["terminal"]}))
         elif (event.get("event") == "message" and self.is_active()
               and account in self.accounts and account not in self.removing):
+            if event.get("manual_outbound") is True:
+                # Commit the pause before a ready model task can admit its reply.
+                try:
+                    self.bot.handle_manual_reply(event)
+                except sqlite3.Error:
+                    print("WhatsApp Control: could not record the manual reply pause.", file=sys.stderr)
+                return
             task = asyncio.create_task(self.bot.handle_event(event))
             self.jobs.add(task)
             self.chatbot_jobs[task] = account

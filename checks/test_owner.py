@@ -234,6 +234,18 @@ class OwnerTest(unittest.TestCase):
 
 
 class ServiceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_bridge_manual_reply_commits_pause_before_next_ready_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = Service(Path(directory), None, lambda: True)
+            self.addCleanup(service.bot.close)
+            self.addCleanup(service.ledger.close)
+            service.accounts["shop"] = {"dm_mode": "all"}
+            service.bot._now = lambda: 1000
+            service.on_event({"event": "message", "account": "shop", "chat": "15550100101@s.whatsapp.net",
+                              "id": "manual", "timestamp": 1000, "from_me": True, "manual_outbound": True,
+                              "sender": "15550100101@s.whatsapp.net", "chat_type": "dm", "live": True})
+            self.assertEqual(service.bot.paused_until("shop", "+15550100101"), 2800)
+
     async def test_equivalent_same_turn_requests_share_one_dispatch(self):
         with tempfile.TemporaryDirectory() as directory:
             service = Service(Path(directory), None, lambda: True)

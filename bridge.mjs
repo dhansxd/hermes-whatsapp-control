@@ -1,3 +1,4 @@
+import { Console } from 'node:console';
 import { createDecipheriv, createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { chmod, constants, createWriteStream, lstat, mkdir, readdirSync, realpath, rmSync, unlink } from 'node:fs';
 import { open } from 'node:fs/promises';
@@ -5,7 +6,7 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
-import { Readable, Transform } from 'node:stream';
+import { Readable, Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import makeWASocket, {
   Browsers,
@@ -21,6 +22,10 @@ import makeWASocket, {
 import { extractGroupMetadata } from 'baileys/lib/Socket/groups.js';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
+
+// Stdout carries RPC frames. Signal's console output can contain session keys.
+const discardedDiagnostics = new Writable({ write(_chunk, _encoding, done) { done(); } });
+globalThis.console = new Console({ stdout: discardedDiagnostics, stderr: discardedDiagnostics });
 
 const runtimePath = process.argv[2];
 if (!runtimePath || !path.isAbsolute(runtimePath)) {

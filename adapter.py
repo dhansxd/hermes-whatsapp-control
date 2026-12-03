@@ -1,5 +1,6 @@
 """Run the Control worker under the normal Hermes gateway lifecycle."""
 
+import asyncio
 import logging
 
 from gateway.config import Platform
@@ -19,10 +20,13 @@ class ControlAdapter(BasePlatformAdapter):
         self.active = active
         self.worker = None
         self.shutdown = None
+        self.disconnecting = False
+        self.recovery_notification = None
 
     async def connect(self, *, is_reconnect=False):
         if self.worker is None or self.worker.done():
             self.worker, self.shutdown = await start_worker(self.root, self.llm, self.active)
+            self.disconnecting = False
             self._mark_connected()
             self.worker.add_done_callback(self.worker_stopped)
         return True
@@ -30,10 +34,29 @@ class ControlAdapter(BasePlatformAdapter):
     def worker_stopped(self, worker):
         if self.worker is worker:
             self._mark_disconnected()
-        if not worker.cancelled() and (error := worker.exception()) is not None:
+        if worker.cancelled():
+            return
+        if (error := worker.exception()) is not None:
             logger.error("WhatsApp Control worker stopped unexpectedly.", exc_info=error)
+        elif self.worker is worker and worker.result():
+            self.recovery_notification = asyncio.create_task(self.report_transport_loss(worker))
+
+    async def report_transport_loss(self, worker):
+        try:
+            if self.worker is not worker or self.disconnecting or not self.active():
+                return
+            self._set_fatal_error(
+                "whatsapp_control_transport_stopped", "WhatsApp Control transport stopped.", retryable=True,
+            )
+            await self._notify_fatal_error()
+        except Exception:
+            logger.exception("Could not report the WhatsApp Control transport failure to Hermes.")
+        finally:
+            if self.recovery_notification is asyncio.current_task():
+                self.recovery_notification = None
 
     async def disconnect(self):
+        self.disconnecting = True
         try:
             if self.shutdown is not None:
                 await self.shutdown()

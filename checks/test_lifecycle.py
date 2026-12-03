@@ -141,6 +141,8 @@ class GatewayLifecycleTest(unittest.IsolatedAsyncioTestCase):
         write_json(root / "accounts.json", {"shop": {"instructions": "Synthetic policy"}})
         directory = home / "worker"
         platforms = {}
+        enabled_plugins = ["hermes-whatsapp-control"]
+        recovery_requests = asyncio.Queue()
         ctx = SimpleNamespace(
             plugin_id="hermes-whatsapp-control", llm=None,
             register_hook=lambda *args: None, register_middleware=lambda *args: None,
@@ -158,13 +160,21 @@ class GatewayLifecycleTest(unittest.IsolatedAsyncioTestCase):
             def _mark_disconnected(self):
                 self.connected = False
 
+            def _set_fatal_error(self, code, message, *, retryable):
+                self.connected = False
+                self.fatal_error = (code, retryable)
+
+            async def _notify_fatal_error(self):
+                await self.disconnect()
+                recovery_requests.put_nowait(self.fatal_error)
+
         modules = {
             "gateway.config": SimpleNamespace(Platform=str),
             "gateway.platforms.base": SimpleNamespace(BasePlatformAdapter=Base, SendResult=SimpleNamespace),
             "gateway.session_context": SimpleNamespace(get_session_env=lambda key: None),
             "hermes_constants": SimpleNamespace(get_hermes_home=lambda: home),
             "hermes_cli.config": SimpleNamespace(load_config_readonly=lambda: {
-                "plugins": {"enabled": ["hermes-whatsapp-control"]},
+                "plugins": {"enabled": enabled_plugins},
             }),
         }
         loop = asyncio.get_running_loop()
@@ -217,6 +227,30 @@ class GatewayLifecycleTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 writer.close()
                 await writer.wait_closed()
+            self.assertTrue(recovery_requests.empty())
+
+            bridge_eof = asyncio.Event()
+
+            class EndingBridge(FakeBridge):
+                async def start(self):
+                    self.reader = asyncio.create_task(bridge_eof.wait())
+
+            with patch.object(service, "Bridge", EndingBridge):
+                self.assertTrue(await adapter.connect())
+                self.assertTrue((await runtime.request_worker(root, "status"))["running"])
+                bridge_eof.set()
+                request = await asyncio.wait_for(recovery_requests.get(), timeout=1)
+                self.assertEqual(request, ("whatsapp_control_transport_stopped", True))
+            self.assertFalse((directory / "rpc").exists())
+
+            replacement = platforms["adapter_factory"](None)
+            self.addAsyncCleanup(replacement.disconnect)
+            self.assertTrue(await replacement.connect())
+            self.assertTrue((await runtime.request_worker(root, "status"))["running"])
+            enabled_plugins.clear()
+            await asyncio.wait_for(replacement.worker, timeout=1)
+            self.assertFalse(replacement.connected)
+            self.assertTrue(recovery_requests.empty())
             add_signal.assert_not_called()
             remove_signal.assert_not_called()
 

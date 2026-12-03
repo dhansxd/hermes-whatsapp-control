@@ -836,15 +836,21 @@ class Service:
         socket_path.unlink(missing_ok=True)
         server = None
         background = []
+        transport_lost = False
         try:
             self.check_active()
             await self.bridge.start()
             await self.bridge.call("ping", None)
             server = await asyncio.start_unix_server(self.accept, socket_path, limit=MAX_FRAME)
             socket_path.chmod(0o600)
+
             async def stop_on_transport_exit():
-                await asyncio.shield(self.bridge.reader)
-                self.stop.set()
+                nonlocal transport_lost
+                try:
+                    await asyncio.shield(self.bridge.reader)
+                finally:
+                    transport_lost = self.is_active()
+                    self.stop.set()
 
             background = [asyncio.create_task(self.watch()), asyncio.create_task(stop_on_transport_exit())]
             if reconnect:
@@ -862,10 +868,17 @@ class Service:
             await asyncio.gather(*tasks, return_exceptions=True)
             if server:
                 await server.wait_closed()
-            await self.bridge.close()
-            socket_path.unlink(missing_ok=True)
-            self.bot.close()
-            self.ledger.close()
+            try:
+                await self.bridge.close()
+            except Exception:
+                if not transport_lost:
+                    raise
+                print("WhatsApp Control: transport cleanup failed after disconnection.", file=sys.stderr)
+            finally:
+                socket_path.unlink(missing_ok=True)
+                self.bot.close()
+                self.ledger.close()
+        return transport_lost
 
 
 class WorkerBusy(RuntimeError):
@@ -890,7 +903,7 @@ async def run_worker(root, llm, active, *, started=None, stop=None, reconnect=Tr
         for sig in handlers:
             loop.add_signal_handler(sig, worker.stop.set)
         try:
-            await worker.run(started=started, reconnect=reconnect)
+            return await worker.run(started=started, reconnect=reconnect)
         finally:
             for sig in handlers:
                 loop.remove_signal_handler(sig)

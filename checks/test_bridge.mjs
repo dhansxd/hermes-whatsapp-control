@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 const fakeBaileys = `
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { decodeMessageNode, generateWAMessage } from ${JSON.stringify(import.meta.resolve('baileys'))};
 export * from ${JSON.stringify(import.meta.resolve('baileys'))};
 const first = '15550100101@s.whatsapp.net';
@@ -150,6 +151,11 @@ export default function makeSocket({auth, version}) {
     async sendMessage(chat, content, options) {
       const {messageId:id} = options;
       const attrs = {id,from:chat};
+      if (process.env.WA_FIXTURE_SIGNAL_SESSION === '1') {
+        const requireBaileys = createRequire(${JSON.stringify(import.meta.resolve('baileys'))});
+        const SessionRecord = requireBaileys('libsignal/src/session_record.js');
+        new SessionRecord().closeSession({ indexInfo: { closed: -1 } });
+      }
       if (chat === 'status@broadcast' && content.audio) {
         if (!options.broadcast || options.statusJidList.length !== 1 || options.statusJidList[0] !== first) {
           throw Error('Voice Status changed the selected audience');
@@ -238,6 +244,21 @@ const monoOpus = Buffer.from(
   'T3B1c1RhZ3MMAAAATGF2ZjYzLjEuMTAyAQAAABwAAABlbmNvZGVyPUxhdmM2My4xLjEwMiBsaWJvcHVzT2dnUwAEeAwAAAAA' +
   'AACE1o34AgAAAGAIrhsEAwMDA/j//vj//vj//g==', 'base64',
 );
+
+test('Signal session replacement preserves the JSON send receipt', { timeout: 5000 }, async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-signal-receipt-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const live = bridge(temp, { ...process.env, WA_FIXTURE_SIGNAL_SESSION: '1' });
+  try {
+    assert.equal((await live.request('pair')).ok, true);
+    const messageId = 'SIGNAL_TEST_01';
+    const reply = await live.request('send_text', 'shop', { chat: target, text: 'Synthetic', message_id: messageId });
+    assert.deepEqual(reply.result, { message_id: messageId, status: 'accepted' });
+    assert.equal((await live.request('ping')).ok, true);
+  } finally {
+    await live.close();
+  }
+});
 
 test('pairing uses the resolved WhatsApp web version and retains it after a lookup failure', { timeout: 20000 }, async (t) => {
   const temp = await mkdtemp(path.join(tmpdir(), 'wa-pair-version-'));

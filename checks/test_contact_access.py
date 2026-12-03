@@ -255,6 +255,18 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         await self.message("owner-still-silent", self.owner)
         self.assertEqual(self.sends, [])
 
+    async def test_legacy_command_account_is_an_ordinary_contact_on_another_link(self):
+        setup = read_json(self.root / "setup.json")
+        write_json(self.root / "setup.json", {**setup, "command_account": self.a.split("@")[0]})
+        self.service.accounts["personal"]["exclude_chats"] = [self.a]
+        await self.message("default-off", self.a)
+        self.assertEqual(self.sends, [])
+        await self.change("enable-selected-peer", self.a, True)
+        await self.message("allowed-by-linked-account", self.a)
+        await self.message("explicitly-excluded-on-other-account", self.a, account="personal")
+        await self.message("owner-still-excluded", self.owner)
+        self.assertEqual(self.sends, [("shop", self.a, "Fixture reply")])
+
     async def test_contact_action_requires_exact_dm_and_boolean(self):
         for chat, enabled, error in (
             (self.group, True, "WhatsApp chat ID or an international phone number"),

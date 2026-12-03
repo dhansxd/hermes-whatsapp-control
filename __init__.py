@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import shutil
 
-from .settings import PLUGIN, JID, phone_number, read_json
+from .settings import PLUGIN, JID, control_configured, phone_number, read_json
 from .owner_request import OwnerRequests, verify_request
 
 
@@ -82,7 +82,7 @@ def session_value(session_env, name):
     return value if isinstance(value, str) else ""
 
 
-def owner_turn(config, session_env, expected_profile):
+def owner_turn(setup_file, session_env, expected_profile):
     def value(name):
         return session_value(session_env, name)
 
@@ -103,7 +103,16 @@ def owner_turn(config, session_env, expected_profile):
     sender_numbers = {number for value in (sender, alternative) if (number := phone_number(value))}
     if chat_number and chat_number not in sender_numbers:
         return False
-    owner = config.get("owner")
+    # A Control setup error must not interrupt an ordinary Hermes conversation.
+    try:
+        if not control_configured(setup_file.parent):
+            return False
+        config = read_json(setup_file)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    owner = phone_number(config.get("owner"))
     expected_chat = config.get("owner_chat")
     if expected_chat and expected_chat != chat:
         return False
@@ -158,7 +167,7 @@ def register(ctx):
     ctx.register_platform(
         name="whatsapp_control", label="WhatsApp Control", adapter_factory=adapter_factory,
         check_fn=lambda: shutil.which("node") is not None,
-        is_connected=lambda _: bool(read_json(root / "setup.json").get("owner")),
+        is_connected=lambda _: control_configured(root),
         env_enablement_fn=lambda: {"install_generation": list(generation)},
     )
 
@@ -167,7 +176,7 @@ def register(ctx):
 
     def origin():
         root = runtime_path(get_hermes_home())
-        if owner_turn(read_json(root / "setup.json"), get_session_env, ctx.profile_name):
+        if owner_turn(root / "setup.json", get_session_env, ctx.profile_name):
             return root, session_value(get_session_env, "CHAT_ID")
         return root, ""
 

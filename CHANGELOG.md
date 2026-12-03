@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Pair and reconnect QR-linked Control accounts independently of the stock WhatsApp gateway. Owner DM authorization is optional during setup. The former `--command-account` setting no longer affects which contacts receive Control replies.
 - Require an actual inbound owner message for tool reads and writes, including when an internal queued turn inherits the opening DM's routing context.
 - Preserve receipt status and the remaining retry scope when one account is unlinked. Invalidate prepared work and stop pending chatbot replies for that account so a reused label cannot inherit them.
 - Check unresolved sends across owner turns using the sending account's verified recipient aliases. Recover surviving receipt status from older operations whose plan was removed.

@@ -16,7 +16,7 @@ from .chatbot import Chatbot
 from .operations import OperationLedger
 from .runtime import Bridge, BridgeError, MAX_FRAME, encode_frame, socket_dir
 from .settings import (
-    JID, account_id, effective_default_account, phone_number, policy_patch, private_dir, read_json, write_json,
+    JID, account_id, control_configured, effective_default_account, phone_number, policy_patch, private_dir, read_json, write_json,
 )
 
 
@@ -165,7 +165,7 @@ class Service:
             return {}
         setup = read_json(self.root / "setup.json")
         settings = self.accounts.get(account, {})
-        owner_exclusions = [setup[key] for key in ("owner", "command_account", "owner_chat") if setup.get(key)]
+        owner_exclusions = [setup[key] for key in ("owner", "owner_chat") if setup.get(key)]
         return {**settings, "_owner_exclusions": owner_exclusions}
 
     async def bot_transport(self, op, account, args):
@@ -898,8 +898,9 @@ async def run_worker(root, llm, active, *, started=None, stop=None, reconnect=Tr
             raise WorkerBusy("The WhatsApp Control service is already running or starting.") from error
         if not (lock_dir / "lock").exists() or not os.path.samestat(os.fstat(lock.fileno()), (lock_dir / "lock").stat()):
             raise RuntimeError("The worker lock changed during cleanup. Run setup or retry serve.")
-        if not read_json(root / "setup.json").get("owner"):
+        if reconnect and not control_configured(root):
             raise RuntimeError("Run hermes whatsapp-control setup first.")
+        private_dir(root)
         worker = Service(root, llm, active, stop=stop)
         loop = asyncio.get_running_loop()
         handlers = (signal.SIGINT, signal.SIGTERM) if signals else ()

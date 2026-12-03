@@ -275,6 +275,34 @@ test('pairing uses the resolved WhatsApp web version and retains it after a look
   }
 });
 
+test('unlinking one Control companion preserves a stock session for the same number and another Control link', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'wa-companions-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const stock = path.join(home, 'platforms', 'whatsapp', 'session');
+  const control = path.join(home, 'plugin-data', 'hermes-whatsapp-control', 'bridge');
+  await mkdir(stock, { recursive: true });
+  const credentials = JSON.stringify({ me: { id: '15550100101:7@s.whatsapp.net' } });
+  await writeFile(path.join(stock, 'creds.json'), credentials);
+  const live = bridge(control);
+  try {
+    assert.equal((await live.request('pair', 'first')).result.identity.phone, '15550100101@s.whatsapp.net');
+    assert.equal((await live.request('pair', 'second')).result.identity.phone, '15550100102@s.whatsapp.net');
+    assert.equal((await live.request('logout', 'first')).result.unlink_requested, true);
+    assert.equal((await live.request('remove_account', 'first')).result.removed, true);
+    assert.equal((await live.request('status', 'second')).result.status, 'connected');
+  } finally {
+    await live.close();
+  }
+  const reopened = bridge(control);
+  try {
+    assert.equal((await reopened.request('status', 'first')).result.status, 'unpaired');
+    assert.equal((await reopened.request('connect', 'second')).result.identity.phone, '15550100102@s.whatsapp.net');
+  } finally {
+    await reopened.close();
+  }
+  assert.equal(await readFile(path.join(stock, 'creds.json'), 'utf8'), credentials);
+});
+
 test('contact roster distinguishes saved names from history and empty upserts', { timeout: 20000 }, async (t) => {
   const temp = await mkdtemp(path.join(tmpdir(), 'wa-contacts-test-'));
   t.after(() => rm(temp, { recursive: true, force: true }));

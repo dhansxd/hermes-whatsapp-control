@@ -4,6 +4,7 @@ from contextlib import suppress
 import fcntl
 import importlib.util
 from pathlib import Path
+import shutil
 import socket
 import sys
 import tempfile
@@ -36,7 +37,9 @@ class FakeBridge:
         if action in {"connect", "pair"}:
             if action == "pair":
                 self.on_event({"event": "qr", "account": account, "terminal": "Synthetic QR"})
-            return {"identity": {"id": "15550100123@s.whatsapp.net"}, "status": "connected"}
+            connection = {"identity": {"id": "15550100123@s.whatsapp.net"}, "status": "connected"}
+            self.on_event({"event": "connection", "account": account, **connection})
+            return connection
         raise AssertionError(action)
 
     async def close(self):
@@ -55,6 +58,9 @@ class LifecycleTest(unittest.TestCase):
     def test_cold_purge_uses_lock_and_reports_unconfirmed_unlink(self):
         self.root.mkdir()
         (self.root / "accounts.json").write_text('{"shop": {}}', encoding="utf-8")
+        stock = self.root.parent / "platforms" / "whatsapp" / "session" / "creds.json"
+        stock.parent.mkdir(parents=True)
+        stock.write_bytes(b"synthetic stock session")
         original_flock = fcntl.flock
 
         def acquire(lock, flags):
@@ -67,6 +73,7 @@ class LifecycleTest(unittest.TestCase):
         lock.assert_called_once()
         self.assertFalse(self.root.exists())
         self.assertFalse(self.directory.exists())
+        self.assertEqual(stock.read_bytes(), b"synthetic stock session")
         self.assertEqual(self.show.call_args.args[0]["accounts"], [
             {"account": "shop", "local_removed": True, "remote_unlinked": False},
         ])
@@ -96,6 +103,36 @@ class LifecycleTest(unittest.TestCase):
         self.assertFalse(self.directory.exists())
         self.assertEqual(self.show.call_args.args[0]["accounts"], [])
 
+    def test_shared_plugin_data_parent_cannot_change_another_profiles_setup_or_purge_its_files(self):
+        first = self.root.parent / "first"
+        second = self.root.parent / "second"
+        root = runtime.runtime_path(first)
+        root.mkdir(parents=True)
+        second.mkdir()
+        alias = runtime.runtime_path(second)
+        alias.parent.symlink_to(root.parent, target_is_directory=True)
+        original = {"owner": "15550100111"}
+        parser = argparse.ArgumentParser()
+        cli.add_arguments(parser)
+        constants = SimpleNamespace(get_hermes_home=lambda: second)
+        for args in (["setup", "--owner", "15550100222"], ["cleanup", "--purge"]):
+            with self.subTest(args=args):
+                write_json(root / "setup.json", original)
+                with patch.dict(sys.modules, {"hermes_constants": constants}), \
+                        patch.object(cli, "prepare"), patch("sys.stderr"), self.assertRaises(SystemExit):
+                    cli.run(None, "", parser.parse_args(args))
+                self.assertEqual(read_json(root / "setup.json"), original)
+
+    def test_profile_alias_keeps_the_same_worker_address(self):
+        first = self.root.parent / "first"
+        second = self.root.parent / "alias"
+        real = runtime.runtime_path(first)
+        real.mkdir(parents=True)
+        write_json(real / "setup.json", {})
+        second.symlink_to(first, target_is_directory=True)
+        self.assertEqual(runtime.socket_dir(real), runtime.socket_dir(runtime.runtime_path(second)))
+        self.assertTrue(cli.control_configured(runtime.runtime_path(second)))
+
     def test_status_reports_retained_accounts_after_interrupted_worker(self):
         self.root.mkdir()
         (self.root / "accounts.json").write_text('{"shop": {}}', encoding="utf-8")
@@ -113,9 +150,41 @@ class LifecycleTest(unittest.TestCase):
         })
 
     def test_setup_can_pair_in_one_terminal_without_a_running_gateway(self):
+        self.run_pairing(["setup", "--owner", "15550100111", "--account", "shop"])
+        self.assertEqual(read_json(self.root / "setup.json")["owner"], "15550100111")
+
+    def test_setup_can_pair_without_a_gateway_or_an_owner_phone(self):
+        self.run_pairing(["setup", "--account", "shop"])
+        self.assertNotIn("owner", read_json(self.root / "setup.json"))
+
+    def test_setup_keeps_explicit_owner_when_only_pairing_a_new_account(self):
+        self.root.mkdir()
+        owner = {"owner": "15550100111", "owner_chat": "777001@lid", "default_account": "old"}
+        write_json(self.root / "setup.json", owner)
+        self.run_pairing(["setup", "--account", "shop"])
+        self.assertEqual(read_json(self.root / "setup.json"), owner)
+
+    def test_direct_pair_on_a_fresh_profile_can_reconnect_without_owner_setup(self):
+        self.run_pairing(["pair", "shop"])
+        self.assertFalse((self.root / "setup.json").exists())
+
+        async def reconnect():
+            _, shutdown = await service.start_worker(self.root, None, lambda: True)
+            try:
+                result = await runtime.request_worker(self.root, "status")
+                self.assertEqual(result["accounts"]["shop"]["status"], "connected")
+            finally:
+                await shutdown()
+
+        with patch.object(runtime, "socket_dir", return_value=self.directory), \
+                patch.object(service, "socket_dir", return_value=self.directory), \
+                patch.object(service, "Bridge", FakeBridge):
+            asyncio.run(reconnect())
+
+    def run_pairing(self, options):
         parser = argparse.ArgumentParser()
         cli.add_arguments(parser)
-        args = parser.parse_args(["setup", "--owner", "15550100111", "--account", "shop"])
+        args = parser.parse_args(options)
         constants = SimpleNamespace(get_hermes_home=lambda: self.root.parent)
         with patch.dict(sys.modules, {"hermes_constants": constants}), \
                 patch.object(cli, "runtime_path", return_value=self.root), \
@@ -133,6 +202,28 @@ class LifecycleTest(unittest.TestCase):
 
 
 class GatewayLifecycleTest(unittest.IsolatedAsyncioTestCase):
+    async def test_purge_via_another_profiles_symlink_leaves_the_worker_running(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = runtime.runtime_path(home / "first")
+        root.mkdir(parents=True)
+        write_json(root / "setup.json", {"owner": "15550100111"})
+        alias = runtime.runtime_path(home / "second")
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(root, target_is_directory=True)
+        aliased_parent = runtime.runtime_path(home / "third")
+        aliased_parent.parent.parent.mkdir()
+        aliased_parent.parent.symlink_to(root.parent, target_is_directory=True)
+        with patch.object(service, "Bridge", FakeBridge):
+            _, shutdown = await service.start_worker(root, None, lambda: True)
+            self.addCleanup(shutil.rmtree, runtime.socket_dir(root), True)
+            try:
+                for location in (alias, aliased_parent):
+                    with self.subTest(location=location), self.assertRaises(ValueError):
+                        await asyncio.to_thread(cli.cleanup, location, True)
+                    self.assertTrue((await runtime.request_worker(root, "status"))["running"])
+            finally:
+                await shutdown()
+
     async def test_gateway_owns_worker_lifetime_and_preserves_pairing(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         root = runtime.runtime_path(home)

@@ -7,7 +7,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +24,41 @@ from whatsapp_control_test.settings import write_json
 
 
 class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
+    async def test_control_setup_is_independent_of_owner_chat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            root = home / "plugin-data" / "hermes-whatsapp-control"
+            root.mkdir(parents=True)
+            session = {"PLATFORM": "whatsapp", "CHAT_TYPE": "dm", "CHAT_ID": OwnerTest.sender,
+                       "USER_ID": OwnerTest.sender, "ACTOR_ID": OwnerTest.sender}
+            modules = {
+                "gateway.session_context": SimpleNamespace(get_session_env=lambda key: session.get(key.removeprefix("HERMES_SESSION_"), "")),
+                "hermes_constants": SimpleNamespace(get_hermes_home=lambda: home),
+            }
+            ctx = MagicMock(profile_name="default", plugin_id="hermes-whatsapp-control")
+            with patch.dict(sys.modules, modules), patch("whatsapp_control_test.runtime.request_worker", new_callable=AsyncMock) as rpc:
+                PLUGIN.register(ctx)
+                configured = ctx.register_platform.call_args.kwargs["is_connected"]
+                hook = ctx.register_hook.call_args.args[1]
+                tool = ctx.register_tool.call_args.args[3]
+                self.assertFalse(configured(None))
+                write_json(root / "accounts.json", {"shop": {}})
+                self.assertTrue(configured(None))
+                (root / "accounts.json").unlink()
+                write_json(root / "setup.json", {})
+                self.assertTrue(configured(None))
+                self.assertIn("error", json.loads(await tool({"action": "status"})))
+                (root / "setup.json").write_text("{", encoding="utf-8")
+                self.assertIsNone(hook(turn_id="stock-turn", user_message="hello"))
+                self.assertIn("error", json.loads(await tool({"action": "status"})))
+                write_json(root / "setup.json", {"owner": [OwnerTest.owner]})
+                self.assertIsNone(hook(turn_id="stock-turn", user_message="hello"))
+                self.assertIn("error", json.loads(await tool({"action": "status"})))
+                session["PLATFORM"] = "telegram"
+                with patch.object(PLUGIN, "read_json", side_effect=AssertionError("unrelated chat read Control setup")):
+                    self.assertIsNone(hook(turn_id="other-turn", user_message="hello"))
+                rpc.assert_not_awaited()
+
     async def test_only_the_current_host_turn_can_execute_an_authorized_plan(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -178,9 +213,10 @@ class OwnerTest(unittest.TestCase):
             "PROFILE": "default", "MESSAGE_ID": "test-message",
         }
         values.update(changes or {})
-        return PLUGIN.owner_turn({"owner": self.owner, "owner_chat": fixed_chat},
-                                 lambda key: values.get(key.removeprefix("HERMES_SESSION_"), ""),
-                                 "default")
+        with tempfile.TemporaryDirectory() as directory:
+            setup = Path(directory) / "setup.json"
+            write_json(setup, {"owner": self.owner, "owner_chat": fixed_chat})
+            return PLUGIN.owner_turn(setup, lambda key: values.get(key.removeprefix("HERMES_SESSION_"), ""), "default")
 
     def test_live_owner_dm_and_lid_route(self):
         self.assertTrue(self.check())
@@ -205,6 +241,19 @@ class OwnerTest(unittest.TestCase):
                 self.assertFalse(self.check(changes))
         with patch.dict(os.environ, {"HERMES_SESSION_ACTOR_ID": self.sender}):
             self.assertFalse(self.check())
+
+    def test_other_profiles_settings_cannot_authorize_a_dm_through_a_directory_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "one" / "plugin-data" / PLUGIN.PLUGIN
+            second = Path(directory) / "two" / "plugin-data" / PLUGIN.PLUGIN
+            first.mkdir(parents=True)
+            write_json(first / "setup.json", {"owner": self.owner})
+            second.parent.parent.mkdir()
+            second.parent.symlink_to(first.parent, target_is_directory=True)
+            values = {"PLATFORM": "whatsapp", "CHAT_TYPE": "dm", "ACTOR_ID": self.sender,
+                      "USER_ID": self.sender, "CHAT_ID": self.sender}
+            self.assertFalse(PLUGIN.owner_turn(second / "setup.json",
+                             lambda key: values.get(key.removeprefix("HERMES_SESSION_"), ""), "default"))
 
     def test_attachment_uses_hermes_policy_and_fails_when_it_is_absent(self):
         with tempfile.TemporaryDirectory() as directory:

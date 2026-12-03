@@ -1,5 +1,5 @@
-In a local terminal, run `hermes whatsapp-control setup --owner OWNER_NUMBER --command-account HERMES_NUMBER --account personal`. Use international numbers. The owner sends commands to the Hermes bot number. Omit `--command-account` for self-chat on the same number.
+Run `hermes whatsapp-control setup --account shop` in a local terminal. Pick any label in place of `shop`. Scan the QR from the WhatsApp account you want to link. Each label has its own Control device session.
 
-Scan the QR in **WhatsApp → Settings → Linked Devices** on the account you want to control. Run the Hermes gateway normally, or run `hermes gateway restart` if it was already running. Check with `hermes whatsapp-control status`. Use `hermes whatsapp-control pair LABEL` for another account.
+Check the worker with `hermes whatsapp-control status`. If it is stopped, run `hermes whatsapp-control serve` in a terminal to start Control independently. Use `hermes whatsapp-control pair LABEL` to link another account.
 
-Keep the stock WhatsApp gateway restricted to the owner and silent to other senders. See the README for account policies and plugin management.
+To authorize commands from an existing Hermes WhatsApp DM, run `hermes whatsapp-control setup --owner OWNER_NUMBER` with the sender's international number. Pairing and owner authorization use only Control's own data.

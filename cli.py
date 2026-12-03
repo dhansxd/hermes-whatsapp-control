@@ -11,7 +11,10 @@ import time
 from pathlib import Path
 
 from .runtime import ServiceStopped, active_install, request_worker, runtime_path, socket_dir
-from .settings import JID, account_id, effective_default_account, phone_number, private_dir, read_json, write_json
+from .settings import (
+    JID, account_id, control_configured, effective_default_account, linked_data_root, phone_number,
+    private_dir, read_json, write_json,
+)
 
 
 def add_arguments(parser):
@@ -19,11 +22,10 @@ def add_arguments(parser):
         dest="action", required=True,
         metavar="{setup,serve,pair,repair,unlink,status,stop,configure,cleanup}",
     )
-    setup = commands.add_parser("setup", help="Prepare the service and authorize a WhatsApp owner DM")
-    setup.add_argument("--owner", required=True, help="Owner's WhatsApp number with country code")
+    setup = commands.add_parser("setup", help="Prepare WhatsApp Control and optionally link an account")
+    setup.add_argument("--owner", help="Authorize this owner's WhatsApp DM to issue Control commands")
     setup.add_argument("--owner-chat", help="Optional exact owner DM ID")
-    setup.add_argument("--command-account", help="Optional number that receives the owner's commands")
-    setup.add_argument("--account", help="Pair this account after saving owner settings")
+    setup.add_argument("--account", help="Label for the account to link by QR")
     commands.add_parser("serve", help="Start the service in this terminal")
     pair = commands.add_parser("pair", help="Pair one WhatsApp account using a local QR")
     pair.add_argument("account")
@@ -119,7 +121,7 @@ def cleanup(root, purge):
                 time.sleep(0.1)
         if not lock_path.exists() or not os.path.samestat(os.fstat(lock.fileno()), lock_path.stat()):
             raise RuntimeError("The worker lock changed during cleanup. Retry purging.")
-        if root.is_symlink() or (root.exists() and root.stat().st_uid != os.getuid()):
+        if linked_data_root(root) or (root.exists() and root.stat().st_uid != os.getuid()):
             raise ValueError("Plugin data directory ownership could not be verified.")
         if root.exists():
             if not results:
@@ -141,30 +143,37 @@ def run(ctx, entry, args):
 
     root = runtime_path(get_hermes_home())
     try:
+        if linked_data_root(root):
+            raise ValueError("WhatsApp Control requires its own plugin data directory in this profile.")
         if args.action == "setup":
             account = pairing_label(args.account) if args.account is not None else None
             prepare(entry)
-            owner = phone_number(args.owner)
-            command_account = phone_number(args.command_account)
-            if not owner or (args.command_account and not command_account):
-                raise ValueError("Enter each WhatsApp number in international format.")
-            if args.owner_chat and (not JID.fullmatch(args.owner_chat) or args.owner_chat.endswith("@g.us")):
-                raise ValueError("Owner chat must be a WhatsApp DM ID.")
             private_dir(root)
             setup_file = root / "setup.json"
-            write_json(setup_file, {
-                **read_json(setup_file), "owner": owner, "owner_chat": args.owner_chat, "command_account": command_account,
-            })
+            settings = read_json(setup_file)
+            if args.owner is not None:
+                owner = phone_number(args.owner)
+                if not owner:
+                    raise ValueError("Enter the owner's WhatsApp number in international format.")
+                if owner != settings.get("owner"):
+                    settings.pop("owner_chat", None)
+                settings["owner"] = owner
+            if args.owner_chat is not None:
+                if not settings.get("owner") or not JID.fullmatch(args.owner_chat) or args.owner_chat.endswith("@g.us"):
+                    raise ValueError("An owner chat must be a WhatsApp DM ID for a configured owner.")
+                settings["owner_chat"] = args.owner_chat
+            settings.pop("command_account", None)
+            write_json(setup_file, settings)
             if account:
                 pairing = asyncio.run(pair_in_terminal(ctx, entry, root, "pair", account))
-                show({"ready": True, "pairing": pairing, "next": "Start or restart the Hermes gateway."})
+                show({"ready": True, "pairing": pairing, "standalone": "hermes whatsapp-control serve"})
             else:
                 show({"ready": True, "next": "hermes whatsapp-control pair ACCOUNT"})
         elif args.action == "serve":
             from .service import run_service
 
             prepare(entry)
-            if not read_json(root / "setup.json").get("owner"):
+            if not control_configured(root):
                 raise RuntimeError("Run hermes whatsapp-control setup first.")
             private_dir(root)
             st = Path(entry).stat()

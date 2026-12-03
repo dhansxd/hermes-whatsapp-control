@@ -33,6 +33,14 @@ def account_id(value):
     return value
 
 
+def linked_data_root(root):
+    return root.is_symlink() or root.parent.is_symlink()
+
+
+def control_configured(root):
+    return not linked_data_root(root) and ((root / "setup.json").is_file() or (root / "accounts.json").is_file())
+
+
 def effective_default_account(accounts, configured):
     if isinstance(configured, str) and configured in accounts:
         return configured

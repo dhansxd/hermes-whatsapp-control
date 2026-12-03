@@ -8,8 +8,8 @@ This is a development candidate. Review the compatibility and phone test checkli
 
 This repository owns WhatsApp Control. Calling is developed and released as a separate plugin. Control manages linked WhatsApp accounts from the verified owner DM. The owner can send or reply on request, manage chats and groups, and publish Status.
 
-- The built-in Hermes WhatsApp gateway serves the owner DM only. It silently ignores other senders and sends them no Hermes access pairing codes. Keep Hermes core identical to upstream and use its documented settings.
-- The Control QR links the chosen WhatsApp account through Linked Devices. That account may be the Hermes bot account or another account the owner manages. Guest replies, including on the bot account when linked to Control, are governed by Control's own policy.
+- Control manages accounts by label. Each QR creates a separate WhatsApp linked device with its own credentials in the active Hermes profile's Control data directory. Pairing, repair, unlink and purge apply only to Control devices. A phone number already used by the built-in WhatsApp gateway can scan a Control QR just like any other number.
+- The built-in WhatsApp gateway keeps its own session, access settings and reply policy. Control works with that gateway configured or unconfigured. WhatsApp synchronizes account activity between linked devices, so if you explicitly enable automatic replies in both clients for the same chat, both clients may answer.
 - Automatic guest replies are off by default. DM and group policies are separate. The owner can turn replies on for selected contacts, open them to everyone, or turn replies off for a specific contact. Guest interaction is text chat only, with no tools or owner memory.
 - When the owner types a reply directly in a WhatsApp DM, Control starts a 30-minute pause for that account and chat. Another manual reply restarts the timer. Only fresh eligible messages can trigger an automatic reply after expiry. This builds on Control's existing pause logic.
 
@@ -19,18 +19,18 @@ The [implementation plan](docs/superpowers/plans/2026-12-03-whatsapp-control.md)
 
 Use Hermes Agent 0.23.1 or later for natural-language owner commands from a WhatsApp DM. Hermes 0.22.7 or later can run the local CLI, service, and guest chatbot. Use a Hermes profile with `plugins.isolation: in_process`, Node.js 22.13 or later with npm, and one available Linked Devices slot on each account you plan to pair. [Hermes 0.23.1 sender context](https://github.com/NousResearch/hermes-agent/blob/v0.23.1/gateway/session_context.py)
 
-Install a reviewed GitHub commit and accept the Node dependency prompt from Hermes. Use your existing Hermes profile. Replace the command placeholders with the owner and bot numbers in international format and the account label you want to use, such as `personal`. [Installing plugins in Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
+Install a reviewed GitHub commit and accept the Node dependency prompt from Hermes. Use your existing Hermes profile and choose a label for the linked account, such as `shop`. [Installing plugins in Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
 
 ```sh
 hermes plugins install OWNER/REPO --ref FULL_COMMIT_SHA --enable
-hermes whatsapp-control setup --owner OWNER_NUMBER --command-account HERMES_NUMBER --account personal
+hermes whatsapp-control setup --account shop
 ```
 
-Scan the setup QR from the account you want to control in **WhatsApp → Settings → Linked Devices → Link a Device**. The owner number is who sends commands. The bot number is where the owner sends them. The QR can link the bot number or any other account the owner manages. Omit `--command-account` for self-chat on the same number. Use `--owner-chat` if you need to specify the exact owner DM ID.
+Scan the setup QR from the account you want to control in **WhatsApp → Settings → Linked Devices → Link a Device**. Run `hermes whatsapp-control pair LABEL` for another account. WhatsApp's linked-device limit applies to each account. [WhatsApp Linked Devices](https://faq.whatsapp.com/378279804439436/)
 
-Configure the stock Hermes gateway to admit only the owner and silently ignore other DMs. Use the documented WhatsApp allowlist, `dm_policy: allowlist`, `group_policy: disabled`, and `unauthorized_dm_behavior: ignore`. The Control chatbot applies its own account policy, including when you link the number that also hosts the stock gateway. [Hermes WhatsApp access control](https://hermes-agent.nousresearch.com/docs/user-guide/messaging/whatsapp#security)
+To give natural-language commands from an existing Hermes WhatsApp DM, run `hermes whatsapp-control setup --owner OWNER_NUMBER` using the sender's international number. You can also pass `--owner` during the first setup. The optional `--owner-chat` identifies an exact owner DM. This grants the sender access to the Control tool. The gateway keeps its existing settings and device session. Existing owner and account configurations carry over. Control ignores the former `--command-account` setting. If a contact should stay silent on an account, use that account's reply policy.
 
-If the gateway is already running, run `hermes gateway restart` after the first setup. Otherwise start it normally. The Hermes gateway runs the Control worker and attempts to reconnect saved accounts if the transport stops unexpectedly. Use `hermes whatsapp-control status` to check its connection, and `hermes whatsapp-control pair LABEL` to link another account. Each QR creates a Control companion session subject to WhatsApp's device limit. [WhatsApp Linked Devices](https://faq.whatsapp.com/378279804439436/)
+Use `hermes whatsapp-control status` to check the worker. A running Hermes gateway can host Control under its own adapter, `whatsapp_control`. For standalone use, run `hermes whatsapp-control serve` in a terminal while the Control worker is stopped. This starts only Control. When you use the native plugin manager, follow Hermes's reload instructions for the installed version.
 
 Send commands from the configured owner DM. For example, “Post a text Status from shop and share it with these two contacts,” or “Make shop my default account and turn off its group replies.” A complete command authorizes the action in the same turn. With one linked account, Control uses and shows it as the default automatically. After linking a second account, you can name the sender in a request or set a default. Hermes checks the prepared action and resolved targets against the owner message and asks for details when needed. A request to send to all contacts uses the contacts synced for the selected accounts and shows the size of that selection. Group changes follow the account's WhatsApp admin permissions. Open a new Hermes conversation if the tool list has not refreshed.
 
@@ -72,16 +72,16 @@ If you want photos or voice notes to inform the text reply, use `image_enabled` 
 
 | Operation | Commands and effect |
 | --- | --- |
-| Stop Control and retain pairing | `hermes whatsapp-control stop`. To run it again, restart the Hermes gateway. |
+| Stop Control and retain pairing | `hermes whatsapp-control stop`. To run it again independently, use `hermes whatsapp-control serve`. |
 | Disable the plugin | `hermes plugins disable hermes-whatsapp-control`. Follow any Hermes gateway restart instruction. |
-| Enable again | `hermes plugins enable hermes-whatsapp-control`. Restart the Hermes gateway. Existing valid sessions reconnect. |
+| Enable again | `hermes plugins enable hermes-whatsapp-control`. Follow the host's reload instructions for the gateway-hosted worker, or start Control with `hermes whatsapp-control serve`. Valid Control sessions reconnect. |
 | Remove one linked account | `hermes whatsapp-control unlink LABEL` while the worker is running. Verify on the handset if remote unlink is unconfirmed. |
 | Remove and retain local sessions | `hermes plugins remove hermes-whatsapp-control`. Hermes keeps the plugin's durable data. |
 | Remove and purge local sessions | Run `hermes whatsapp-control cleanup --purge` before removing. While Control is running, purge attempts to unlink each companion before deleting local plugin data. |
 
 If purge reports `remote_unlinked: false`, remove the matching companion in **Linked Devices**. [Hermes durable plugin state](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins#store-durable-state) · [Unlink a WhatsApp device](https://faq.whatsapp.com/834124628020911/?helpref=hc_fnav)
 
-For an unpinned install, use `hermes plugins update hermes-whatsapp-control`. For a pinned install, use `hermes plugins install OWNER/REPO --force --ref NEW_FULL_COMMIT_SHA`. Restart the gateway after update. When upgrading from a version that used a terminal worker, stop that worker once before handing it to the gateway. [Hermes plugin management](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
+For an unpinned install, use `hermes plugins update hermes-whatsapp-control`. For a pinned install, use `hermes plugins install OWNER/REPO --force --ref NEW_FULL_COMMIT_SHA`. Follow Hermes's reload instructions for the gateway-hosted worker. For a standalone worker, run `hermes whatsapp-control serve` from the updated installation after the old worker stops. When upgrading from a version that used a terminal worker, stop that worker once before handing it to the gateway. [Hermes plugin management](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
 
 The first v0.2.0 start associates an existing transport database with the profile path. Start it in the original profile first. To use a copy at a different path, keep the original pairing with the original profile, purge the copied plugin data, then set up and link a new companion in the copy. Pending v0.1.0 sends have no stored WhatsApp receipt ID and must be checked in WhatsApp before being sent again.
 
@@ -93,7 +93,7 @@ Hermes sends the current owner request and the relevant prepared action to its c
 
 ## Verification before release
 
-- Install a pinned candidate in an empty Hermes profile. Link two test accounts and verify owner-only routing, Status visibility on a recipient phone, one media send, and group membership changes.
+- Install a pinned candidate in an empty Hermes profile. Link two test accounts and verify Control's owner authorization, Status visibility on a recipient phone, one media send, and group membership changes.
 - Test chatbot settings for eligible and ineligible DMs and groups. Verify manual-reply and sender-requested handoff, a new reply after expiry, and text answers informed by configured photo or voice-note input. Test cancellation during downloads and model execution.
 - Run install, enable, disable, re-enable, update, and both removal paths during a real session. Verify process state, local files, and the correct companion on the handset.
 - Check the exact Git commit, its history, and any release artifacts for QR codes, account data, credentials, message logs, and media. Use synthetic fixtures in CI.

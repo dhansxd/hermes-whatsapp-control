@@ -21,10 +21,6 @@ _OPUS = b64decode(
 )
 
 
-class AudioRejected(RuntimeError):
-    definitive_rejection = True
-
-
 class FakeLlm:
     def __init__(self):
         self.calls = []
@@ -52,9 +48,6 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.active = True
         self.downloaded = []
         self.sent = []
-        self.voice_send_error = None
-        self.native_tts_calls = []
-        self.native_tts_result = "success"
         self.model = FakeLlm()
         self.settings = {
             "shop": {"dm_mode": "allowlist", "dm_allowlist": ["62811"], "history_limit": 2},
@@ -65,24 +58,8 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
 
     def create_bot(self):
         return Chatbot(self.directory / "chatbot.sqlite", self.model, self.transport, self.settings.get,
-                       lambda: self.active, media_root=self.media_root, tts_dispatch=self.native_tts,
+                       lambda: self.active, media_root=self.media_root,
                        now=lambda: self.now)
-
-    async def native_tts(self, tool_name, args):
-        self.native_tts_calls.append((tool_name, args))
-        self.assertEqual(tool_name, "text_to_speech")
-        self.assertEqual(set(args), {"text", "output_path"})
-        output = Path(args["output_path"])
-        self.assertEqual(output.parent.parent, self.media_root.resolve())
-        if self.native_tts_result == "failure":
-            return '{"success":false,"error":"unavailable fixture"}'
-        if self.native_tts_result == "outside":
-            output = self.directory / "outside.ogg"
-        else:
-            output = output.with_suffix(".ogg")
-        output.write_bytes(_OPUS)
-        return json.dumps({"success": True, "file_path": str(output), "file_paths": [str(output)],
-                           "media_tag": "MEDIA:/unused"})
 
     async def transport(self, op, account, args):
         if op == "download_media":
@@ -91,10 +68,8 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
             path.write_bytes(_PNG if kind == "image" else _OPUS)
             self.downloaded.append(path)
             return {"path": str(path), "type": kind}
-        self.assertIn(op, {"send_text", "send_media"})
-        if op == "send_media" and self.voice_send_error is not None:
-            raise self.voice_send_error
-        content = Path(args["path"]).read_bytes() if op == "send_media" else args["text"]
+        self.assertEqual(op, "send_text")
+        content = args["text"]
         self.sent.append((op, account, args, content))
         return {"message_id": args["message_id"]}
 
@@ -317,93 +292,16 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Do not infer", self.model.calls[-1]["instructions"])
 
     def configure_voice(self):
-        self.settings["shop"].update(
-            reply_mode="match",
-            stt_command=[sys.executable, "-c", "print('Tolong jawab pesan suara ini.')", "{input_path}"],
-            tts_command=[sys.executable, "-c",
-                         f"from pathlib import Path; import sys; Path(sys.argv[2]).write_bytes({_OPUS!r})",
-                         "{input_path}", "{output_path}"],
-        )
+        self.settings["shop"]["stt_command"] = [
+            sys.executable, "-c", "print('Tolong jawab pesan suara ini.')", "{input_path}",
+        ]
 
-    async def test_voice_transcription_synthesis_and_text_fallback(self):
-        self.configure_voice()
-        await self.bot.handle_event(self.event("voice", text="", media={"type": "voice"}))
-        self.assertEqual(self.input_text()["current_message"], "Tolong jawab pesan suara ini.")
-        op, _, data, content = self.sent[-1]
-        self.assertEqual((op, content, data["type"]), ("send_media", _OPUS, "voice"))
-        self.assertEqual(list(self.media_root.iterdir()), [])
-        self.settings["shop"]["tts_command"] = [str(self.directory / "missing-executable")]
-        await self.bot.handle_event(self.event("voice-failure", text="", media={"type": "voice"}))
-        self.assertEqual(self.sent[-1][0], "send_text")
-        self.assertEqual(list(self.media_root.iterdir()), [])
-        self.assertEqual(self.native_tts_calls, [])
-
-    async def test_voice_uses_native_hermes_speech_without_command_override(self):
-        self.settings["shop"].update(reply_mode="voice")
-        await self.bot.handle_event(self.event("native-voice"))
-        self.assertEqual(len(self.native_tts_calls), 1)
-        _, args = self.native_tts_calls[0]
-        self.assertEqual(args["text"], self.model.reply)
-        self.assertNotIn("tools", self.model.calls[-1])
-        op, _, payload, content = self.sent[-1]
-        self.assertEqual((op, payload["type"], content), ("send_media", "voice", _OPUS))
-        self.assertEqual(list(self.media_root.iterdir()), [])
-
-    async def test_native_speech_failure_or_untrusted_output_path_falls_back(self):
-        self.settings["shop"].update(reply_mode="voice")
-        for mode in ("failure", "outside"):
-            self.native_tts_result = mode
-            await self.bot.handle_event(self.event(mode))
-        self.assertEqual([send[0] for send in self.sent], ["send_text", "send_text"])
-        self.assertEqual(list(self.media_root.iterdir()), [])
-        self.assertEqual((self.directory / "outside.ogg").read_bytes(), _OPUS)
-
-    async def test_pause_during_native_tts_discards_the_completed_audio(self):
-        started, finish = asyncio.Event(), asyncio.Event()
-
-        async def delayed_speech(tool_name, args):
-            started.set()
-            await finish.wait()
-            return await self.native_tts(tool_name, args)
-
-        self.settings["shop"].update(reply_mode="voice")
-        self.bot._tts_dispatch = delayed_speech
-        task = asyncio.create_task(self.bot.handle_event(self.event("native-paused")))
-        try:
-            await asyncio.wait_for(started.wait(), 3)
-            self.bot.pause("shop", "62811", 60)
-        finally:
-            finish.set()
-            await task
-        self.assertEqual(self.sent, [])
-        self.assertEqual(list(self.media_root.iterdir()), [])
-
-    async def test_cancel_native_tts_waits_for_dispatch_cleanup_before_removing_audio(self):
-        started, stopped = asyncio.Event(), asyncio.Event()
-
-        async def delayed_speech(tool_name, args):
-            await self.native_tts(tool_name, args)
-            started.set()
-            try:
-                await asyncio.Future()
-            finally:
-                await asyncio.sleep(0)
-                self.assertTrue(Path(args["output_path"]).with_suffix(".ogg").is_file())
-                stopped.set()
-
-        self.settings["shop"].update(reply_mode="voice")
-        self.bot._tts_dispatch = delayed_speech
-        task = asyncio.create_task(self.bot.handle_event(self.event("native-canceled")))
-        try:
-            await asyncio.wait_for(started.wait(), 3)
-            self.active = False
-        finally:
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await task
-        self.assertTrue(stopped.is_set())
-        self.assertEqual(self.sent, [])
-        self.assertEqual(list(self.media_root.iterdir()), [])
+    async def test_guest_reply_is_text_even_with_old_voice_settings(self):
+        self.settings["shop"].update(reply_mode="voice", tts_command=["not-a-real-tts-command"])
+        self.settings["personal"]["reply_mode"] = "voice"
+        await self.bot.handle_event(self.event("legacy-voice"))
+        await self.bot.handle_event(self.event("legacy-native-voice", account="personal"))
+        self.assertEqual([message[0] for message in self.sent], ["send_text", "send_text"])
 
     async def test_voice_enable_can_change_without_editing_local_commands(self):
         self.configure_voice()
@@ -414,18 +312,7 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.settings["shop"].update(policy_patch({"voice_enabled": True}))
         await self.bot.handle_event(self.event("voice-enabled", text="", media={"type": "voice"}))
         self.assertEqual(self.input_text()["current_message"], "Tolong jawab pesan suara ini.")
-        self.assertEqual(self.sent[-1][0], "send_media")
-
-    async def test_failed_voice_send_falls_back_only_when_definitively_rejected(self):
-        self.configure_voice()
-        self.voice_send_error = AudioRejected("Synthetic rejection")
-        await self.bot.handle_event(self.event("voice-rejected", text="", media={"type": "voice"}))
-        self.assertEqual([send[0] for send in self.sent], ["send_text"])
-        self.assertEqual(list(self.media_root.iterdir()), [])
-        self.voice_send_error = RuntimeError("Synthetic uncertain result")
-        with self.assertRaisesRegex(RuntimeError, "uncertain"):
-            await self.bot.handle_event(self.event("voice-timeout", text="", media={"type": "voice"}))
-        self.assertEqual([send[0] for send in self.sent], ["send_text"])
+        self.assertEqual(self.sent[-1][0], "send_text")
         self.assertEqual(list(self.media_root.iterdir()), [])
 
 

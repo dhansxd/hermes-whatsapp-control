@@ -119,7 +119,7 @@ def results_list(status, key):
 
 
 class Service:
-    def __init__(self, root, llm, is_active, *, tts_dispatch=None):
+    def __init__(self, root, llm, is_active):
         self.root = root
         self.active = is_active
         self.stop = asyncio.Event()
@@ -139,8 +139,7 @@ class Service:
         with self.db:
             self.db.execute("CREATE TABLE IF NOT EXISTS plans(id TEXT PRIMARY KEY, turn TEXT, plan TEXT, authorized INTEGER DEFAULT 0)")
         self.bot = Chatbot(root / "chatbot.sqlite", llm, self.bot_transport, self.bot_settings,
-                           self.is_active, managed_identities=self.identities, media_root=root / "bridge" / "media",
-                           tts_dispatch=tts_dispatch)
+                           self.is_active, managed_identities=self.identities, media_root=root / "bridge" / "media")
 
     def is_active(self):
         return not self.stop.is_set() and not self.purging and self.active()
@@ -168,7 +167,7 @@ class Service:
         self.check_active()
         if account not in self.accounts or account in self.removing:
             raise RuntimeError("This WhatsApp account is unavailable.")
-        if op not in {"send_text", "send_media", "download_media", "discard_media"}:
+        if op not in {"send_text", "download_media", "discard_media"}:
             raise ValueError("Unsupported chatbot operation.")
         return await self.bridge.call(op, account, args)
 
@@ -383,7 +382,7 @@ class Service:
             return self.bot.active_pauses(account)
         if action == "policy":
             return {key: value for key, value in self.accounts[account].items()
-                    if not key.startswith("_") and key not in {"stt_command", "tts_command"}}
+                    if not key.startswith("_") and key not in {"stt_command", "tts_command", "reply_mode"}}
         payload = {"chat": whatsapp_id(args.get("chat"))} if action in {"group_metadata", "recent_messages"} else {}
         if action == "recent_messages" and args.get("limit") is not None:
             payload["limit"] = args["limit"]
@@ -790,7 +789,7 @@ class Service:
                 loop.remove_signal_handler(sig)
 
 
-def run_service(root, llm, active, *, tts_dispatch=None):
+def run_service(root, llm, active):
     # This lock also serializes state cleanup against startup.
     lock_dir = private_dir(socket_dir(root))
     with (lock_dir / "lock").open("a", encoding="utf-8") as lock:
@@ -802,4 +801,4 @@ def run_service(root, llm, active, *, tts_dispatch=None):
             raise RuntimeError("The worker lock changed during cleanup. Run setup or retry serve.")
         if not read_json(root / "setup.json").get("owner"):
             raise RuntimeError("Run hermes whatsapp-control setup first.")
-        asyncio.run(Service(root, llm, active, tts_dispatch=tts_dispatch).run())
+        asyncio.run(Service(root, llm, active).run())

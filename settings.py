@@ -15,7 +15,7 @@ POLICY_TYPES = {
     "dm_mode": str, "dm_allowlist": list, "group_mode": str, "group_allowlist": list,
     "require_mention": (bool, dict), "exclude_chats": list, "instructions": str,
     "history_limit": int, "handoff_seconds": int, "image_enabled": bool,
-    "voice_enabled": bool, "stt_command": list, "tts_command": list, "reply_mode": str,
+    "voice_enabled": bool, "stt_command": list, "reply_mode": str,
 }
 
 
@@ -70,8 +70,8 @@ def policy_patch(patch, *, local=False):
             raise ValueError(f"Invalid setting: {key}")
         if key in {"dm_mode", "group_mode"} and value not in {"off", "allowlist", "all"}:
             raise ValueError(f"{key} must be off, allowlist, or all.")
-        if key == "reply_mode" and value not in {"text", "voice", "match"}:
-            raise ValueError("reply_mode must be text, voice, or match.")
+        if key == "reply_mode" and value != "text":
+            raise ValueError("Automatic WhatsApp replies use text.")
         if key in {"history_limit", "handoff_seconds"} and (type(value) is not int or value < 0):
             raise ValueError(f"{key} must be a nonnegative integer.")
         if key in {"dm_allowlist", "group_allowlist", "exclude_chats"}:
@@ -80,7 +80,7 @@ def policy_patch(patch, *, local=False):
         if key == "require_mention" and isinstance(value, dict):
             if not all(JID.fullmatch(chat) and chat.endswith("@g.us") and type(flag) is bool for chat, flag in value.items()):
                 raise ValueError("require_mention mapping must be group IDs to booleans.")
-        if key in {"stt_command", "tts_command"}:
+        if key == "stt_command":
             if not local:
                 raise ValueError("Audio commands are configured locally through the plugin CLI.")
             if not all(isinstance(arg, str) and arg for arg in value):

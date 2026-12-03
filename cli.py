@@ -37,7 +37,6 @@ def add_arguments(parser):
     configure.add_argument("policy", help="JSON object or @path to a local JSON file")
     cleanup = commands.add_parser("cleanup", help="Stop the service before removing the plugin")
     cleanup.add_argument("--purge", action="store_true", help="Remove local plugin data and request remote unlink")
-    commands.add_parser("_speech", add_help=False)
 
 
 def prepare(entry):
@@ -125,7 +124,6 @@ def run(ctx, entry, args):
             show({"ready": True, "next": "hermes whatsapp-control serve"})
         elif args.action == "serve":
             from .service import run_service
-            from .speech import speech_dispatch
 
             prepare(entry)
             if not read_json(root / "setup.json").get("owner"):
@@ -134,12 +132,7 @@ def run(ctx, entry, args):
             st = Path(entry).stat()
             generation = (st.st_dev, st.st_ino)
 
-            run_service(root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation),
-                        tts_dispatch=speech_dispatch(entry, root))
-        elif args.action == "_speech":
-            from .speech import run_speech
-
-            return run_speech(ctx, entry, root)
+            run_service(root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation))
         elif args.action in {"pair", "repair"}:
             if not sys.stdout.isatty():
                 raise RuntimeError("Pairing requires a local interactive terminal for the QR.")

@@ -53,7 +53,7 @@ SCHEMA = {
             "seconds": {"type": "integer", "minimum": 1},
             "policy": {
                 "type": "object",
-                "description": "Chatbot settings, e.g. dm_mode all, group_mode off, instructions, history_limit, handoff_seconds, image_enabled, voice_enabled, or reply_mode text/voice/match.",
+                "description": "Chatbot settings, e.g. dm_mode all, group_mode off, instructions, history_limit, handoff_seconds, image_enabled, or voice_enabled for voice-note transcription.",
             },
             "operation_id": {"type": "string", "description": "ID from a previous operation result."},
         },

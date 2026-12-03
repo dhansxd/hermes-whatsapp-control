@@ -8,7 +8,6 @@ import json
 import mimetypes
 import os
 import signal
-import sqlite3
 import stat
 import sys
 from pathlib import Path
@@ -189,7 +188,7 @@ class Service:
                 # Commit the pause before a ready model task can admit its reply.
                 try:
                     self.bot.handle_manual_reply(event)
-                except sqlite3.Error:
+                except Exception:
                     print("WhatsApp Control: could not record the manual reply pause.", file=sys.stderr)
                 return
             task = asyncio.create_task(self.bot.handle_event(event))

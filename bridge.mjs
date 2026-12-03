@@ -11,6 +11,7 @@ import makeWASocket, {
   Browsers,
   BufferJSON,
   DisconnectReason,
+  fetchLatestBaileysVersion,
   getBinaryNodeChild,
   getMediaKeys,
   initAuthCreds,
@@ -438,13 +439,37 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
   }
 }
 
-function openSocket(entry) {
+let lastKnownWebVersion;
+
+async function resolveWebVersion() {
+  let deadline;
+  try {
+    const result = await Promise.race([
+      fetchLatestBaileysVersion(),
+      new Promise((resolve) => { deadline = setTimeout(resolve, 12_000); }),
+    ]);
+    if (result?.isLatest && Array.isArray(result.version)
+        && result.version.length === 3 && result.version.every(Number.isSafeInteger)) {
+      lastKnownWebVersion = result.version;
+    }
+  } catch {
+    // Keep the last usable version when the lookup is temporarily unavailable.
+  } finally {
+    clearTimeout(deadline);
+  }
+  return lastKnownWebVersion;
+}
+
+async function openSocket(entry) {
+  const version = await resolveWebVersion();
+  if (sockets.get(entry.account) !== entry) return;
   const generation = Symbol();
   entry.authGeneration = generation;
   const auth = authState(entry, () => {
     return sockets.get(entry.account) === entry && entry.authGeneration === generation;
   });
   const socket = makeWASocket({
+    ...(version ? { version } : {}),
     auth,
     browser: Browsers.macOS('Chrome'),
     logger,
@@ -544,11 +569,12 @@ function openSocket(entry) {
     }
     publishStatus(entry, 'reconnecting', code);
     const delay = code === DisconnectReason.restartRequired ? 0 : Math.min(30_000, 1_000 * 2 ** Math.min(entry.failures++, 5));
-    entry.reconnect = setTimeout(() => {
+    entry.reconnect = setTimeout(async () => {
       if (sockets.get(entry.account) !== entry) return;
       try {
-        openSocket(entry);
+        await openSocket(entry);
       } catch {
+        if (sockets.get(entry.account) !== entry) return;
         publishStatus(entry, 'disconnected', 'connection_failed');
         closeEntry(entry, connectionError('Could not reconnect to WhatsApp', 'connection_failed'));
       }
@@ -574,11 +600,11 @@ async function connect(account, pairing = false, expectedIds = null, expectedPho
     publishStatus(entry, 'disconnected', 'timeout');
     closeEntry(entry, connectionError('Timed out connecting to WhatsApp', 'timeout'));
   }, pairing ? 120_000 : 35_000);
-  try {
-    openSocket(entry);
-  } catch {
-    closeEntry(entry, connectionError('Could not open WhatsApp connection', 'connection_failed'));
-  }
+  void openSocket(entry).catch(() => {
+    if (sockets.get(entry.account) === entry) {
+      closeEntry(entry, connectionError('Could not open WhatsApp connection', 'connection_failed'));
+    }
+  });
   return ready;
 }
 

@@ -29,7 +29,18 @@ const quoteParticipant = '4065@lid';
 const quoteFixtures = process.env.WA_FIXTURE_TEXT_QUOTES;
 let sockets = 0;
 let stanzas = 0;
-export default function makeSocket({auth}) {
+let versionLookups = 0;
+const compatibleVersion = [2, 3000, 9000000000];
+export async function fetchLatestBaileysVersion() {
+  if (process.env.WA_FIXTURE_REQUIRE_WEB_VERSION === '1' && versionLookups++ > 0) {
+    return { version: [2, 3000, 10], isLatest: false };
+  }
+  return { version: compatibleVersion, isLatest: true };
+}
+export default function makeSocket({auth, version}) {
+  if (process.env.WA_FIXTURE_REQUIRE_WEB_VERSION === '1' && String(version) !== String(compatibleVersion)) {
+    throw Error('Synthetic outdated WhatsApp protocol');
+  }
   const ev = new EventEmitter();
   const ws = new EventEmitter();
   const index = ++sockets;
@@ -227,6 +238,21 @@ const monoOpus = Buffer.from(
   'T3B1c1RhZ3MMAAAATGF2ZjYzLjEuMTAyAQAAABwAAABlbmNvZGVyPUxhdmM2My4xLjEwMiBsaWJvcHVzT2dnUwAEeAwAAAAA' +
   'AACE1o34AgAAAGAIrhsEAwMDA/j//vj//vj//g==', 'base64',
 );
+
+test('pairing uses the resolved WhatsApp web version and retains it after a lookup failure', { timeout: 20000 }, async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-pair-version-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const live = bridge(temp, { ...process.env, WA_FIXTURE_REQUIRE_WEB_VERSION: '1' });
+  try {
+    const first = await live.request('pair', 'shop');
+    assert.equal(first.ok, true, first.error);
+    const second = await live.request('pair', 'personal');
+    assert.equal(second.ok, true, second.error);
+    assert.equal(live.events.filter(({ event }) => event === 'qr').length, 2);
+  } finally {
+    await live.close();
+  }
+});
 
 test('contact roster distinguishes saved names from history and empty upserts', { timeout: 20000 }, async (t) => {
   const temp = await mkdtemp(path.join(tmpdir(), 'wa-contacts-test-'));

@@ -198,6 +198,20 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         await self.message("enabled-a-phone", self.a)
         self.assertEqual(self.sends[-1], ("shop", self.a, "Fixture reply"))
 
+    async def test_resuming_manual_handoff_keeps_contact_disabled_in_dm_only(self):
+        self.service.accounts["shop"].update(dm_mode="all", group_mode="all", require_mention=False)
+        self.service.bot._now = lambda: 1000
+        self.service.on_event({"event": "message", "account": "shop", "chat": self.a_lid,
+                               "id": "manual", "manual_outbound": True, "from_me": True,
+                               "sender": self.a_lid, "sender_alt": self.a,
+                               "chat_type": "dm", "live": True, "timestamp": 1000})
+        self.assertEqual(self.service.bot.paused_until("shop", self.a), 2800)
+        await self.change("disable-a", self.a, False)
+        self.service.bot.resume("shop", self.a)
+        await self.message("dm-stays-disabled", self.a_lid)
+        await self.message("group-remains-active", self.a, group=self.group)
+        self.assertEqual(self.sends, [("shop", self.group, "Fixture reply")])
+
     async def test_enable_overrides_legacy_exclusion_only_in_dm(self):
         shop = self.service.accounts["shop"]
         shop.update(dm_mode="allowlist", dm_allowlist=[self.b],

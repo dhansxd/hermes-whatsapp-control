@@ -50,7 +50,7 @@ def prepare(entry):
         cwd=source, capture_output=True, timeout=15, check=False,
     )
     if probe.returncode:
-        raise RuntimeError("Node dependencies are unavailable. Run npm ci in the installed plugin directory.")
+        raise RuntimeError("Node dependencies are unavailable. Reinstall through Hermes and accept the plugin dependency prompt.")
 
 
 def show(result):

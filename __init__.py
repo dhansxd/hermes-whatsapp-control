@@ -22,7 +22,9 @@ READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata
 SCHEMA = {
     "name": "whatsapp_control",
     "description": (
-        "Execute an explicit WhatsApp request from the verified owner. Look up paired accounts "
+        "Execute explicit WhatsApp requests from the verified owner. When the owner asks for an action "
+        "and supplies the required details, call this tool in the same turn without asking for confirmation again. "
+        "Ask only for details needed to resolve an unclear request. Look up paired accounts "
         "with status and their local WhatsApp IDs with contacts or group_list. Omit the label to use "
         "the owner's default or only paired account. Select '*' only when the owner requests all accounts. "
         "Use set_dm_reply with one contact's phone or LID in chat and enabled true or false when the owner "

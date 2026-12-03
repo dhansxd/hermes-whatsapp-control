@@ -4,6 +4,17 @@ Manage separately paired WhatsApp accounts from Hermes and configure an optional
 
 This is a development candidate. Review the compatibility and phone test checklist before using it with production accounts. The plugin uses [Baileys](https://github.com/WhiskeySockets/Baileys), an unofficial WhatsApp Web library. WhatsApp may change or restrict this connection. Pair accounts you are authorized to manage and message people who expect to hear from you. [WhatsApp Messaging Guidelines](https://www.whatsapp.com/legal/messaging-guidelines)
 
+## Project direction
+
+This repository owns WhatsApp Control. Calling is developed and released as a separate plugin. Control manages linked WhatsApp accounts from the verified owner DM. The owner can send or reply on request, manage chats and groups, and publish Status.
+
+- The built-in Hermes WhatsApp gateway serves the owner DM only. It silently ignores other senders and sends them no Hermes access pairing codes. Keep Hermes core identical to upstream and use its documented settings.
+- The Control QR links the chosen WhatsApp account through Linked Devices. That account may be the Hermes bot account or another account the owner manages. Guest replies, including on the bot account when linked to Control, are governed by Control's own policy.
+- Automatic guest replies are off by default. DM and group policies are separate. The owner can turn replies on for selected contacts, open them to everyone, or turn replies off for a specific contact. Guest interaction is text chat only, with no tools or owner memory.
+- When the owner types a reply directly in a WhatsApp DM, the planned handoff starts a 30-minute pause for that account and chat. Another manual reply restarts the timer. Only fresh eligible messages can trigger an automatic reply after expiry. This builds on Control's existing pause logic.
+
+The setup and feature instructions below describe the current development candidate. The [implementation plan](docs/superpowers/plans/2026-12-03-whatsapp-control.md) tracks manual-reply handoff, quoted text replies, and setup with the normal Hermes plugin lifecycle.
+
 ## Install and pair
 
 Use Hermes Agent 0.23.1 or later for natural-language owner commands from a WhatsApp DM. Hermes 0.22.7 or later can run the local CLI, service, and guest chatbot. Use a Hermes profile with `plugins.isolation: in_process`, Node.js 22.13 or later with npm, and one available Linked Devices slot on each account you plan to pair. [Hermes 0.23.1 sender context](https://github.com/NousResearch/hermes-agent/blob/v0.23.1/gateway/session_context.py)
@@ -18,7 +29,7 @@ hermes whatsapp-control serve
 
 In bot mode, `--owner` is your number (B) and `--command-account` is the Hermes WhatsApp number that receives your commands (A). This excludes both sides of that conversation from automatic replies. Enter numbers in international format. In self-chat mode, you can omit `--command-account` if it is the same number. You can also pass `--owner-chat` with the exact owner DM ID. Use `hermes -p PROFILE` in each terminal if you use a named profile, and send commands to that profile's WhatsApp gateway. Keep `serve` running while you use the plugin.
 
-When the same number runs the stock Hermes gateway and the guest chatbot, configure the gateway to admit only the owner and silently ignore other DMs. The guest chatbot applies its own allowlists. An open stock gateway can answer alongside the chatbot and admit guests to the standard Hermes agent. [Hermes WhatsApp access control](https://hermes-agent.nousresearch.com/docs/user-guide/messaging/whatsapp)
+Configure the stock Hermes gateway to admit only the owner and silently ignore other DMs. Use the documented WhatsApp allowlist, `dm_policy: allowlist`, `group_policy: disabled`, and `unauthorized_dm_behavior: ignore`. The Control chatbot applies its own account policy, including when you link the number that also hosts the stock gateway. [Hermes WhatsApp access control](https://hermes-agent.nousresearch.com/docs/user-guide/messaging/whatsapp#security)
 
 From another local terminal, link each account you intend to manage. Use lowercase labels such as `shop` or `personal`.
 
@@ -48,6 +59,8 @@ If a device session stops working and must be linked again, run `hermes whatsapp
 
 ## Chatbot behavior
 
+The settings below describe the current candidate, including its optional media and voice features. The target for guest replies is text chat. The existing handoff starts when a sender asks to speak to a human or when the owner explicitly pauses a chat. Typing a manual WhatsApp reply does not yet activate that pause.
+
 DM and group replies start disabled. Set each account's instructions for a personal auto-reply, community FAQ, or store chatbot. DMs and groups can each be set to `off`, `allowlist`, or `all`. The chatbot excludes configured owner identities. Group replies can require a WhatsApp mention or respond to eligible messages directly.
 
 In DMs, human handoff follows the sender's intent in ordinary language. It pauses that chat for the configured duration. The owner can reply manually and ask Hermes to show active pauses, extend one, or resume early. A new eligible message after expiration can receive a bot reply. Recorded voice notes can use configured transcription and synthesis commands. Image understanding requires a compatible Hermes model. [Hermes Plugin LLM API](https://hermes-agent.nousresearch.com/docs/developer-guide/plugin-llm-access)
@@ -58,7 +71,7 @@ Ask Hermes to change ordinary settings in natural language, or run `configure` w
 hermes whatsapp-control configure shop '{"dm_mode":"allowlist","dm_allowlist":["15550100100"],"group_mode":"off","instructions":"Answer shop questions using the information I provide.","history_limit":0,"handoff_seconds":3600}'
 ```
 
-Use group IDs ending in `@g.us` for `group_allowlist`. `require_mention` defaults to `true` and accepts a boolean or a map of group IDs to booleans. `exclude_chats` adds chats or senders to skip. `history_limit` sets the recent message count for the current account and chat, up to 100, with `0` disabling history. `handoff_seconds: 0` disables temporary handoff.
+Use group IDs ending in `@g.us` for `group_allowlist`. `require_mention` defaults to `true` and accepts a boolean or a map of group IDs to booleans. `exclude_chats` adds chats or senders to skip. `history_limit` sets the recent message count for the current account and chat, up to 100, with `0` disabling history. `handoff_seconds: 0` disables handoff when a sender asks to speak to a human.
 
 Set `image_enabled` to interpret supported JPEG or PNG attachments and `voice_enabled` to control voice note input. Choose `reply_mode` as `text`, `voice`, or `match` to mirror an incoming voice note. The default voice output uses the Hermes profile's TTS configuration. You can override it per account with a local `tts_command` that reads `{input_path}` and writes `{output_path}`. Voice input uses the configured `stt_command`, which reads `{input_path}` and prints the transcript to standard output. Set these argument arrays with the local CLI and use [the example policy](examples/chatbot-policy.json) as a starting point. Use mono Ogg/Opus output or install FFmpeg to convert supported audio. The chatbot falls back to text if synthesis fails or WhatsApp definitively rejects the voice note. [Hermes voice and TTS settings](https://hermes-agent.nousresearch.com/docs/user-guide/features/tts)
 

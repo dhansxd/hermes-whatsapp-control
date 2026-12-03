@@ -403,6 +403,7 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
     const senderAlt = normalized(isGroup ? key.participantAlt : key.remoteJidAlt) || contactAlias(entry.account, sender);
     const context = content.extendedTextMessage?.contextInfo ?? image?.contextInfo ?? audio?.contextInfo;
     const live = type === 'notify' && !requestId;
+    const manualOutbound = live && !isGroup && Boolean(key.fromMe) && !getOutgoing.get(entry.account, key.id);
     const timestamp = Number(message.messageTimestamp ?? 0);
     let attachment = image ?? audio;
     if (!media && context?.quotedMessage?.imageMessage && !context.quotedMessage.imageMessage.viewOnce) {
@@ -422,11 +423,12 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
         media, attachment,
       });
     }
-    if (!text && !media) continue;
+    if (!text && !media && !manualOutbound) continue;
     output({
       event: 'message', account: entry.account, chat, id: key.id,
       sender, sender_alt: senderAlt, text, mentions: (context?.mentionedJid ?? []).map((id) => normalized(id)),
       is_group: isGroup, chat_type: isGroup ? 'group' : 'dm', from_me: Boolean(key.fromMe), live, media,
+      manual_outbound: manualOutbound,
       self_ids: [entry.identity?.id, entry.identity?.lid, entry.identity?.phone].filter(Boolean),
       timestamp,
     });

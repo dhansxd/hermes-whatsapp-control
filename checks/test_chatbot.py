@@ -215,6 +215,62 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         await pending
         self.assertFalse(self.sent)
 
+    async def test_manual_outbound_pauses_only_its_dm_even_during_model_generation(self):
+        self.model.started, self.model.finish = asyncio.Event(), asyncio.Event()
+        pending = asyncio.create_task(self.bot.handle_event(self.event("incoming")))
+        await self.model.started.wait()
+        manual = self.event("owner-first", from_me=True, manual_outbound=True)
+        try:
+            await asyncio.wait_for(self.bot.handle_event(manual), timeout=0.5)
+        finally:
+            self.model.finish.set()
+            await pending
+        self.assertEqual(self.bot.paused_until("shop", "+62811"), 2800)
+        self.assertEqual(self.sent, [])
+
+        self.now = 1100
+        await self.bot.handle_event(manual)
+        self.assertEqual(self.bot.paused_until("shop", "99411@lid"), 2800)
+        await self.bot.handle_event(self.event("owner-second", from_me=True, manual_outbound=True))
+        self.assertEqual(self.bot.paused_until("shop", "99411@lid"), 2900)
+
+        self.bot.close()
+        self.bot = self.create_bot()
+        self.assertEqual(self.bot.paused_until("shop", "99411@lid"), 2900)
+        await self.bot.handle_event(self.event("blocked"))
+        await self.bot.handle_event(self.event("other-account", account="personal"))
+        self.settings["shop"]["dm_allowlist"].append("62899")
+        await self.bot.handle_event(self.event("other-contact", chat="62899@s.whatsapp.net",
+                                              sender="62899@s.whatsapp.net", sender_alt=""))
+        self.assertEqual([account for _, account, _, _ in self.sent], ["personal", "shop"])
+        self.assertEqual(self.sent[-1][2]["chat"], "62899@s.whatsapp.net")
+
+        self.now = 2900
+        await self.bot.handle_event(self.event("old-customer-message", timestamp=2899))
+        await self.bot.handle_event(self.event("fresh-customer-message"))
+        self.assertEqual([account for _, account, _, _ in self.sent], ["personal", "shop", "shop"])
+
+    async def test_handoff_requires_new_manual_dm_and_skips_own_echo_and_excluded_chat(self):
+        await self.bot.handle_event(self.event("initial"))
+        outgoing = self.sent[0][2]["message_id"]
+        self.now = 3000
+        for event in (
+            self.event(outgoing, from_me=True, manual_outbound=True),
+            self.event("api-echo", from_me=True),
+            self.event("old-echo", from_me=True, manual_outbound=True, live=False),
+            self.event("stale-manual", from_me=True, manual_outbound=True, timestamp=1),
+            self.event("malformed-time", from_me=True, manual_outbound=True, timestamp="now"),
+            self.event("group-manual", from_me=True, manual_outbound=True,
+                       chat="12036300000@g.us", chat_type="group"),
+            self.event("self", from_me=True, manual_outbound=True,
+                       chat="62822@s.whatsapp.net", sender="62822@s.whatsapp.net", sender_alt=""),
+        ):
+            await self.bot.handle_event(event)
+        self.settings["shop"]["_owner_exclusions"] = ["62811"]
+        await self.bot.handle_event(self.event("owner-dm", from_me=True, manual_outbound=True))
+        self.assertEqual(self.bot.active_pauses("shop"), {})
+        self.assertEqual(len(self.sent), 1)
+
     async def test_handoff_and_manual_resume_resolve_both_dm_addresses(self):
         self.bot.pause("shop", "99411@lid", 60)
         await self.bot.handle_event(self.event("first-address-match"))

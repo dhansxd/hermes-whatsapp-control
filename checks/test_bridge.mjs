@@ -71,6 +71,15 @@ export default function makeSocket({auth}) {
         { id: '4024@lid', phoneNumber: historical, name: 'Stale phone for confirmed alias' },
       ] });
     }
+    if (process.env.WA_FIXTURE_HANDOFF === '1') {
+      const ownMessage = (chat, id) => {
+        const event = message(chat, id, { conversation: 'manual fixture' });
+        event.key.fromMe = true;
+        return event;
+      };
+      ev.emit('messages.upsert',{type:'notify',messages:[ownMessage(saved,'MANUAL_A1'), ownMessage(group,'OWNER_GROUP')]});
+      ev.emit('messages.upsert',{type:'append',messages:[ownMessage(saved,'HISTORY_A1')]});
+    }
     ev.emit('messages.upsert',{type:'notify',messages:[
       message(group,'IMAGE_ID',{imageMessage:image}),
       message(group,'QUOTE_IMAGE_ID',{extendedTextMessage:{text:'what is this?', contextInfo:{stanzaId:'IMAGE_ID',quotedMessage:{imageMessage:image}}}}),
@@ -132,7 +141,11 @@ export default function makeSocket({auth}) {
         if (content.forward.message?.conversation !== 'synthetic forward' || !content.force) throw Error('Expected a native forward');
       }
       ws.emit('CB:ack,class:message',{attrs});
-      return {key:{id,remoteJid:chat,fromMe:true},message:{conversation:content.text ?? 'synthetic forwarded'}};
+      const sent = {key:{id,remoteJid:chat,fromMe:true},message:{conversation:content.text ?? 'synthetic forwarded'}};
+      if (process.env.WA_FIXTURE_HANDOFF === '1') {
+        ev.emit('messages.upsert', {type:'notify', messages:[sent]});
+      }
+      return sent;
     },
     async groupParticipantsUpdate() {
       throw Object.assign(new Error('protocol error'), {data:403});
@@ -309,6 +322,25 @@ test('re-pair, forward, quoted image, receipts, and copied-profile guard', { tim
     { message_id: 'REJECTED_A1', status: 'rejected', rejection_status: 403 });
   assert.equal((await restarted.request('send_result', 'shop', { message_id: 'FORWARD_A1' })).result.status, 'accepted');
   await restarted.close();
+});
+
+test('only live owner DM sends unknown to Control are marked as manual', { timeout: 20000 }, async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-manual-handoff-test-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const live = bridge(temp, { ...process.env, WA_FIXTURE_HANDOFF: '1' });
+  try {
+    assert.equal((await live.request('pair')).ok, true);
+    assert.equal((await live.request('send_text', 'shop', {
+      chat: target, text: 'automatic fixture', message_id: 'OUTBOUND_A1',
+    })).ok, true);
+    const event = (id) => live.events.find((item) => item.event === 'message' && item.id === id);
+    assert.equal(event('MANUAL_A1').manual_outbound, true);
+    for (const id of ['OWNER_GROUP', 'HISTORY_A1', 'OUTBOUND_A1']) {
+      assert.equal(event(id).manual_outbound, false);
+    }
+  } finally {
+    await live.close();
+  }
 });
 
 test('group creation reconciles only exact IQ responses and keeps receipts across restart', { timeout: 20000 }, async (t) => {

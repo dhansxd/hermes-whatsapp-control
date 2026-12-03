@@ -28,6 +28,7 @@ _MAX_AUDIO_BYTES = 16 * 1024 * 1024
 _MAX_TEXT = 8000
 _MAX_HISTORY = 100
 _SEEN_SECONDS = 7 * 24 * 60 * 60
+_MANUAL_PAUSE_SECONDS = 30 * 60
 
 
 def _jid(value):
@@ -302,13 +303,18 @@ class Chatbot:
     def extend_pause(self, account, chat, seconds):
         return self._set_pause(account, chat, max(self._now(), self.paused_until(account, chat)) + seconds)
 
-    def _set_pause(self, account, chat, until):
+    def _set_pause(self, account, chat, until, *, manual_id=None):
+        chat = self._resolve_chat(account, chat)
         with self._db:
+            if manual_id is not None:
+                current, _ = self._pause_state(account, chat)
+                if not self._claim(account, chat, manual_id) or until <= current:
+                    return current
             self._db.execute(
                 """INSERT INTO pauses VALUES (?, ?, ?, 1)
                    ON CONFLICT(account, chat) DO UPDATE SET
                    until = excluded.until, generation = generation + 1""",
-                (account, self._resolve_chat(account, chat), until),
+                (account, chat, until),
             )
         return until
 
@@ -368,15 +374,14 @@ class Chatbot:
 
     def _claim(self, account, chat, message):
         now = self._now()
-        with self._db:
-            if now > self._last_pruned + 3600:
-                cutoff = now - _SEEN_SECONDS
-                self._db.execute("DELETE FROM seen WHERE recorded < ?", (cutoff,))
-                self._db.execute("DELETE FROM replies_sent WHERE recorded < ?", (cutoff,))
-                self._last_pruned = now
-            return self._db.execute(
-                "INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?)", (account, chat, message, now)
-            ).rowcount == 1
+        if now > self._last_pruned + 3600:
+            cutoff = now - _SEEN_SECONDS
+            self._db.execute("DELETE FROM seen WHERE recorded < ?", (cutoff,))
+            self._db.execute("DELETE FROM replies_sent WHERE recorded < ?", (cutoff,))
+            self._last_pruned = now
+        return self._db.execute(
+            "INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?)", (account, chat, message, now)
+        ).rowcount == 1
 
     def _can_reply(self, event, chat, generation):
         if self._resolve_chat(event["account"], chat) != chat:
@@ -463,11 +468,41 @@ class Chatbot:
             )
         return True
 
+    def _pause_for_manual_reply(self, event, settings):
+        if (not settings or not self._is_active() or settings.get("enabled") is False
+                or event.get("event") != "message" or event.get("live") is not True
+                or event.get("from_me") is not True or event.get("chat_type") != "dm"):
+            return
+        account = event["account"]
+        chat = _chat_key(event)
+        if not _jid(event["chat"]).endswith(("@s.whatsapp.net", "@lid")):
+            return
+        own = _identities(event.get("self_ids") or self._managed_identities(account))
+        owner = settings.get("_owner_exclusions", settings.get("exclude_chats"))
+        protected = own | _identities(owner) | _identities(self._all_managed_identities())
+        if ({chat, _jid(event["chat"])} | self._sender_identities(account, event)) & protected:
+            return
+        if self._db.execute("SELECT 1 FROM replies_sent WHERE message = ?", (event["id"],)).fetchone():
+            return
+        stamp = event.get("timestamp")
+        if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp <= 0:
+            return
+        now = self._now()
+        until = min(stamp, now) + _MANUAL_PAUSE_SECONDS
+        if until <= now:
+            return
+        self._link_dm(event, chat)
+        self._set_pause(account, chat, until, manual_id=event["id"])
+
     async def handle_event(self, event):
         if not all(isinstance(event.get(key), str) and event[key] for key in ("account", "chat", "id")):
             return
         account = event["account"]
         settings = self._settings_for(account) or {}
+        if event.get("manual_outbound") is True:
+            # A pause must reach the send guard even while this chat is generating a reply.
+            self._pause_for_manual_reply(event, settings)
+            return
         if (self._is_active() and event.get("event") == "message" and event.get("live") is True
                 and not event.get("from_me") and event.get("chat_type") == "dm"
                 and settings.get("dm_mode") in {"all", "allowlist"}):
@@ -488,8 +523,9 @@ class Chatbot:
         if self._resolve_chat(account, chat) != chat:
             return
         until, generation = self._pause_state(account, chat)
-        if not self._claim(account, chat, event["id"]):
-            return
+        with self._db:
+            if not self._claim(account, chat, event["id"]):
+                return
         if (not isinstance(stamp, (int, float)) or not math.isfinite(stamp)
                 or until > self._now() or stamp < until):
             return

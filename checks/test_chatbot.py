@@ -2,6 +2,7 @@ import asyncio
 from base64 import b64decode
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -245,6 +246,31 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         await self.bot.handle_event(self.event("owner-dm", from_me=True, manual_outbound=True))
         self.assertEqual(self.bot.active_pauses("shop"), {})
         self.assertEqual(len(self.sent), 1)
+
+    async def test_upgrade_keeps_existing_pause_and_records_resume(self):
+        self.bot.close()
+        path = self.directory / "chatbot.sqlite"
+        with sqlite3.connect(path) as legacy:
+            legacy.execute("ALTER TABLE pauses DROP COLUMN resumed_at")
+            legacy.execute("INSERT INTO pauses VALUES (?, ?, ?, ?)",
+                           ("shop", "62811@s.whatsapp.net", 1200, 3))
+        self.bot = self.create_bot()
+        self.assertEqual(self.bot.paused_until("shop", "+62811"), 1200)
+        self.bot.resume("shop", "+62811")
+        self.assertEqual(self.bot.paused_until("shop", "+62811"), 0)
+        await self.bot.handle_event(self.event("after-upgrade"))
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_delayed_manual_event_cannot_reverse_an_explicit_resume(self):
+        self.now = 1010
+        self.bot.resume("shop", "99411@lid")
+        self.bot.close()
+        self.bot = self.create_bot()
+        await self.bot.handle_event(self.event("delayed", from_me=True, manual_outbound=True, timestamp=1005))
+        self.assertEqual(self.bot.active_pauses("shop"), {})
+        self.now = 1011
+        await self.bot.handle_event(self.event("after-resume", from_me=True, manual_outbound=True))
+        self.assertEqual(self.bot.paused_until("shop", "99411@lid"), 2811)
 
     async def test_handoff_and_manual_resume_resolve_both_dm_addresses(self):
         self.bot.pause("shop", "99411@lid", 60)

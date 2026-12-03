@@ -140,7 +140,7 @@ class Chatbot:
             );
             CREATE TABLE IF NOT EXISTS pauses (
                 account TEXT NOT NULL, chat TEXT NOT NULL,
-                until REAL NOT NULL, generation INTEGER NOT NULL,
+                until REAL NOT NULL, generation INTEGER NOT NULL, resumed_at REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY (account, chat)
             );
             CREATE TABLE IF NOT EXISTS dm_aliases (
@@ -154,6 +154,9 @@ class Chatbot:
             );
             CREATE INDEX IF NOT EXISTS history_chat ON history(account, chat, seq);
         """)
+        if not any(column[1] == "resumed_at" for column in self._db.execute("PRAGMA table_info(pauses)")):
+            with self._db:
+                self._db.execute("ALTER TABLE pauses ADD COLUMN resumed_at REAL NOT NULL DEFAULT 0")
 
     def close(self):
         self._db.close()
@@ -167,9 +170,9 @@ class Chatbot:
 
     def _pause_state(self, account, chat):
         return self._db.execute(
-            "SELECT until, generation FROM pauses WHERE account = ? AND chat = ?",
+            "SELECT until, generation, resumed_at FROM pauses WHERE account = ? AND chat = ?",
             (account, chat),
-        ).fetchone() or (0, 0)
+        ).fetchone() or (0, 0, 0)
 
     def _resolve_chat(self, account, chat):
         chat = _jid(chat)
@@ -214,19 +217,20 @@ class Chatbot:
                 self._db.execute("DELETE FROM seen WHERE account = ? AND chat = ?", (account, lid))
                 self._db.execute("UPDATE history SET chat = ? WHERE account = ? AND chat = ?", (chat, account, lid))
                 self._trim_chat(account, chat, _limit(self._settings_for(account) or {}))
-                lid_until, lid_generation = self._pause_state(account, lid)
+                lid_until, lid_generation, lid_resumed = self._pause_state(account, lid)
                 if lid_generation:
-                    until, generation = self._pause_state(account, chat)
+                    until, generation, resumed = self._pause_state(account, chat)
                     self._db.execute(
-                        """INSERT INTO pauses VALUES (?, ?, ?, ?)
-                           ON CONFLICT(account, chat) DO UPDATE SET
-                           until = excluded.until, generation = excluded.generation""",
-                        (account, chat, max(lid_until, until), max(lid_generation, generation) + 1),
+                        """INSERT INTO pauses(account, chat, until, generation, resumed_at) VALUES (?, ?, ?, ?, ?)
+                           ON CONFLICT(account, chat) DO UPDATE SET until = excluded.until,
+                           generation = excluded.generation, resumed_at = excluded.resumed_at""",
+                        (account, chat, max(lid_until, until), max(lid_generation, generation) + 1,
+                         max(lid_resumed, resumed)),
                     )
                     self._db.execute("DELETE FROM pauses WHERE account = ? AND chat = ?", (account, lid))
 
     def paused_until(self, account, chat):
-        until, _ = self._pause_state(account, self._resolve_chat(account, chat))
+        until, _, _ = self._pause_state(account, self._resolve_chat(account, chat))
         return until if until > self._now() else 0
 
     def active_pauses(self, account):
@@ -241,23 +245,25 @@ class Chatbot:
     def extend_pause(self, account, chat, seconds):
         return self._set_pause(account, chat, max(self._now(), self.paused_until(account, chat)) + seconds)
 
-    def _set_pause(self, account, chat, until, *, manual_id=None):
+    def _set_pause(self, account, chat, until, *, manual_event=None, resumed=False):
         chat = self._resolve_chat(account, chat)
         with self._db:
-            if manual_id is not None:
-                current, _ = self._pause_state(account, chat)
-                if not self._claim(account, chat, manual_id) or until <= current:
+            if manual_event is not None:
+                message_id, stamp = manual_event
+                current, _, resumed_at = self._pause_state(account, chat)
+                if (not self._claim(account, chat, message_id)
+                        or stamp < math.floor(resumed_at) or until <= current):
                     return current
             self._db.execute(
-                """INSERT INTO pauses VALUES (?, ?, ?, 1)
-                   ON CONFLICT(account, chat) DO UPDATE SET
-                   until = excluded.until, generation = generation + 1""",
-                (account, chat, until),
+                """INSERT INTO pauses(account, chat, until, generation, resumed_at) VALUES (?, ?, ?, 1, ?)
+                   ON CONFLICT(account, chat) DO UPDATE SET until = excluded.until,
+                   generation = generation + 1, resumed_at = MAX(resumed_at, excluded.resumed_at)""",
+                (account, chat, until, until if resumed else 0),
             )
         return until
 
     def resume(self, account, chat):
-        self.pause(account, chat, 0)
+        self._set_pause(account, chat, self._now(), resumed=True)
 
     def trim_history(self, account, limit):
         limit = max(0, min(_MAX_HISTORY, int(limit)))
@@ -333,7 +339,7 @@ class Chatbot:
     def _can_reply(self, event, chat, generation):
         if self._resolve_chat(event["account"], chat) != chat:
             return False
-        until, latest = self._pause_state(event["account"], chat)
+        until, latest, _ = self._pause_state(event["account"], chat)
         return latest == generation and until <= self._now() and self._eligible(
             event, self._settings_for(event["account"])
         )
@@ -433,7 +439,7 @@ class Chatbot:
         if until <= now:
             return
         self._link_dm(event, chat)
-        self._set_pause(account, chat, until, manual_id=event["id"])
+        self._set_pause(account, chat, until, manual_event=(event["id"], stamp))
 
     async def handle_event(self, event):
         if not all(isinstance(event.get(key), str) and event[key] for key in ("account", "chat", "id")):
@@ -463,7 +469,7 @@ class Chatbot:
             return
         if self._resolve_chat(account, chat) != chat:
             return
-        until, generation = self._pause_state(account, chat)
+        until, generation, _ = self._pause_state(account, chat)
         with self._db:
             if not self._claim(account, chat, event["id"]):
                 return

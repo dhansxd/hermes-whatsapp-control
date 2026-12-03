@@ -400,7 +400,9 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
         : null;
     const text = content.conversation ?? content.extendedTextMessage?.text ?? image?.caption ?? '';
     const sender = normalized(isGroup ? key.participant : key.remoteJid);
-    const senderAlt = normalized(isGroup ? key.participantAlt : key.remoteJidAlt) || contactAlias(entry.account, sender);
+    // For a fromMe DM, Baileys can put the linked account's own alias in remoteJidAlt.
+    const alternate = isGroup ? key.participantAlt : key.fromMe ? undefined : key.remoteJidAlt;
+    const senderAlt = normalized(alternate) || contactAlias(entry.account, sender);
     const context = content.extendedTextMessage?.contextInfo ?? image?.contextInfo ?? audio?.contextInfo;
     const live = type === 'notify' && !requestId;
     const manualOutbound = live && !isGroup && Boolean(key.fromMe) && !getOutgoing.get(entry.account, key.id);

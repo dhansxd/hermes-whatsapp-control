@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 const fakeBaileys = `
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
-import { generateWAMessage } from ${JSON.stringify(import.meta.resolve('baileys'))};
+import { decodeMessageNode, generateWAMessage } from ${JSON.stringify(import.meta.resolve('baileys'))};
 export * from ${JSON.stringify(import.meta.resolve('baileys'))};
 const first = '15550100101@s.whatsapp.net';
 const second = '15550100102@s.whatsapp.net';
@@ -81,7 +81,13 @@ export default function makeSocket({auth}) {
         event.key.fromMe = true;
         return event;
       };
-      ev.emit('messages.upsert',{type:'notify',messages:[ownMessage(saved,'MANUAL_A1'), ownMessage(group,'OWNER_GROUP')]});
+      ev.emit('lid-mapping.update', { lid: savedLid, pn: saved });
+      // A linked-device stanza can carry the sender's phone and recipient's LID simultaneously.
+      const { fullMessage: manual } = decodeMessageNode({attrs:{
+        id:'MANUAL_A1', from:'9031:1@lid', recipient:savedLid, sender_pn:user.id, peer_recipient_pn:saved,
+      }}, user.id, '9031@lid');
+      manual.message = { conversation: 'manual fixture' };
+      ev.emit('messages.upsert',{type:'notify',messages:[manual, ownMessage(group,'OWNER_GROUP')]});
       ev.emit('messages.upsert',{type:'append',messages:[ownMessage(saved,'HISTORY_A1')]});
       if (auth.creds.me && process.env.WA_FIXTURE_HANDOFF_RECONNECT === '1') {
         ev.emit('messages.upsert',{type:'notify',messages:[ownMessage(saved,'OUTBOUND_A1')]});
@@ -362,6 +368,8 @@ test('only live owner DM sends unknown to Control are marked as manual', { timeo
     })).ok, true);
     const event = (id) => live.events.find((item) => item.event === 'message' && item.id === id);
     assert.equal(event('MANUAL_A1').manual_outbound, true);
+    assert.equal(event('MANUAL_A1').chat, '4021@lid');
+    assert.equal(event('MANUAL_A1').sender_alt, '15550100104@s.whatsapp.net');
     for (const id of ['OWNER_GROUP', 'HISTORY_A1', 'OUTBOUND_A1']) {
       assert.equal(event(id).manual_outbound, false);
     }

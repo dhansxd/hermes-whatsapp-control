@@ -79,6 +79,9 @@ export default function makeSocket({auth}) {
       };
       ev.emit('messages.upsert',{type:'notify',messages:[ownMessage(saved,'MANUAL_A1'), ownMessage(group,'OWNER_GROUP')]});
       ev.emit('messages.upsert',{type:'append',messages:[ownMessage(saved,'HISTORY_A1')]});
+      if (auth.creds.me && process.env.WA_FIXTURE_HANDOFF_RECONNECT === '1') {
+        ev.emit('messages.upsert',{type:'notify',messages:[ownMessage(saved,'OUTBOUND_A1')]});
+      }
     }
     ev.emit('messages.upsert',{type:'notify',messages:[
       message(group,'IMAGE_ID',{imageMessage:image}),
@@ -340,6 +343,13 @@ test('only live owner DM sends unknown to Control are marked as manual', { timeo
     }
   } finally {
     await live.close();
+  }
+  const restarted = bridge(temp, { ...process.env, WA_FIXTURE_HANDOFF: '1', WA_FIXTURE_HANDOFF_RECONNECT: '1' });
+  try {
+    assert.equal((await restarted.request('connect')).ok, true);
+    assert.equal(restarted.events.find(({ id }) => id === 'OUTBOUND_A1').manual_outbound, false);
+  } finally {
+    await restarted.close();
   }
 });
 

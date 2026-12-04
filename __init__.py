@@ -228,7 +228,7 @@ def register(ctx):
                          and row.get("role") == "user" and isinstance(row.get("content"), (str, list))
                          and row.get("display_kind") is None)
         requests.record((str(root), chat), task_id, turn_id, user_message, authenticated=authenticated,
-                        message_id=message_id)
+                        message_id=message_id, history=conversation_history[:-1] if authenticated else ())
 
     def bind_tool_turn(tool_name, args, next_call, turn_id=None, **_):
         if tool_name != "whatsapp_control":

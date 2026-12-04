@@ -8,6 +8,38 @@ import sqlite3
 from threading import Lock
 
 
+MAX_OWNER_TEXT = 16_000
+MAX_REVIEW_INPUT = 64_000
+
+
+def owner_text(message):
+    if isinstance(message, list):
+        message = "\n".join(block["text"] for block in message
+                            if isinstance(block, dict) and isinstance(block.get("text"), str))
+    return message[:MAX_OWNER_TEXT] if isinstance(message, str) and message.strip() else ""
+
+
+def earlier_owner_requests(history, current_message_id):
+    previous = []
+    remaining = MAX_OWNER_TEXT
+    for row in reversed(history):
+        if not isinstance(row, dict) or row.get("role") != "user":
+            continue
+        message_id = row.get("platform_message_id") or row.get("message_id")
+        if (not isinstance(message_id, str) or not message_id.strip() or message_id == current_message_id
+                or row.get("display_kind") is not None or row.get("_compressed_summary")):
+            continue
+        text = owner_text(row.get("content"))
+        if not text:
+            continue
+        cost = len(text) + 1
+        if cost > remaining:
+            break
+        previous.append(text)
+        remaining -= cost
+    return tuple(reversed(previous))
+
+
 class OwnerRequests:
     def __init__(self):
         self._lock = Lock()
@@ -54,45 +86,59 @@ class OwnerRequests:
             pass
         return None
 
-    def record(self, route, task, turn_id, user_message, *, authenticated, message_id=None):
+    def record(self, route, task, turn_id, user_message, *, authenticated, message_id=None, history=()):
         if not (route and task and turn_id):
             return
-        if isinstance(user_message, list):
-            user_message = "\n".join(block["text"] for block in user_message
-                                     if isinstance(block, dict) and isinstance(block.get("text"), str))
-        text = user_message[:16_000] if isinstance(user_message, str) and user_message.strip() else ""
+        text = owner_text(user_message) if authenticated else None
+        previous = earlier_owner_requests(history, message_id) if authenticated else ()
         with self._lock:
             key = (route, task, turn_id)
             if key not in self._requests:
                 sent_at = self._stage_time(route, message_id) if authenticated and message_id else None
-                self._requests[key] = (text if authenticated else None, sent_at)
+                self._requests[key] = (text, previous, sent_at)
             while len(self._requests) > 32:
                 self._requests.popitem(last=False)
 
     def get(self, route, task, turn_id):
         key = (route, task, turn_id)
         with self._lock:
-            recent = [(identity, value[0]) for identity, value in self._requests.items() if identity[0] == route]
-            if not recent or recent[-1][0] != key or recent[-1][1] is None:
+            latest = next((identity for identity in reversed(self._requests) if identity[0] == route), None)
+            if latest != key:
                 return None, []
-            return recent[-1][1], [text for _, text in recent[:-1] if text][-4:]
+            text, previous, _ = self._requests[key]
+            return text, list(previous)
 
     def sent_at(self, route, task, turn_id):
         with self._lock:
-            return self._requests.get((route, task, turn_id), (None, None))[1]
+            return self._requests.get((route, task, turn_id), (None, (), None))[2]
 
 
 async def verify_request(llm, current, previous, prepared, *, retry=False):
     if not current:
         raise ValueError("No authenticated owner request is available for this Hermes turn.")
-    payload = json.dumps({"current_owner_request": current, "earlier_owner_requests": previous,
-                          "operation": prepared, "retry": retry}, ensure_ascii=False)
-    if len(payload) > 64_000:
+    evidence = {"current_owner_request": current, "earlier_owner_requests": [],
+                "operation": prepared, "retry": retry}
+    payload = json.dumps(evidence, ensure_ascii=False)
+    remaining = MAX_REVIEW_INPUT - len(payload)
+    if remaining < 0:
         raise ValueError("The WhatsApp action is too large to verify in this turn.")
+    references = evidence["earlier_owner_requests"]
+    for text in reversed(previous):
+        cost = len(json.dumps(text, ensure_ascii=False)) + (2 if references else 0)
+        if cost > remaining:
+            break
+        remaining -= cost
+        references.append(text)
+    if references:
+        references.reverse()
+        payload = json.dumps(evidence, ensure_ascii=False)
     result = await llm.acomplete_structured(
         instructions=(
             "Independently check whether the current authenticated owner request explicitly authorizes "
-            "this exact WhatsApp operation. Use prior owner requests only to resolve references. "
+            "this exact WhatsApp operation. Use earlier owner messages from the same WhatsApp conversation "
+            "to resolve a reference or complete a clear owner follow-up about the same action. When a reference "
+            "uniquely matches the worker's lookup, use it without asking the owner to repeat the name. "
+            "An earlier message alone cannot authorize an action in the current turn. "
             "Check action, sending accounts, targets, message or attachment, and breadth such as all contacts. "
             "For a reply quoting a specific original, require the owner's authorization for that quote and compare "
             "quote_id and lookup[account].quote with the original the owner identified. If the owner requested a "

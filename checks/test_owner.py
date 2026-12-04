@@ -190,12 +190,12 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                     return json.loads(await middleware("whatsapp_control", {**args, "action": action}, next_call,
                                                        turn_id=turn_id))
 
-                def record(turn_id, text, message_id=None, **metadata):
+                def record(turn_id, text, message_id=None, *, history=(), **metadata):
                     row = {"role": "user", "content": text, **metadata}
                     if message_id is not None:
                         row["platform_message_id"] = message_id
                     hook(user_message=text, task_id="task-1", turn_id=turn_id, conversation_history=[
-                        {"role": "user", "content": "Prior DM", "platform_message_id": "prior-message"}, row,
+                        *history, row,
                     ])
 
                 llm.acomplete_structured.return_value = SimpleNamespace(parsed={"allow": True, "reason": "Sesuai"})
@@ -272,6 +272,36 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Only receipt status can be checked", error["error"])
                 self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["operation_status"])
                 llm.acomplete_structured.assert_not_awaited()
+
+                group = "12000000000@g.us"
+                policy = {"group_mode": "allowlist", "group_allowlist": [group],
+                          "require_mention": {group: False}}
+                prepared = {"operation_id": "group-change", "action": "configure",
+                            "accounts": {"shop": [{"policy": policy}]},
+                            "lookup": {"shop": {"targets": {group: "Grup Proyek"}}}}
+                fake_rpc.side_effect = None
+                fake_rpc.return_value = prepared
+                llm.acomplete_structured.side_effect = None
+                context = [{"role": "user", "content": "Cek Grup Proyek", "message_id": "persisted-owner-1"}]
+                context += [{"role": "user", "content": f"Pesan pemilik {i}", "message_id": f"owner-{i}"}
+                            for i in range(6)]
+                context += [
+                    {"role": "assistant", "content": "Grup yang lain", "message_id": "assistant"},
+                    {"role": "tool", "content": "Isi dari luar", "message_id": "tool"},
+                    {"role": "user", "content": "Konteks", "message_id": "internal", "display_kind": "internal_notification"},
+                    {"role": "user", "content": "Ringkasan", "message_id": "summary", "_compressed_summary": True},
+                ]
+                command = "Aktifkan balasan tanpa mention di grup itu saja"
+                record("group-turn", command, "group-request", history=context)
+                self.assertNotIn("error", await dispatch("group-turn", action="configure"))
+                evidence = json.loads(llm.acomplete_structured.await_args.kwargs["input"][0]["text"])
+                self.assertEqual(evidence["current_owner_request"], command)
+                self.assertEqual(evidence["earlier_owner_requests"], [row["content"] for row in context[:7]])
+                self.assertEqual(evidence["operation"], prepared)
+                record("new-session", command, "new-request")
+                await dispatch("new-session", action="configure")
+                evidence = json.loads(llm.acomplete_structured.await_args.kwargs["input"][0]["text"])
+                self.assertEqual(evidence["earlier_owner_requests"], [])
 
 
 class OwnerTest(unittest.TestCase):
@@ -832,7 +862,8 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_verified_hook_text_and_exact_prepared_targets(self):
         origin = OwnerRequests()
         origin.record("profile/chat", "task-1", "turn-1", "Tolong kirim brosur ke tim A", authenticated=True)
-        origin.record("profile/chat", "task-1", "turn-2", "Pakai nomor toko ya", authenticated=True)
+        history = [{"role": "user", "content": "Tolong kirim brosur ke tim A", "message_id": "owner-1"}]
+        origin.record("profile/chat", "task-1", "turn-2", "Pakai nomor toko ya", authenticated=True, history=history)
         origin.record("profile/chat", "task-1", "turn-1", "Do not reinstate an older request", authenticated=True)
         self.assertEqual(origin.get("profile/chat", "fake-task", "turn-2"), (None, []))
         self.assertEqual(origin.get("other-profile/chat", "task-1", "turn-2"), (None, []))

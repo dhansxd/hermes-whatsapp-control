@@ -105,7 +105,7 @@ export default function makeSocket({auth, version}) {
         ev.emit('messages.upsert',{type:'notify',messages:[ownMessage(saved,'OUTBOUND_A1')]});
       }
     }
-    ev.emit('messages.upsert',{type:'notify',messages:[
+    if (process.env.WA_FIXTURE_NO_MESSAGES !== '1') ev.emit('messages.upsert',{type:'notify',messages:[
       message(group,'IMAGE_ID',{imageMessage:image}),
       message(group,'QUOTE_IMAGE_ID',{extendedTextMessage:{text:'what is this?', contextInfo:{stanzaId:'IMAGE_ID',quotedMessage:{imageMessage:image}}}}),
       message(other,'SPOOF_IMAGE_ID',{extendedTextMessage:{text:'wrong chat', contextInfo:{remoteJid:group,stanzaId:'IMAGE_ID',quotedMessage:{imageMessage:image}}}}),
@@ -515,6 +515,58 @@ test('quoted text uses only the prepared original and preserves an accepted rece
   assert.equal((await empty.request('connect')).ok, true);
   assert.deepEqual((await empty.request('recent_messages', 'shop', { chat: target })).result, []);
   assert.deepEqual((await empty.request('send_text', 'shop', cached)).result, original.result);
+});
+
+test('scheduled forwards and native quotes keep only their selected originals across restart', { timeout: 20000 }, async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-scheduled-originals-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const schedule_id = 'SCHEDULE_ORIGINALS_1';
+  const live = bridge(temp, { ...process.env, WA_FIXTURE_TEXT_QUOTES: 'original' });
+  try {
+    assert.equal((await live.request('pair')).ok, true);
+    assert.equal((await live.request('pair', 'personal')).ok, true);
+    for (const id of ['TEXT_ID', 'GROUP_QUOTE_ID']) {
+      assert.equal((await live.request('stage_message', 'shop', { schedule_id, chat: group, id })).ok, true);
+    }
+    const privateMedia = await live.request('stage_message', 'shop', { schedule_id, chat: group, id: 'PRIVATE_IMAGE_ID' });
+    assert.equal(privateMedia.code, 'invalid');
+  } finally {
+    await live.close();
+  }
+
+  const restarted = bridge(temp, { ...process.env, WA_FIXTURE_NO_MESSAGES: '1' });
+  try {
+    assert.equal((await restarted.request('connect')).ok, true);
+    assert.equal((await restarted.request('connect', 'personal')).ok, true);
+    assert.deepEqual((await restarted.request('recent_messages', 'shop', { chat: group })).result, []);
+    const forward = { schedule_id, chat: target, source_chat: group, source_id: 'TEXT_ID', message_id: 'SCHEDULE_FORWARD_1' };
+    for (const [account, params] of [
+      ['personal', forward],
+      ['shop', { ...forward, source_chat: other }],
+      ['shop', { ...forward, schedule_id: 'OTHER_SCHEDULE' }],
+    ]) {
+      const refused = await restarted.request('forward_message', account, params);
+      assert.equal(refused.code, 'invalid');
+    }
+    const forwarded = await restarted.request('forward_message', 'shop', forward);
+    assert.deepEqual(forwarded.result, { message_id: forward.message_id, status: 'accepted' });
+
+    const quote = { schedule_id, chat: group, quote_id: 'GROUP_QUOTE_ID', text: 'Reply to the original',
+      quote_key: { from_me: false, participant: '4065@lid' }, message_id: 'SCHEDULE_QUOTE_1' };
+    const wrongAuthor = await restarted.request('send_text', 'shop', { ...quote,
+      quote_key: { from_me: false, participant: '4066@lid' } });
+    assert.equal(wrongAuthor.code, 'invalid');
+    const quoted = await restarted.request('send_text', 'shop', quote);
+    assert.deepEqual(quoted.result, { message_id: quote.message_id, status: 'accepted' });
+
+    assert.equal((await restarted.request('release_scheduled_messages', 'shop', { schedule_id })).ok, true);
+    const released = await restarted.request('forward_message', 'shop', { ...forward, message_id: 'SCHEDULE_FORWARD_2' });
+    assert.equal(released.code, 'invalid');
+    assert.deepEqual((await restarted.request('send_result', 'shop', { message_id: forward.message_id })).result, forwarded.result);
+    assert.deepEqual((await restarted.request('send_text', 'shop', quote)).result, quoted.result);
+  } finally {
+    await restarted.close();
+  }
 });
 
 test('group creation reconciles only exact IQ responses and keeps receipts across restart', { timeout: 20000 }, async (t) => {

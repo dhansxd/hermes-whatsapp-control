@@ -11,6 +11,8 @@ import time
 import uuid
 from weakref import WeakValueDictionary
 
+from .reply_schedule import is_scheduled
+
 
 CHATBOT_LLM_TASK = "whatsapp_control_chatbot"
 
@@ -303,17 +305,17 @@ class Chatbot:
                 (account, limit),
             )
 
-    def _window_permission(self, event, targets, windows):
-        matching = targets.intersection(windows)
+    def _matching_contact_rules(self, event, targets, rules):
+        matching = targets.intersection(rules)
         if not matching:
-            return None
+            return []
         phones = {target for target in targets if target.endswith("@s.whatsapp.net")}
         if len(phones) > 1:
-            return False
-        applies = False
+            return None
+        resolved = []
         for target in matching:
-            window = windows[target]
-            contact = window.get("contact", target)
+            rule = rules[target]
+            contact = rule.get("contact", target)
             if contact.endswith("@lid") and phones:
                 # An initially LID-only grant belongs to the first phone learned for it.
                 row = self._db.execute(
@@ -324,15 +326,42 @@ class Chatbot:
                     contact = row[0]
             if phones and contact.endswith("@s.whatsapp.net") and contact not in phones:
                 continue
+            resolved.append(rule)
+        return resolved
+
+    def _window_permission(self, event, targets, windows):
+        matching = self._matching_contact_rules(event, targets, windows)
+        if matching is None:
+            return False
+        if matching:
             stamp, now = event.get("timestamp"), self._now()
-            if type(stamp) not in (int, float) or not math.isfinite(stamp):
+            return all(is_scheduled(window, stamp) and is_scheduled(window, now) for window in matching)
+        return None
+
+    def _schedule_permission(self, event, targets, schedules, *, contact_disabled=False):
+        if not schedules:
+            return None
+        chat_type = event["chat_type"]
+        scope = schedules.get(chat_type, {})
+        if chat_type == "group":
+            specific = [schedules.get(_jid(event["chat"]), {})]
+        else:
+            specific = self._matching_contact_rules(event, targets, schedules)
+            if specific is None:
                 return False
-            if min(stamp, now) < window["starts_at"] or (
-                window["ends_at"] is not None and max(stamp, now) >= window["ends_at"]
-            ):
+        stamp, now = event.get("timestamp"), self._now()
+        for rule in (*specific, scope):
+            pause = rule.get("pause")
+            if pause is not None and (is_scheduled(pause, stamp) or is_scheduled(pause, now)):
                 return False
-            applies = True
-        return True if applies else None
+        active = [rule["active"] for rule in specific if "active" in rule]
+        if not active and "active" in scope:
+            if contact_disabled:
+                return False
+            active = [scope["active"]]
+        if active:
+            return all(is_scheduled(window, stamp) and is_scheduled(window, now) for window in active)
+        return None
 
     def _eligible(self, event, settings):
         if not settings or not self._is_active() or settings.get("enabled") is False:
@@ -355,6 +384,12 @@ class Chatbot:
             return False
         chat_type = event.get("chat_type")
         if chat_type == "dm" and chat.endswith(("@s.whatsapp.net", "@lid")):
+            decisions = {flag for target, flag in settings.get("dm_contact_replies", {}).items()
+                         if _jid(target) in targets}
+            permission = self._schedule_permission(event, targets, settings.get("reply_schedules"),
+                                                   contact_disabled=False in decisions)
+            if permission is not None:
+                return permission and not excluded
             permission = self._window_permission(event, targets, settings.get("dm_reply_windows", {}))
             if permission is not None:
                 return permission
@@ -364,18 +399,20 @@ class Chatbot:
                     return False
             elif mode != "all":
                 return False
-            decisions = {flag for target, flag in settings.get("dm_contact_replies", {}).items()
-                         if _jid(target) in targets}
             if decisions:
                 return False not in decisions
             return not excluded
         if excluded or chat_type != "group" or not chat.endswith("@g.us"):
             return False
-        mode = settings.get("group_mode", "off")
-        if mode not in ("allowlist", "all"):
+        permission = self._schedule_permission(event, targets, settings.get("reply_schedules"))
+        if permission is False:
             return False
-        if mode == "allowlist" and chat not in _identities(settings.get("group_allowlist")):
-            return False
+        if permission is None:
+            mode = settings.get("group_mode", "off")
+            if mode not in ("allowlist", "all"):
+                return False
+            if mode == "allowlist" and chat not in _identities(settings.get("group_allowlist")):
+                return False
         mention = settings.get("require_mention", True)
         if isinstance(mention, dict):
             mention = mention.get(chat, True)
@@ -508,7 +545,9 @@ class Chatbot:
         settings = self._settings_for(account) or {}
         if (self._is_active() and event.get("event") == "message" and event.get("live") is True
                 and not event.get("from_me") and event.get("chat_type") == "dm"
-                and (settings.get("dm_mode") in {"all", "allowlist"} or settings.get("dm_reply_windows"))):
+                and (settings.get("dm_mode") in {"all", "allowlist"} or settings.get("dm_reply_windows")
+                     or any(scope == "dm" or scope.endswith(("@s.whatsapp.net", "@lid"))
+                            for scope in settings.get("reply_schedules", {})))):
             self._link_dm(event, _chat_key(event))
         if not self._eligible(event, settings):
             return

@@ -92,6 +92,200 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
             "targets": {self.group: "Grup Proyek"}, "ambiguous_names": {self.group: [other_group]},
         }})
 
+    async def test_schedule_keeps_a_group_window_and_pause_with_the_original_deadline(self):
+        self.service.accounts["shop"].update(group_mode="all", require_mention={self.group: False})
+        self.service.bridge.call = AsyncMock(return_value=[])
+        args = {"action": "set_reply_schedule", "chats": [self.group], "schedule_mode": "active",
+                "duration_seconds": 7200, "_command_sent_at": 1000}
+        plan = await self.service.prepare_operation("group-window", args)
+        result = await self.service.execute_operation("group-window", plan["operation_id"], retry=False)
+        self.assertEqual(result["results"][0]["state"], "done")
+        active = {"starts_at": 1000, "ends_at": 8200}
+        pause = {"starts_at": 1100, "ends_at": 1160}
+        await self.apply_schedule("pause-window", {**args, "schedule_mode": "pause",
+                                  "start_after_seconds": 100, "duration_seconds": 60})
+        self.service.configure(["shop"], {"require_mention": False}, local=False)
+        retried = await self.service.execute_operation("later", plan["operation_id"], retry=True)
+        self.assertEqual(retried["results"][0]["state"], "done")
+        stored = read_json(self.root / "accounts.json")
+        schedules = {self.group: {"active": active, "pause": pause}}
+        self.assertEqual(stored["shop"]["reply_schedules"], schedules)
+        self.assertEqual((await self.service.account_read("shop", "policy", {}))["reply_schedules"], schedules)
+        self.assertEqual(stored["personal"], {"dm_mode": "all"})
+        self.service.configure(["shop"], {"group_mode": "off"}, local=False)
+        self.assertEqual(self.service.accounts["shop"]["reply_schedules"], {self.group: {"pause": pause}})
+
+    async def apply_schedule(self, turn, args):
+        plan = await self.service.prepare_operation(turn, args)
+        result = await self.service.execute_operation(turn, plan["operation_id"], retry=False)
+        self.assertEqual(result["results"][0]["state"], "done")
+
+    async def test_schedule_scope_for_all_and_selected_contacts(self):
+        async def directory(action, account):
+            if action == "contacts":
+                return self.contact_records
+            self.assertEqual(action, "group_list")
+            return []
+
+        self.service.bridge.call = directory
+        mode = {"action": "set_reply_schedule", "schedule_mode": "active"}
+        await self.apply_schedule("all", {**mode, "schedule_scope": "all", "weekdays": [1, 5],
+                                         "start_time": "22:00", "end_time": "06:00", "timezone": "Asia/Jakarta"})
+        await self.apply_schedule("mixed", {**mode, "schedule_mode": "pause", "chats": [self.group, self.a_lid],
+                                           "starts_at_local": "2026-12-04T19:00", "ends_at_local": "2026-12-04T21:00",
+                                           "timezone": "Asia/Jakarta"})
+        rules = self.service.accounts["shop"]["reply_schedules"]
+        self.assertEqual(set(rules), {"dm", "group", self.group, self.a, self.a_lid})
+        self.assertEqual(rules["dm"], rules["group"])
+        self.assertEqual(rules[self.a], rules[self.a_lid])
+        self.assertEqual(rules[self.a]["contact"], self.a)
+        self.assertEqual(rules[self.group]["pause"]["ends_at"] - rules[self.group]["pause"]["starts_at"], 7200)
+        await self.apply_schedule("clear", {"action": "clear_reply_schedule", "chats": [self.a],
+                                            "schedule_mode": "pause"})
+        self.assertEqual(set(self.service.accounts["shop"]["reply_schedules"]), {"dm", "group", self.group})
+
+    async def test_scheduled_send_waits_and_recovers_with_the_same_frozen_operation(self):
+        async def bridge(action, account, payload=None):
+            if action == "group_list":
+                return [{"id": self.group, "subject": "Fixture group"}]
+            return await self.bridge(action, account, payload)
+
+        self.service.bridge.call = bridge
+        with patch("wa_contact_access_test.service.time.time", return_value=1000):
+            plan = await self.service.prepare_operation("scheduled-turn", {
+                "action": "send_text", "chats": [self.a, self.group], "text": "Fixture",
+                "run_after_seconds": 120, "_command_sent_at": 1000,
+            })
+            operation_id = plan["operation_id"]
+            queued = await self.service.execute_operation("scheduled-turn", operation_id, retry=False)
+            self.assertEqual(queued["schedule"]["state"], "queued")
+            self.assertEqual(self.sends, [])
+        # The new worker reads both the scheduled plan and the original recipients.
+        restored = Service(self.root, self.llm, lambda: True)
+        self.addCleanup(restored.bot.close)
+        self.addCleanup(restored.ledger.close)
+        restored.accounts = self.service.accounts
+        restored.ready = self.service.ready
+        restored.bridge.call = bridge
+        await restored.dispatch_scheduled(1119)
+        self.assertEqual(self.sends, [])
+        await asyncio.gather(restored.dispatch_scheduled(1120), restored.dispatch_scheduled(1120))
+        checked = await restored.operation_status(operation_id)
+        self.assertEqual(checked["schedule"]["state"], "dispatched")
+        self.assertEqual({chat for _, chat, _ in self.sends}, {self.a, self.group})
+        self.assertEqual(len(self.sends), 2)
+
+    async def test_cancelled_schedule_never_reaches_the_transport(self):
+        with patch("wa_contact_access_test.service.time.time", return_value=1000):
+            plan = await self.service.prepare_operation("owner", {
+                "action": "send_text", "chat": self.a, "text": "Fixture",
+                "run_after_seconds": 60, "_command_sent_at": 1000,
+            })
+            operation_id = plan["operation_id"]
+            await self.service.execute_operation("owner", operation_id, retry=False)
+            await self.service.cancel_scheduled(operation_id)
+        await self.service.dispatch_scheduled(2000)
+        self.assertEqual(self.sends, [])
+        checked = await self.service.operation_status(operation_id)
+        self.assertEqual(checked["schedule"]["state"], "cancelled")
+
+    async def test_scheduled_send_reconciles_a_lost_receipt_without_sending_twice(self):
+        async def bridge(action, account, payload=None):
+            if action == "send_result":
+                return {"status": "accepted", "message_id": payload["message_id"]}
+            return await self.bridge(action, account, payload)
+
+        self.service.bridge.call = bridge
+        with patch("wa_contact_access_test.service.time.time", return_value=1000):
+            plan = await self.service.prepare_operation("owner", {
+                "action": "send_text", "chat": self.a, "text": "Fixture",
+                "run_after_seconds": 60, "_command_sent_at": 1000,
+            })
+            operation_id = plan["operation_id"]
+            await self.service.execute_operation("owner", operation_id, retry=False)
+        with patch.object(self.service.ledger, "_record", side_effect=asyncio.CancelledError):
+            await self.service.dispatch_scheduled(1060)
+        self.assertEqual(self.service.schedule_status(operation_id)["state"], "queued")
+        await self.service.dispatch_scheduled(1061)
+        self.assertEqual(len(self.sends), 1)
+        checked = await self.service.operation_status(operation_id)
+        self.assertEqual(checked["results"][0]["state"], "done")
+
+    async def test_distinct_schedules_to_one_chat_send_in_order_of_dispatch(self):
+        first_send, release = asyncio.Event(), asyncio.Event()
+
+        async def bridge(action, account, payload=None):
+            if action == "send_text" and not first_send.is_set():
+                first_send.set()
+                await release.wait()
+            return await self.bridge(action, account, payload)
+
+        self.service.bridge.call = bridge
+        with patch("wa_contact_access_test.service.time.time", return_value=1000):
+            args = {"action": "send_text", "chat": self.a, "text": "Same fixture",
+                    "run_after_seconds": 60, "_command_sent_at": 1000}
+            for turn in ("first", "second"):
+                plan = await self.service.prepare_operation(turn, args)
+                await self.service.execute_operation(turn, plan["operation_id"], retry=False)
+        worker = asyncio.create_task(self.service.dispatch_scheduled(1060))
+        await first_send.wait()
+        release.set()
+        await worker
+        self.assertEqual(len(self.sends), 2)
+
+    async def test_scheduled_status_keeps_the_original_attachment(self):
+        source = self.home / "fixture.jpg"
+        source.write_bytes(b"original test image")
+        wire = []
+
+        async def bridge(action, account, payload=None):
+            if action == "contacts":
+                return self.contact_records
+            self.assertEqual((action, account), ("post_status", "shop"))
+            path = Path(payload["path"])
+            wire.append(path)
+            self.assertEqual(path.read_bytes(), b"original test image")
+            self.assertEqual(path.name, source.name)
+            return {"status": "accepted", "message_id": payload["message_id"]}
+
+        self.service.bridge.call = bridge
+        with patch("wa_contact_access_test.service.time.time", return_value=1000):
+            args = {"action": "post_status", "type": "image", "audience": [self.a], "path": str(source),
+                    "run_after_seconds": 120, "_command_sent_at": 1000}
+            plan = await self.service.prepare_operation("status-turn", args)
+            await self.service.execute_operation("status-turn", plan["operation_id"], retry=False)
+        source.unlink()
+        await self.service.dispatch_scheduled(1120)
+        self.assertEqual(len(wire), 1)
+        self.assertFalse(wire[0].exists())
+
+    async def test_schedule_freezes_synced_contacts_and_all_current_groups(self):
+        groups = [{"id": self.group, "subject": "Fixture"}]
+
+        async def bridge(action, account, payload=None):
+            if action == "group_list":
+                return groups
+            if action == "contacts":
+                self.assertEqual(payload, {"saved_only": True})
+                return [{"id": self.a, "phone": self.a, "name": "A", "saved": True}]
+            return await self.bridge(action, account, payload)
+
+        self.service.bridge.call = bridge
+        with patch("wa_contact_access_test.service.time.time", return_value=1000):
+            args = {"action": "send_text", "destination_scope": "all_chats", "text": "Fixture",
+                    "run_after_seconds": 120, "_command_sent_at": 1000}
+            plan = await self.service.prepare_operation("global-send", args)
+            await self.service.execute_operation("global-send", plan["operation_id"], retry=False)
+        groups.clear()
+        await self.service.dispatch_scheduled(1120)
+        self.assertEqual({chat for _, chat, _ in self.sends}, {self.a, self.group})
+        groups.append({"id": self.group, "subject": "Fixture"})
+        with patch("wa_contact_access_test.service.time.time", return_value=1000):
+            plan = await self.service.prepare_operation("group-send", {**args, "destination_scope": "groups"})
+            self.assertFalse(plan["all_contacts"])
+            self.assertEqual(plan["counts"], {"shop": 1})
+            self.assertEqual(plan["accounts"]["shop"][0]["chat"], self.group)
+
     async def test_legacy_dm_modes_owner_exclusion_and_group_mentions(self):
         settings = self.service.accounts["shop"]
         await self.message("guest-off", self.a)

@@ -62,6 +62,17 @@ DM and group replies start disabled. Set each account's instructions for a perso
 
 When you reply directly from the linked WhatsApp account in a DM, Control pauses that account and chat for 30 minutes from the latest manual reply. The chatbot also recognizes a DM sender asking to speak to a human and pauses it for the duration configured in `handoff_seconds`. You can ask Hermes to show active pauses, pause or extend one, or resume early. New eligible messages can receive replies after the pause ends. [Hermes Plugin LLM API](https://hermes-agent.nousresearch.com/docs/developer-guide/plugin-llm-access)
 
+### Jadwal WhatsApp
+
+Kirim perintah jadwal dari DM pemilik. Zona waktu mengikuti pengaturan Hermes atau jam sistem Mac jika profil memakai waktu lokal. Waktu relatif dihitung dari saat pesan WhatsApp dikirim.
+
+- “Aktifkan chatbot di grup Proyek selama dua jam.” Balasan berhenti saat interval berakhir. Kamu bisa memilih satu atau beberapa grup/kontak, seluruh grup, seluruh DM, atau keduanya.
+- “Jeda balasan DM Rina hari ini pukul 19.30 sampai 21.00.” Di akhir jeda, pesan baru mengikuti pengaturan biasa. Jadwal mingguan seperti “Senin sampai Jumat pukul 08.00–17.00” juga bisa dipakai.
+- “Besok pukul delapan, teruskan pesan ini ke grup Proyek.” Kirim pesan, media, dan forward bisa dijadwalkan ke chat pilihan, semua kontak tersinkron, semua grup, atau kedua jenis tujuan. Untuk Status, pilih audiens WhatsApp yang akan melihatnya.
+- “Dua jam lagi, unggah gambar ini sebagai Status.” Plugin menyimpan salinan lampiran dan mempertahankan akun serta tujuan saat jadwal dibuat. Jadwal dapat dilihat atau dibatalkan melalui Hermes sebelum mulai.
+
+Jadwal balasan berlaku untuk pesan baru. Jadwal kirim berjalan sekali. Jika gateway mati pada waktunya, jadwal yang belum dijalankan diproses saat gateway kembali. Hermes dapat melihat status per tujuan, termasuk pengiriman dengan hasil yang belum pasti.
+
 Ask Hermes to change ordinary settings in natural language, or run `configure` while the worker is running. This example enables replies to one example number, keeps group replies off, and pauses for an hour on handoff.
 
 ```sh

@@ -57,6 +57,22 @@ def active_install(entry, key, generation=None):
         return False
 
 
+def profile_timezone():
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        from agent.secret_scope import is_multiplex_active
+        from hermes_cli.config import load_config_readonly
+
+        environment = "" if is_multiplex_active() else os.environ.get("HERMES_TIMEZONE", "").strip()
+        configured = environment or load_config_readonly().get("timezone")
+        if isinstance(configured, str) and configured.strip():
+            return ZoneInfo(configured.strip()).key
+    except (ImportError, OSError, ValueError, ZoneInfoNotFoundError):
+        pass
+    return None
+
+
 def encode_frame(payload):
     frame = (json.dumps(payload, ensure_ascii=False) + "\n").encode()
     if len(frame) > MAX_FRAME:

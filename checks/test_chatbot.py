@@ -1,6 +1,7 @@
 import asyncio
 from base64 import b64decode
 from contextlib import closing
+import importlib.util
 import json
 from pathlib import Path
 import sqlite3
@@ -9,8 +10,15 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from chatbot import Chatbot
-from settings import policy_patch
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "wa_chatbot_test", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
+)
+PLUGIN = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = PLUGIN
+SPEC.loader.exec_module(PLUGIN)
+from wa_chatbot_test.chatbot import Chatbot
+from wa_chatbot_test.settings import policy_patch
 
 
 _PNG = b64decode(
@@ -138,6 +146,155 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
             await self.bot.handle_event(self.event(identifier, chat_type="group", chat=chat,
                                                    mentions=mentions, text="@62822 Halo"))
         self.assertEqual([data["chat"] for _, _, data, _ in self.sent], ["101@g.us", "202@g.us"])
+
+    async def test_group_window_limits_replies_to_one_group_for_two_hours(self):
+        group = "101@g.us"
+        starts_at, ends_at = 1010, 1010 + 2 * 3600
+        self.settings["shop"].update(group_mode="off", require_mention={group: False},
+                                     reply_schedules={group: {"active": {
+                                         "starts_at": starts_at, "ends_at": ends_at,
+                                     }}})
+        self.settings["personal"]["require_mention"] = False
+
+        async def message(identifier, **changes):
+            event = {"chat_type": "group", "chat": group, **changes}
+            await self.bot.handle_event(self.event(identifier, **event))
+
+        await message("before-start")
+        self.now = starts_at
+        await message("old-message", timestamp=starts_at - 1)
+        await message("missing-time", timestamp=None)
+        await message("other-group", chat="202@g.us")
+        await message("other-account", account="personal")
+        for index in range(3):
+            await message(f"inside-window-{index}")
+        self.bot.close()
+        self.bot = self.create_bot()
+        self.now = ends_at - 1
+        await message("last-second")
+        self.now = ends_at
+        await message("expired", timestamp=ends_at - 1)
+
+        self.assertEqual([(account, data["chat"]) for _, account, data, _ in self.sent],
+                         [("shop", group)] * 4)
+        self.assertEqual(len(self.model.calls), 4)
+
+    async def test_group_window_retains_mentions_exclusions_and_group_pause(self):
+        group = "101@g.us"
+        self.settings["shop"].update(group_mode="off", exclude_chats=["62899"],
+                                     reply_schedules={group: {"active": {"starts_at": 990, "ends_at": 2000}}})
+        await self.bot.handle_event(self.event("without-mention", chat=group, chat_type="group"))
+        for identifier, changes in (
+            ("excluded", {"sender": "62899@s.whatsapp.net", "sender_alt": None}),
+            ("allowed", {}),
+        ):
+            await self.bot.handle_event(self.event(identifier, chat=group, chat_type="group",
+                                                   mentions=["99322@lid"], **changes))
+        self.bot.pause("shop", group, 20)
+        await self.bot.handle_event(self.event("paused", chat=group, chat_type="group",
+                                               mentions=["99322@lid"]))
+        self.assertEqual(len(self.model.calls), 1)
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_expired_or_paused_group_rule_overrides_persistent_allowance(self):
+        group = "101@g.us"
+        rules = {group: {"active": {"starts_at": 990, "ends_at": 1001}}}
+        self.settings["shop"].update(group_mode="all", require_mention=False, reply_schedules=rules)
+        self.model.started, self.model.finish = asyncio.Event(), asyncio.Event()
+        pending = asyncio.create_task(self.bot.handle_event(self.event("during-model", chat=group, chat_type="group")))
+        await asyncio.wait_for(self.model.started.wait(), timeout=2)
+        self.now = 1001
+        self.model.finish.set()
+        await pending
+        await self.bot.handle_event(self.event("expired", chat=group, chat_type="group"))
+        rules[group] = {"pause": {"starts_at": 1001, "ends_at": None}}
+        await self.bot.handle_event(self.event("muted", chat=group, chat_type="group"))
+        await self.bot.handle_event(self.event("other-group", chat="202@g.us", chat_type="group"))
+
+        self.assertEqual([data["chat"] for _, _, data, _ in self.sent], ["202@g.us"])
+        self.assertEqual(len(self.model.calls), 2)
+
+    async def test_chat_schedule_overrides_group_scope_and_does_not_change_dm_schedule(self):
+        group, other_group = "101@g.us", "202@g.us"
+        self.settings["shop"] = {"require_mention": False, "reply_schedules": {
+            "dm": {"active": {"starts_at": 990, "ends_at": 1040}},
+            "group": {"active": {"starts_at": 1010, "ends_at": 1030}},
+            group: {"active": {"starts_at": 1020, "ends_at": 1040}},
+        }}
+        for stamp, chat in (
+            (1000, other_group), (1010, other_group), (1010, group), (1020, group),
+            (1030, other_group), (1030, group),
+        ):
+            self.now = stamp
+            await self.bot.handle_event(self.event(f"{stamp}-{chat}", chat=chat, chat_type="group"))
+        await self.bot.handle_event(self.event("dm-follows-its-own-schedule"))
+        self.assertEqual([data["chat"] for _, _, data, _ in self.sent], [other_group, group, group, "99411@lid"])
+
+    async def test_scheduled_mute_blocks_pending_and_delayed_messages_from_any_scope(self):
+        group = "101@g.us"
+        pause = {"starts_at": 1010, "ends_at": 1020}
+        self.settings["shop"] = {"dm_mode": "all", "group_mode": "all",
+                                 "require_mention": False, "reply_schedules": {
+            "group": {"pause": pause},
+            "dm": {"pause": pause},
+            group: {"active": {"starts_at": 990, "ends_at": 1040}},
+        }}
+        self.model.started, self.model.finish = asyncio.Event(), asyncio.Event()
+        pending = asyncio.create_task(self.bot.handle_event(self.event("pending", chat=group, chat_type="group")))
+        try:
+            await asyncio.wait_for(self.model.started.wait(), timeout=2)
+            self.now = 1010
+        finally:
+            self.model.finish.set()
+            await pending
+        await self.bot.handle_event(self.event("mute-dm"))
+        self.now = 1020
+        await self.bot.handle_event(self.event("delayed", timestamp=1015, chat=group, chat_type="group"))
+        await self.bot.handle_event(self.event("fresh-group", chat=group, chat_type="group"))
+        await self.bot.handle_event(self.event("fresh-dm"))
+
+        self.assertEqual([data["chat"] for _, _, data, _ in self.sent], [group, "99411@lid"])
+        self.assertEqual(len(self.model.calls), 3)
+
+    async def test_scheduled_dm_alias_is_not_transferred_when_lid_changes_owner(self):
+        phone, lid, other_phone = "62811@s.whatsapp.net", "99411@lid", "85711@s.whatsapp.net"
+        rule = {"active": {"starts_at": 990, "ends_at": 1040}, "contact": phone}
+        self.settings["shop"] = {"reply_schedules": {phone: rule, lid: rule}}
+        await self.bot.handle_event(self.event("linked"))
+        await self.bot.handle_event(self.event("alias-only", sender_alt=None))
+        await self.bot.handle_event(self.event("reassigned", sender_alt=other_phone))
+        await self.bot.handle_event(self.event("reassigned-alias-only", sender_alt=None))
+
+        self.assertEqual([data["chat"] for _, _, data, _ in self.sent], [lid, lid])
+
+    async def test_broad_dm_schedule_preserves_explicit_contact_disable_for_phone_and_lid(self):
+        phone, other_phone = "62811@s.whatsapp.net", "85711@s.whatsapp.net"
+        self.settings["shop"] = {"dm_contact_replies": {phone: False}, "reply_schedules": {
+            "dm": {"active": {"starts_at": 990, "ends_at": 1040}},
+        }}
+        await self.bot.handle_event(self.event("disabled-with-phone"))
+        await self.bot.handle_event(self.event("disabled-with-known-lid", sender_alt=None))
+        await self.bot.handle_event(
+            self.event("other-contact", chat=other_phone, sender=other_phone, sender_alt=None)
+        )
+
+        self.assertEqual([data["chat"] for _, _, data, _ in self.sent], [other_phone])
+        self.assertEqual(len(self.model.calls), 1)
+
+    async def test_explicit_dm_schedule_enables_disabled_contact_only_inside_its_own_window(self):
+        phone = "62811@s.whatsapp.net"
+        self.settings["shop"] = {"dm_contact_replies": {phone: False}, "reply_schedules": {
+            "dm": {"active": {"starts_at": 990, "ends_at": 1040}},
+            phone: {"active": {"starts_at": 1001, "ends_at": 1010}},
+        }}
+        await self.bot.handle_event(self.event("before-selected-window"))
+        self.now = 1001
+        await self.bot.handle_event(self.event("inside-selected-window", sender_alt=None))
+        self.now = 1010
+        await self.bot.handle_event(self.event("after-selected-window", sender_alt=None))
+
+        self.assertEqual([data["chat"] for _, _, data, _ in self.sent], ["99411@lid"])
+        self.assertEqual(len(self.model.calls), 1)
 
     async def test_window_uses_send_and_delivery_time_for_one_contact(self):
         self.settings["shop"].update(dm_mode="all", dm_reply_windows={

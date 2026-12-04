@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Schedule chatbot availability and temporary pauses for selected WhatsApp contacts, selected groups, all chats of a type, or both. Set relative, one-time local, or weekly intervals.
+- Queue one-time messages, media, forwards, Status posts, and supported group changes. Keep the selected accounts and recipients, staged inputs, and existing operation receipts across gateway restarts.
+
 - Support delayed and time-limited automatic DM replies for a selected contact on a linked account. A day is 24 hours from the owner's WhatsApp message. The chatbot keeps the last 20 messages per account and chat when no history limit is set.
 
 - Pair and reconnect QR-linked Control accounts independently of the stock WhatsApp gateway. Owner DM authorization is optional during setup. The former `--command-account` setting no longer affects which contacts receive Control replies.

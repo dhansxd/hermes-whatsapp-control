@@ -116,6 +116,19 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(prepared["action"], "prepare")
                     self.assertEqual(prepared["args"]["_command_sent_at"], expected)
 
+                stage("queued")
+                self.assertNotIn("error", await dispatch("queued", action="set_reply_schedule", chats=["102@g.us"],
+                                                       schedule_mode="active", duration_seconds=7200))
+                prepared = rpc.await_args_list[0].args[2]["args"]
+                self.assertEqual(prepared["_command_sent_at"], 1750000000)
+                self.assertEqual(prepared["duration_seconds"], 7200)
+                stage("queued")
+                self.assertNotIn("error", await dispatch("queued", action="post_status", type="text", text="Fixture",
+                                                       audience=["*"], run_after_seconds=7200))
+                prepared = rpc.await_args_list[0].args[2]["args"]
+                self.assertEqual(prepared["_command_sent_at"], 1750000000)
+                self.assertEqual(prepared["run_after_seconds"], 7200)
+
                 inbound("other-account", 1700000000, chat="15550100199@s.whatsapp.net")
                 inbound("other-platform", 1700000000, platform="telegram")
                 inbound("mismatched", 1700000000, messageId="other-id")

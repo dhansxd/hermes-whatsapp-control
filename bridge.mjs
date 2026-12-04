@@ -89,6 +89,16 @@ db.exec(`
     rejection_status INTEGER,
     PRIMARY KEY (account, id)
   );
+  CREATE TABLE IF NOT EXISTS scheduled_messages (
+    account TEXT NOT NULL,
+    schedule_id TEXT NOT NULL,
+    chat TEXT NOT NULL,
+    id TEXT NOT NULL,
+    content BLOB NOT NULL,
+    from_me INTEGER NOT NULL,
+    participant TEXT,
+    PRIMARY KEY (account, schedule_id, chat, id)
+  );
   CREATE TABLE IF NOT EXISTS group_creations (
     account TEXT NOT NULL,
     request_id TEXT NOT NULL,
@@ -135,6 +145,11 @@ const getOutgoing = db.prepare('SELECT status, rejection_status FROM outgoing WH
 const startOutgoing = db.prepare("INSERT OR REPLACE INTO outgoing VALUES (?, ?, 'unknown', NULL)");
 const updateOutgoing = db.prepare('UPDATE outgoing SET status = ?, rejection_status = ? WHERE account = ? AND id = ?');
 const dropOutgoing = db.prepare('DELETE FROM outgoing WHERE account = ?');
+const readScheduled = db.prepare(`SELECT content, from_me, participant FROM scheduled_messages
+  WHERE account = ? AND schedule_id = ? AND chat = ? AND id = ?`);
+const stageScheduled = db.prepare('INSERT OR IGNORE INTO scheduled_messages VALUES (?, ?, ?, ?, ?, ?, ?)');
+const releaseScheduled = db.prepare('DELETE FROM scheduled_messages WHERE account = ? AND schedule_id = ?');
+const dropScheduled = db.prepare('DELETE FROM scheduled_messages WHERE account = ?');
 const readCreation = db.prepare('SELECT status,result FROM group_creations WHERE account = ? AND request_id = ?');
 const awaitingCreation = db.prepare("SELECT 1 FROM group_creations WHERE account = ? AND stanza_id = ? AND status = 'unknown'");
 const startCreation = db.prepare("INSERT INTO group_creations VALUES (?, ?, ?, 'unknown', NULL)");
@@ -375,6 +390,26 @@ function storedMessage(entry, chat, id) {
   const cached = entry.recentMessages.get(key);
   if (!cached || Date.now() - cached.storedAt <= messageMaxAgeMs) return cached;
   entry.recentMessages.delete(key);
+}
+
+function stageMessage(account, args) {
+  const schedule = wireId(args.schedule_id);
+  const chat = jid(args.chat);
+  const id = textArgument(args.id, 'a message ID');
+  if (!readScheduled.get(account, schedule, chat, id)) {
+    const cached = storedMessage(requireSocket(account), chat, id);
+    if (!cached) throw new Error('The source message is not available in the recent messages for this chat');
+    stageScheduled.run(account, schedule, chat, id, proto.Message.encode(cached.message).finish(),
+      Number(cached.from_me), cached.participant ?? null);
+  }
+  return { staged: true };
+}
+
+function selectedMessage(entry, chat, id, schedule) {
+  if (schedule === undefined) return storedMessage(entry, chat, id);
+  const saved = readScheduled.get(entry.account, wireId(schedule), chat, id);
+  if (saved) return { id, message: proto.Message.decode(saved.content), from_me: Boolean(saved.from_me),
+    participant: saved.participant ?? undefined };
 }
 
 function contactAlias(account, sender) {
@@ -859,7 +894,7 @@ function sendResult(account, id) {
     ...(receipt?.rejection_status == null ? {} : { rejection_status: receipt.rejection_status }) };
 }
 
-async function send(entry, chat, content, messageId, { quoteId, quoteKey, ...options } = {}) {
+async function send(entry, chat, content, messageId, { quoteId, quoteKey, scheduleId, ...options } = {}) {
   const id = messageId == null ? `3EB0${randomUUID().replaceAll('-', '').slice(0, 18).toUpperCase()}` : wireId(messageId);
   if (requireSocket(entry.account) !== entry) throw connectionError('WhatsApp connection changed', 'offline');
   const socket = entry.socket;
@@ -867,7 +902,7 @@ async function send(entry, chat, content, messageId, { quoteId, quoteKey, ...opt
   if (previous?.status === 'accepted') return sendResult(entry.account, id);
   if (previous?.status === 'unknown') throw connectionError('The previous send did not return a receipt', 'unknown');
   if (quoteId !== undefined) {
-    const cached = storedMessage(entry, chat, textArgument(quoteId, 'a message ID'));
+    const cached = selectedMessage(entry, chat, textArgument(quoteId, 'a message ID'), scheduleId);
     if (!cached || (chat.endsWith('@g.us') && !cached.from_me && !cached.participant)
         || quoteKey?.from_me !== cached.from_me || quoteKey?.participant !== (cached.participant ?? null)) {
       throw new Error('The quoted message is not available in this account and destination chat');
@@ -927,6 +962,11 @@ async function execute({ op, account, args = {} }) {
   }
   if (op === 'send_result') return sendResult(account, wireId(args.message_id));
   if (op === 'group_create_result') return groupCreationResult(account, wireId(args.request_id));
+  if (op === 'stage_message') return stageMessage(account, args);
+  if (op === 'release_scheduled_messages') {
+    releaseScheduled.run(account, wireId(args.schedule_id));
+    return { removed: true };
+  }
   if (op === 'status') {
     const entry = sockets.get(account);
     if (entry) return accountStatus(entry);
@@ -945,6 +985,7 @@ async function execute({ op, account, args = {} }) {
       dropContacts.run(account);
       dropContactAliases.run(account);
       dropOutgoing.run(account);
+      dropScheduled.run(account);
       dropCreations.run(account);
     });
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
@@ -1008,7 +1049,7 @@ async function execute({ op, account, args = {} }) {
   switch (op) {
     case 'send_text':
       return send(entry, jid(args.chat), { text: textArgument(args.text, 'message text') }, args.message_id,
-        { quoteId: args.quote_id, quoteKey: args.quote_key });
+        { quoteId: args.quote_id, quoteKey: args.quote_key, scheduleId: args.schedule_id });
     case 'send_media':
       return sendFile(entry, jid(args.chat), args);
     case 'recent_messages': {
@@ -1027,7 +1068,7 @@ async function execute({ op, account, args = {} }) {
     }
     case 'forward_message': {
       const chat = jid(args.source_chat);
-      const cached = storedMessage(entry, chat, textArgument(args.source_id, 'a message ID'));
+      const cached = selectedMessage(entry, chat, textArgument(args.source_id, 'a message ID'), args.schedule_id);
       if (!cached) throw new Error('The source message is not available in the recent messages for this chat');
       return send(entry, jid(args.chat), {
         forward: { key: { id: cached.id, fromMe: cached.from_me, remoteJid: chat }, message: cached.message },

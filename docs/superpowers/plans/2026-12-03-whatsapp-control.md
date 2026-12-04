@@ -10,6 +10,17 @@
 
 **Product rules** [README project direction](../../../README.md#project-direction).
 
+## WhatsApp scheduling
+
+The owner first asked to enable one group's replies for two hours. The subsequent scope includes selected or all groups and DMs, scheduled activation and pauses, and one-time outbound actions. Resolve local dates against the profile or host clock. Anchor relative requests to the original authenticated WhatsApp message. Use the existing owner tool and operation receipts.
+
+- [x] Reproduce missing owner schedule actions and reply expiry on `abc24f7`.
+- [x] Persist scoped reply schedules. Check both the event and current time, including just before send. Preserve exclusions, mention settings, and manual DM handoff.
+- [x] Persist authorized outbound operations and dispatch through the original plan and receipt ledger. Keep managed attachments and referenced messages available across restart.
+- [x] Rerun the baseline suite and verify the candidate with the installed Hermes profile tools.
+
+On macOS arm64 with Python 3.14.9, Node 22.23.5, and Baileys 7.0.0-rc14, an archive of `abc24f7` passed its 102 Python and 11 Node checks. The added checks reproduced the lack of reply-scope windows and the missing owner schedule actions. The candidate passes 135 Python and 12 Node checks, Node syntax validation, the upstream public plugin API manifest check, and `hermes -p default plugins validate`. Fixtures cover expiry during generation, overnight local hours, cancellation, unchanged manual DM handoff, restart, lost receipts, media staging, and independent group and contact scopes. Transport writes in these checks are simulated.
+
 ## Baseline and references
 
 | Reference | What was verified and what to reuse |

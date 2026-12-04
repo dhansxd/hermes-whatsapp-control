@@ -10,20 +10,25 @@ import os
 import signal
 import stat
 import sys
+import time
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from .chatbot import Chatbot
 from .operations import OperationLedger
+from .reply_schedule import get_local_time, make_run_time, make_schedule
 from .runtime import Bridge, BridgeError, MAX_FRAME, encode_frame, socket_dir
+from .scheduled_media import remove_scheduled_attachment, stage_attachment
 from .settings import (
-    JID, account_id, control_configured, effective_default_account, phone_number, policy_patch, private_dir, read_json, write_json,
+    JID, SCHEDULE_ACTIONS, account_id, control_configured, effective_default_account, phone_number, policy_patch,
+    private_dir, read_json, write_json,
 )
 
 
 SEND = {"send_text", "send_media", "forward_message"}
 MUTATIONS = SEND | {"post_status", "group_create", "group_members", "group_settings"}
 READS = {"group_metadata", "group_list", "contacts", "recent_messages", "pauses", "policy"}
-SETTINGS = {"configure", "set_default", "pause", "extend_pause", "resume", "set_dm_reply"}
+SETTINGS = {"configure", "set_default", "pause", "extend_pause", "resume", "set_dm_reply"} | SCHEDULE_ACTIONS
 
 
 def whatsapp_id(raw, *, groups=True):
@@ -108,6 +113,23 @@ def window_aliases(windows, identities):
     return identities | {jid for jid, window in windows.items() if window.get("contact", jid) in contacts}
 
 
+def schedule_targets(args):
+    scope = args.get("schedule_scope")
+    chats = args.get("chats", [args["chat"]] if args.get("chat") else None)
+    if scope is not None:
+        if scope not in ("dm", "group", "all") or chats is not None:
+            raise ValueError("Select either specific chats or one overall schedule scope.")
+        return ["dm", "group"] if scope == "all" else [scope]
+    if not isinstance(chats, list) or not chats:
+        raise ValueError("Select the chats for this schedule.")
+    return sorted({whatsapp_id(chat) for chat in chats})
+
+
+def without_schedule(rules, mode):
+    remaining = {key: value for key, value in rules.items() if key != mode}
+    return remaining if remaining.keys() & {"active", "pause"} else {}
+
+
 def unique_recipients(recipients, aliases):
     selected = {}
     for jid in recipients:
@@ -142,6 +164,9 @@ class Service:
         self.jobs = set()
         self.chatbot_jobs = {}
         self.active_plans = {}
+        self.schedule_changed = asyncio.Event()
+        self.schedule_startup_deadline = 0
+        self.scheduled_destinations = WeakValueDictionary()
         self.clients = set()
         self.account_changes = asyncio.Lock()
         self.removing = set()
@@ -151,6 +176,8 @@ class Service:
         self.db = self.ledger.db
         with self.db:
             self.db.execute("CREATE TABLE IF NOT EXISTS plans(id TEXT PRIMARY KEY, turn TEXT, plan TEXT, authorized INTEGER DEFAULT 0)")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS scheduled_operations(
+                id TEXT PRIMARY KEY, run_at INTEGER NOT NULL, state TEXT NOT NULL, error TEXT)""")
         self.bot = Chatbot(root / "chatbot.sqlite", llm, self.bot_transport, self.bot_settings,
                            self.is_active, managed_identities=self.identities, media_root=root / "bridge" / "media")
 
@@ -185,6 +212,7 @@ class Service:
         account = event.get("account")
         if event.get("event") == "connection":
             self.ready[account] = event
+            self.schedule_changed.set()
         elif event.get("event") == "qr" and account in self.qr_writer:
             writer = self.qr_writer[account]
             if not writer.is_closing() and event.get("terminal"):
@@ -363,6 +391,15 @@ class Service:
             raise ValueError("Verified owner request is required.")
         if action == "status":
             return await self.status()
+        if action == "local_time":
+            return get_local_time(args.get("timezone"))
+        if action == "scheduled_operations":
+            rows = self.db.execute("""SELECT scheduled_operations.id, run_at, state, error, plans.plan
+                FROM scheduled_operations JOIN plans USING (id) WHERE state='queued' ORDER BY run_at, id""")
+            return [{"operation_id": operation, "run_at": run_at, "state": state, "error": error,
+                     "action": json.loads(plan)["action"]} for operation, run_at, state, error, plan in rows]
+        if action == "cancel_scheduled":
+            return await self.cancel_scheduled(args.get("operation_id"))
         if action == "operation_status":
             return await self.operation_status(args.get("operation_id"))
         if action == "prepare":
@@ -385,6 +422,16 @@ class Service:
         updates = {}
         for account in accounts:
             settings = {**self.accounts[account], **normalized}
+            schedules = settings.get("reply_schedules", {})
+            if schedules and (normalized.get("group_mode") == "off" or normalized.get("dm_mode") == "off"):
+                remaining = {}
+                for target, rules in schedules.items():
+                    scope = "group" if target == "group" or target.endswith("@g.us") else "dm"
+                    if normalized.get(f"{scope}_mode") == "off":
+                        rules = without_schedule(rules, "active")
+                    if rules:
+                        remaining[target] = rules
+                settings["reply_schedules"] = remaining
             windows = settings.get("dm_reply_windows", {})
             if windows:
                 replaced = set()
@@ -431,10 +478,18 @@ class Service:
             return [{"policy": policy_patch(args.get("policy"))}]
         if action == "set_default":
             return [{}]
+        if action in SCHEDULE_ACTIONS:
+            mode = args.get("schedule_mode")
+            if mode not in ("active", "pause") and (action == "set_reply_schedule" or mode is not None):
+                raise ValueError("Select an active or pause schedule.")
+            job = {"schedule_targets": schedule_targets(args), "schedule_mode": mode}
+            if action == "set_reply_schedule":
+                job["window"] = make_schedule(args)
+            return [job]
         if action == "set_dm_reply":
             enabled = args.get("enabled")
             if type(enabled) is not bool:
-                raise ValueError("Enable or disable automatic DM replies with a boolean enabled value.")
+                raise ValueError("Enable or disable automatic replies with a boolean enabled value.")
             job = {"chat": targets[0], "enabled": enabled}
             if "start_after_seconds" in args or "duration_seconds" in args:
                 sent = args.get("_command_sent_at")
@@ -530,16 +585,35 @@ class Service:
                 raise ValueError("Select the account by label.")
             if scope != ["*"]:
                 scope = sorted({account_id(account) for account in scope})
-        targets = target_selection(action, args)
+        destination_scope = args.get("destination_scope")
+        if destination_scope is None:
+            targets = target_selection(action, args)
+        else:
+            if (action not in SEND or destination_scope not in ("groups", "all_chats")
+                    or args.keys() & {"chat", "chats"}):
+                raise ValueError("Select either specific chat destinations or one overall destination scope.")
+            targets = ["*"]
         jobs = self.operation_jobs(action, args, targets)
+        run_at = None
+        if args.keys() & {"run_at_local", "run_after_seconds"}:
+            if action not in MUTATIONS:
+                raise ValueError("Use an outbound WhatsApp action to schedule a send or group change.")
+            run_at = make_run_time(args)
         # Hash action-specific normalized inputs before resolving a wildcard or
         # default. Repeating a turn cannot rescope an already prepared send.
-        operation_id = hashlib.sha256(json.dumps([turn, action, scope, jobs], sort_keys=True).encode()).hexdigest()[:24]
+        signature = [turn, action, scope, jobs]
+        if run_at is not None:
+            signature.append(run_at)
+        if destination_scope is not None:
+            signature.append(destination_scope)
+        operation_id = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:24]
         _, _, saved = self.get_plan(operation_id, required=False)
         if saved:
             if saved.get("scope_changed"):
                 raise ValueError("An account from this operation was unlinked. Use a new request to send again.")
             return self.preview(operation_id, saved)
+        if run_at is not None and run_at < int(time.time()):
+            raise ValueError("The scheduled time has already passed.")
         accounts = self.targets({"accounts": scope})
         default_account = self.default_account()
         if "quote_id" in jobs[0] and (len(accounts) != 1 or scope == ["*"]):
@@ -552,9 +626,23 @@ class Service:
         if path := jobs[0].get("path"):
             digest = await asyncio.to_thread(file_digest, path)
             jobs = [{**job, "expected_sha256": digest} for job in jobs]
-        all_contacts = targets == ["*"]
+        all_contacts = targets == ["*"] and destination_scope != "groups"
         operations, contact_lists = {}, {}
         for account in accounts:
+            if action in SCHEDULE_ACTIONS:
+                operations[account] = [await self.resolve_schedule_targets(account, jobs[0], contact_lists)]
+                continue
+            groups = set()
+            if destination_scope is not None:
+                for group in await self.bridge.call("group_list", account):
+                    jid = group.get("id")
+                    if isinstance(jid, str) and JID.fullmatch(jid) and jid.endswith("@g.us"):
+                        groups.add(jid)
+            if destination_scope == "groups":
+                if not groups:
+                    raise ValueError("No WhatsApp groups are available for this account.")
+                operations[account] = [{**jobs[0], "chat": jid} for jid in sorted(groups)]
+                continue
             if not targets or not any(not target.endswith("@g.us") for target in targets):
                 operations[account] = jobs
                 continue
@@ -567,6 +655,8 @@ class Service:
                     raise
             contact_lists[account] = records
             recipients = self.synced_recipients(records) if all_contacts else targets
+            if groups:
+                recipients = sorted(set(recipients) | groups)
             if not recipients:
                 raise ValueError("No synced contacts are available for this account.")
             aliases = recipient_aliases(records)
@@ -601,6 +691,10 @@ class Service:
                 "all_contacts": all_contacts,
                 "saved_contacts_only": all_contacts,
                 "lookup": names}
+        if run_at is not None:
+            plan["run_at"] = run_at
+        if destination_scope is not None:
+            plan["destination_scope"] = destination_scope
         self.check_active()
         if any(self.accounts.get(account) is not pairing for account, pairing in pairings.items()):
             raise ValueError("An account was unlinked while preparing this operation.")
@@ -617,12 +711,36 @@ class Service:
             raise ValueError("An account from this operation was unlinked. Use a new request to send again.")
         return self.preview(operation_id, saved)
 
+    async def resolve_schedule_targets(self, account, job, contact_lists):
+        dm_targets = [target for target in job["schedule_targets"]
+                      if "@" in target and not target.endswith("@g.us")]
+        if not dm_targets:
+            return job
+        records = []
+        with contextlib.suppress(RuntimeError, OSError):
+            records = results_list(await self.bridge.call("contacts", account), "contacts")
+        contact_lists[account] = records
+        aliases = recipient_aliases(records)
+        schedules = self.accounts[account].get("reply_schedules", {})
+        identities_by_target = {}
+        for target in dm_targets:
+            identities = self.bot.dm_identities(account, target, aliases.get(target))
+            identities.update(lid for lid, phone in aliases.items() if phone in identities)
+            identities = window_aliases(schedules, self.bot.dm_identities(account, *identities))
+            directory_phones = {aliases[lid] for lid in identities if lid in aliases}
+            if conflicting_dm_contact(identities | directory_phones):
+                raise ValueError("This contact has conflicting phone and LID mappings.")
+            identities_by_target[target] = sorted(identities)
+        return {**job, "schedule_aliases": identities_by_target}
+
     async def target_names(self, operations, action, all_contacts, contact_lists):
         lookup = {}
         for account, jobs in operations.items():
             entries = []
             targets = {job[field] for job in jobs for field in ("chat", "source_chat") if job.get(field)}
             targets.update(jid for job in jobs for field in ("participants", "audience", "aliases") for jid in job.get(field, []))
+            if action in SCHEDULE_ACTIONS:
+                targets.update(chat for chat in jobs[0]["schedule_targets"] if "@" in chat)
             if all_contacts:
                 targets = {job["source_chat"] for job in jobs if "source_chat" in job}
             if action == "configure":
@@ -695,6 +813,10 @@ class Service:
                    "lookup": plan.get("lookup", {})}
         if plan.get("scope_changed"):
             preview.update(all_accounts=False, scope_changed=True)
+        if "run_at" in plan:
+            preview["run_at"] = plan["run_at"]
+        if "destination_scope" in plan:
+            preview["destination_scope"] = plan["destination_scope"]
         return preview
 
     async def reconcile(self, operation_id):
@@ -712,9 +834,68 @@ class Service:
         _, authorized, plan = self.get_plan(operation_id, required=False)
         if plan is None and not results:
             raise ValueError("WhatsApp operation ID was not found.")
-        return {"operation": self.preview(operation_id, plan) if plan else None, "authorized": authorized,
-                "running": operation_id in self.active_plans,
-                "results": results}
+        status = {"operation": self.preview(operation_id, plan) if plan else None, "authorized": authorized,
+                  "running": operation_id in self.active_plans, "results": results}
+        if schedule := self.schedule_status(operation_id):
+            status["schedule"] = schedule
+        return status
+
+    def schedule_status(self, operation_id):
+        row = self.db.execute("SELECT run_at, state, error FROM scheduled_operations WHERE id=?",
+                              (operation_id,)).fetchone()
+        if row:
+            run_at, state, error = row
+            return {"run_at": run_at, "state": state, "error": error}
+        return None
+
+    async def cancel_scheduled(self, operation_id):
+        if operation_id in self.active_plans:
+            raise ValueError("This scheduled action is already running.")
+        with self.db:
+            changed = self.db.execute("""UPDATE scheduled_operations SET state='cancelled'
+                WHERE id=? AND state='queued'""", (operation_id,)).rowcount
+        if not changed:
+            raise ValueError("This operation has no queued schedule to cancel.")
+        self.schedule_changed.set()
+        _, _, plan = self.get_plan(operation_id)
+        await self.release_scheduled_inputs(operation_id, plan["accounts"])
+        return await self.operation_status(operation_id)
+
+    async def stage_scheduled_inputs(self, operation_id, plan):
+        copies, staged_messages = {}, set()
+        accounts = {}
+        for account, jobs in plan["accounts"].items():
+            accounts[account] = []
+            for original in jobs:
+                self.check_active()
+                job = dict(original)
+                if path := job.get("path"):
+                    if path not in copies:
+                        copies[path] = await asyncio.to_thread(stage_attachment, self.root, operation_id,
+                                                                path, job["expected_sha256"])
+                    job["path"] = copies[path]
+                reference = None
+                if plan["action"] == "forward_message":
+                    reference = (account, job["source_chat"], job["source_id"])
+                elif job.get("quote_id"):
+                    reference = (account, job["chat"], job["quote_id"])
+                if reference:
+                    if reference not in staged_messages:
+                        await self.bridge.call("stage_message", account, {
+                            "schedule_id": operation_id, "chat": reference[1], "id": reference[2],
+                        })
+                        staged_messages.add(reference)
+                    job["schedule_id"] = operation_id
+                accounts[account].append(job)
+        return {**plan, "accounts": accounts}
+
+    async def release_scheduled_inputs(self, operation_id, accounts):
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(remove_scheduled_attachment, self.root, operation_id)
+        for account, jobs in accounts.items():
+            if any(job.get("source_id") or job.get("quote_id") for job in jobs):
+                with contextlib.suppress(OSError, RuntimeError):
+                    await self.bridge.call("release_scheduled_messages", account, {"schedule_id": operation_id})
 
     async def execute_operation(self, turn, operation_id, *, retry):
         self.check_active()
@@ -723,6 +904,9 @@ class Service:
             raise ValueError("An account from this operation was unlinked.")
         if (not retry and turn != prepared_turn) or (retry and not authorized):
             raise ValueError("This operation must be authorized in its owner turn.")
+        schedule = self.schedule_status(operation_id)
+        if retry and schedule and schedule["state"] in {"queued", "cancelled"}:
+            return await self.operation_status(operation_id)
         if operation_id in self.active_plans or (authorized and not retry):
             return await self.operation_status(operation_id)
         if plan["all_contacts"] and plan.get("saved_contacts_only") is not True:
@@ -730,6 +914,30 @@ class Service:
         action = plan["action"]
         if not plan["accounts"].keys() <= self.accounts.keys():
             raise ValueError("An account from this operation was unlinked.")
+        if self.removing.intersection(plan["accounts"]):
+            raise ValueError("An account from this operation is being repaired or removed.")
+        if "run_at" in plan and not retry:
+            pairings = {account: self.accounts[account] for account in plan["accounts"]}
+            self.active_plans[operation_id] = set(plan["accounts"])
+            try:
+                staged = await self.stage_scheduled_inputs(operation_id, plan)
+                self.check_active()
+                _, _, current = self.get_plan(operation_id)
+                if (current.get("scope_changed") or self.removing.intersection(pairings)
+                        or any(self.accounts.get(account) is not pairing for account, pairing in pairings.items())):
+                    raise ValueError("An account changed while securing the scheduled action.")
+                with self.db:
+                    self.db.execute("UPDATE plans SET plan=?, authorized=1 WHERE id=?",
+                                    (json.dumps(staged, ensure_ascii=False), operation_id))
+                    self.db.execute("INSERT INTO scheduled_operations VALUES (?, ?, 'queued', NULL)",
+                                    (operation_id, plan["run_at"]))
+            except (OSError, RuntimeError, ValueError):
+                await self.release_scheduled_inputs(operation_id, plan["accounts"])
+                raise
+            finally:
+                self.active_plans.pop(operation_id, None)
+            self.schedule_changed.set()
+            return await self.operation_status(operation_id)
         self.active_plans[operation_id] = set(plan["accounts"])
         try:
             if retry:
@@ -740,7 +948,8 @@ class Service:
             self.check_active()
             with self.db:
                 self.db.execute("UPDATE plans SET authorized=1 WHERE id=?", (operation_id,))
-            task = asyncio.create_task(self.run_plan(turn, operation_id, action, plan["accounts"]))
+            task = asyncio.create_task(self.run_plan(operation_id if schedule else turn, operation_id, action,
+                                                    plan["accounts"]))
         except BaseException:
             self.active_plans.pop(operation_id, None)
             raise
@@ -751,11 +960,11 @@ class Service:
         except TimeoutError:
             return await self.operation_status(operation_id)
 
-    async def run_plan(self, turn, operation_id, action, accounts):
+    async def run_plan(self, turn, operation_id, action, accounts, *, scheduled=False):
         try:
+            schedule = self.schedule_status(operation_id)
             for account, jobs in accounts.items():
                 for job in jobs:
-                    self.check_active()
                     payload = {key: value for key, value in job.items() if key != "_effect"}
                     effect = job.get("_effect")
                     if effect is not None:
@@ -763,13 +972,71 @@ class Service:
                         effect = {**payload, field: effect}
                     target = job_target(action, payload)
                     call = self.apply_setting if action in SETTINGS else self.bridge.call
-                    available = account not in self.removing and (action in SETTINGS or
-                                 self.ready.get(account, {}).get("status") == "connected")
-                    await self.ledger.run(action, account, payload, operation_id, call,
-                                          available=available, target=target, turn=turn, effect_payload=effect)
+                    lock = (self.scheduled_destinations.setdefault((account, target), asyncio.Lock())
+                            if schedule else contextlib.nullcontext())
+                    async with lock:
+                        self.check_active()
+                        available = account not in self.removing and (action in SETTINGS or
+                                     self.ready.get(account, {}).get("status") == "connected")
+                        await self.ledger.run(action, account, payload, operation_id, call,
+                                              available=available, target=target, turn=turn, effect_payload=effect,
+                                              retry_failures=not scheduled)
+            if scheduled:
+                with self.db:
+                    self.db.execute("UPDATE scheduled_operations SET state='dispatched' WHERE id=?", (operation_id,))
+            results = self.ledger.status(operation_id)
+            if schedule and results and all(receipt["state"] == "done" for receipt in results):
+                await self.release_scheduled_inputs(operation_id, accounts)
+            return {"operation_id": operation_id, "running": False, "results": results}
+        except (OSError, RuntimeError, ValueError) as error:
+            if not scheduled or not self.is_active():
+                raise
+            with self.db:
+                self.db.execute("UPDATE scheduled_operations SET state='failed', error=? WHERE id=?",
+                                (str(error), operation_id))
             return {"operation_id": operation_id, "running": False, "results": self.ledger.status(operation_id)}
         finally:
             self.active_plans.pop(operation_id, None)
+
+    async def dispatch_scheduled(self, now, *, wait=True):
+        tasks = []
+        rows = self.db.execute("""SELECT scheduled_operations.id, plans.plan
+            FROM scheduled_operations JOIN plans USING (id)
+            WHERE scheduled_operations.state='queued' AND run_at<=? AND plans.authorized=1
+            ORDER BY run_at, scheduled_operations.id""", (now,)).fetchall()
+        for operation_id, serialized in rows:
+            if not self.is_active() or operation_id in self.active_plans:
+                continue
+            plan = json.loads(serialized)
+            accounts = plan["accounts"]
+            if not accounts or not accounts.keys() <= self.accounts.keys():
+                with self.db:
+                    self.db.execute("UPDATE scheduled_operations SET state='cancelled', error=? WHERE id=?",
+                                    ("The scheduled accounts are no longer available.", operation_id))
+                continue
+            if self.removing.intersection(accounts):
+                continue
+            if now < self.schedule_startup_deadline and any(
+                    self.ready.get(account, {}).get("status") != "connected" for account in accounts):
+                continue
+            self.active_plans[operation_id] = set(accounts)
+            task = asyncio.create_task(self.run_plan(operation_id, operation_id, plan["action"], accounts, scheduled=True))
+            self.jobs.add(task)
+            task.add_done_callback(self.job_done)
+            tasks.append(task)
+        if tasks and wait:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def watch_schedules(self):
+        while self.is_active():
+            self.schedule_changed.clear()
+            await self.dispatch_scheduled(time.time(), wait=False)
+            if self.schedule_changed.is_set():
+                continue
+            next_run, = self.db.execute("SELECT MIN(run_at) FROM scheduled_operations WHERE state='queued'").fetchone()
+            delay = 30 if next_run is None else min(30, max(1, next_run - time.time()))
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.schedule_changed.wait(), delay)
 
     async def apply_setting(self, action, account, payload):
         self.check_active()
@@ -779,6 +1046,8 @@ class Service:
             setup = read_json(self.root / "setup.json")
             write_json(self.root / "setup.json", {**setup, "default_account": account})
             return {"default_account": account}
+        if action in SCHEDULE_ACTIONS:
+            return self.apply_schedule(account, payload)
         if action == "set_dm_reply":
             settings = self.accounts[account]
             enabled, chat = payload["enabled"], payload["chat"]
@@ -786,21 +1055,29 @@ class Service:
             current_windows = settings.get("dm_reply_windows", {})
             # Keep all saved aliases together even before this account receives its first DM.
             identities = window_aliases(current_windows, identities)
+            schedules = settings.get("reply_schedules", {})
+            identities = window_aliases(schedules, identities)
             if conflicting_dm_contact(identities):
                 raise BridgeError("This contact has conflicting phone and LID mappings.", "invalid")
             windows = {jid: rule for jid, rule in current_windows.items() if jid not in identities}
+            schedule_patch = {}
+            if schedules.keys() & identities:
+                remaining = {jid: without_schedule(rules, "active") if jid in identities else rules
+                             for jid, rules in schedules.items()}
+                schedule_patch["reply_schedules"] = {jid: rules for jid, rules in remaining.items() if rules}
             if "starts_at" in payload:
                 window = {"starts_at": payload["starts_at"], "ends_at": payload["ends_at"]}
                 if len(identities) > 1:
                     window["contact"] = next((jid for jid in sorted(identities) if jid.endswith("@s.whatsapp.net")), chat)
                 windows.update(dict.fromkeys(identities, window))
-                write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, "dm_reply_windows": windows}})
-                settings["dm_reply_windows"] = windows
+                patch = {**schedule_patch, "dm_reply_windows": windows}
+                write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, **patch}})
+                settings.update(patch)
                 return {"chat": chat, "enabled": True, "starts_at": window["starts_at"], "ends_at": window["ends_at"]}
             overrides = {whatsapp_id(target, groups=False): choice
                          for target, choice in settings.get("dm_contact_replies", {}).items()}
             overrides.update(dict.fromkeys(sorted(identities), enabled))
-            patch = {"dm_contact_replies": overrides}
+            patch = {**schedule_patch, "dm_contact_replies": overrides}
             if current_windows:
                 patch["dm_reply_windows"] = windows
             mode = settings.get("dm_mode", "off")
@@ -820,6 +1097,35 @@ class Service:
             return {"paused_until": None}
         pause = self.bot.extend_pause if action == "extend_pause" else self.bot.pause
         return {"paused_until": pause(account, chat, seconds)}
+
+    def apply_schedule(self, account, payload):
+        settings = self.accounts[account]
+        schedules = dict(settings.get("reply_schedules", {}))
+        mode, window = payload["schedule_mode"], payload.get("window")
+        for target in payload["schedule_targets"]:
+            aliases = payload.get("schedule_aliases", {}).get(target)
+            identities = window_aliases(schedules, self.bot.dm_identities(account, *aliases)) if aliases else {target}
+            if conflicting_dm_contact(identities):
+                raise BridgeError("This contact has conflicting phone and LID mappings.", "invalid")
+            canonical = next((jid for jid in identities if jid.endswith("@s.whatsapp.net")), target)
+            rules = {}
+            for identifier in sorted(identities - {canonical}):
+                rules.update(schedules.get(identifier, {}))
+            rules.update(schedules.get(canonical, {}))
+            if window is not None:
+                rules = {**rules, mode: window}
+                if aliases:
+                    rules["contact"] = canonical
+            else:
+                rules = without_schedule(rules, mode) if mode else {}
+            for identifier in identities:
+                if rules:
+                    schedules[identifier] = rules
+                else:
+                    schedules.pop(identifier, None)
+        write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, "reply_schedules": schedules}})
+        settings["reply_schedules"] = schedules
+        return {"schedule_targets": payload["schedule_targets"], "schedule_mode": mode, "window": window}
 
     def accept(self, reader, writer):
         if self.stop.is_set():
@@ -917,7 +1223,9 @@ class Service:
 
             background = [asyncio.create_task(self.watch()), asyncio.create_task(stop_on_transport_exit())]
             if reconnect:
+                self.schedule_startup_deadline = time.time() + 30
                 background += [asyncio.create_task(self.connect(account)) for account in self.accounts]
+            background.append(asyncio.create_task(self.watch_schedules()))
             if started is not None:
                 started.set_result(None)
             await self.stop.wait()

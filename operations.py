@@ -157,7 +157,7 @@ class OperationLedger:
         return None
 
     async def run(self, action, account, payload, operation_id, call, *, available=True, target=None,
-                  turn=None, effect_payload=None):
+                  turn=None, effect_payload=None, retry_failures=True):
         _check_id(operation_id)
         chat = payload.get("chat")
         # Keep existing hashes stable for records from the initial release.
@@ -177,7 +177,7 @@ class OperationLedger:
                 with self.db:
                     self.db.execute("UPDATE operations SET operation_id=?,action=?,target=? WHERE key=?",
                                     (operation_id, action, target, key))
-            if state not in RETRYABLE:
+            if state not in RETRYABLE or not retry_failures:
                 return self._known(key, state, recorded)
         elif target != chat:
             legacy_key = _digest([action, account, operation_id, chat])

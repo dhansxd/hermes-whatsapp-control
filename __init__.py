@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import shutil
 
-from .settings import PLUGIN, JID, control_configured, phone_number, read_json
+from .settings import PLUGIN, JID, SCHEDULE_ACTIONS, control_configured, phone_number, read_json
 from .owner_request import OwnerTurns
 
 
@@ -14,9 +14,10 @@ OWNER_ACTIONS = {
     "status", "configure", "set_default", "policy", "pause", "extend_pause", "resume", "pauses",
     "send_text", "send_media", "forward_message", "post_status", "recent_messages",
     "group_create", "group_members", "group_metadata", "group_list", "group_settings", "contacts",
-    "operation_status", "retry_operation", "set_dm_reply",
-}
-READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata", "group_list", "contacts", "operation_status"}
+    "operation_status", "retry_operation", "set_dm_reply", "local_time", "scheduled_operations", "cancel_scheduled",
+} | SCHEDULE_ACTIONS
+READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata", "group_list", "contacts",
+                "operation_status", "local_time", "scheduled_operations"}
 SCHEMA = {
     "name": "whatsapp_control",
     "description": (
@@ -30,6 +31,18 @@ SCHEMA = {
         "asks to enable or disable automatic replies for that contact. For a timed permission pass the "
         "requested start delay and/or duration in seconds. Tomorrow means 86400 seconds after the "
         "owner's message. "
+        "Use set_reply_schedule to make chatbot replies active only during a window, or to pause replies during "
+        "a window and resume their existing policy afterward. Pass schedule_mode active or pause, and either "
+        "chats with the selected group IDs or contact phones/LIDs, or schedule_scope for all groups, all DMs, or both. "
+        "For 'balas grup ini selama 2 jam' use schedule_mode active and duration_seconds 7200. "
+        "Use local_time to resolve the current date and time when needed. Use starts_at_local and ends_at_local for "
+        "one-time clock dates, or weekdays with start_time and end_time for weekly hours. "
+        "Use clear_reply_schedule on the same scope to remove a schedule. "
+        "To schedule a WhatsApp send, forward, Status, or group change, use that action with either "
+        "run_at_local for a local date/time or run_after_seconds for a delay from the owner's WhatsApp message. "
+        "For sends to all groups use destination_scope groups. For synced contacts and groups use all_chats. "
+        "A queued result means it will run at the scheduled time. Use scheduled_operations to list the queue "
+        "and cancel_scheduled with an operation_id to cancel a queued action. "
         "Use send_text for one manual reply. Use configure to set an overall policy. "
         "Use recent_messages to locate an original message for forwarding or a quoted text reply. "
         "For a quoted reply use send_text with quote_id and one account and chat containing the original. "
@@ -43,12 +56,29 @@ SCHEMA = {
             "accounts": {"type": "array", "items": {"type": "string"},
                          "description": "Omit when the owner did not choose a sender. Uses the effective default."},
             "chat": {"type": "string", "description": "WhatsApp chat ID, or phone number for a DM."},
-            "chats": {"type": "array", "items": {"type": "string"}, "description": "Explicit destinations, or ['*'] when the owner asks for all synced contacts."},
-            "enabled": {"type": "boolean", "description": "For set_dm_reply, enable or disable automatic DM replies for this contact."},
-            "start_after_seconds": {"type": "integer", "minimum": 0,
-                                    "description": "For set_dm_reply with enabled true. Delay from the owner's original message; defaults to zero."},
+            "chats": {"type": "array", "items": {"type": "string"},
+                      "description": "Selected chat IDs or contact phones. For sends, ['*'] means all synced contacts."},
+            "destination_scope": {"type": "string", "enum": ["groups", "all_chats"],
+                                  "description": "For outbound chat sends or forwards. Select all groups or all synced contacts and groups."},
+            "enabled": {"type": "boolean", "description": "For set_dm_reply, enable or disable automatic replies for the selected contact."},
+            "start_after_seconds": {"type": "integer",
+                                    "description": "Relative start from the owner's original message. Set_reply_schedule accepts past starts as negative seconds."},
             "duration_seconds": {"type": "integer", "minimum": 1,
-                                 "description": "For set_dm_reply with enabled true. Duration from the start; omit for no end."},
+                                 "description": "For set_dm_reply or set_reply_schedule. Duration from the start."},
+            "schedule_mode": {"type": "string", "enum": ["active", "pause"],
+                              "description": "Active means replies only during the interval. Pause suspends replies during the interval."},
+            "schedule_scope": {"type": "string", "enum": ["dm", "group", "all"],
+                               "description": "All DMs, all groups, or both. Omit to use the selected chats."},
+            "starts_at_local": {"type": "string", "description": "Start date and time in ISO format, e.g. 2026-12-04T19:13."},
+            "ends_at_local": {"type": "string", "description": "End date and time in ISO format, e.g. 2026-12-04T21:00."},
+            "weekdays": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 7},
+                         "description": "Weekly start days. Monday=1 and Sunday=7. For daily hours pass all seven."},
+            "start_time": {"type": "string", "description": "Weekly start time as HH:MM."},
+            "end_time": {"type": "string", "description": "Weekly end time as HH:MM. An earlier time ends the next day."},
+            "timezone": {"type": "string", "description": "IANA time zone if the owner specifies one. Otherwise use the Hermes or Mac time zone."},
+            "run_at_local": {"type": "string", "description": "One-time local date/time for an outbound action, e.g. 2026-12-05T08:30."},
+            "run_after_seconds": {"type": "integer", "minimum": 0,
+                                  "description": "Delay the outbound action by these seconds from the owner's original WhatsApp message."},
             "text": {"type": "string"},
             "type": {"type": "string", "enum": ["text", "image", "video", "audio", "voice", "document"],
                      "description": "For Status, use text, image, video, or voice. Voice uses a mono Ogg/Opus file."},
@@ -161,7 +191,7 @@ def register(ctx):
     from gateway.session_context import get_session_env
     from hermes_constants import get_hermes_home
 
-    from .runtime import active_install, request_worker, runtime_path
+    from .runtime import active_install, profile_timezone, request_worker, runtime_path
     from .cli import add_arguments, run
     from .chatbot import CHATBOT_LLM_TASK
 
@@ -256,16 +286,21 @@ def register(ctx):
             if not owner_turns.is_current(*turn_key):
                 raise ValueError("This tool requires the current authenticated owner turn.")
             args = {key: val for key, val in args.items() if key != "_command_sent_at"}
-            if action == "set_dm_reply" and args.keys() & {"start_after_seconds", "duration_seconds"}:
+            relative_reply = action in {"set_dm_reply", "set_reply_schedule"} and args.keys() & {"start_after_seconds", "duration_seconds"}
+            if relative_reply or "run_after_seconds" in args:
                 sent_at = owner_turns.sent_at(*turn_key)
                 if sent_at is None:
                     raise ValueError("The original WhatsApp message time is unavailable. Please send the timed request again.")
                 args["_command_sent_at"] = sent_at
+            elif action == "set_reply_schedule" and "ends_at_local" in args and "starts_at_local" not in args:
+                args["_command_sent_at"] = owner_turns.sent_at(*turn_key)
+            if (action in {"set_reply_schedule", "local_time"} or "run_at_local" in args) and "timezone" not in args:
+                args["timezone"] = profile_timezone()
 
             async def worker(verb, arguments):
                 return await request_worker(root, "owner", {"turn": host_turn, "action": verb, "args": arguments})
 
-            if action in READ_ACTIONS:
+            if action in READ_ACTIONS or action == "cancel_scheduled":
                 result = await worker(action, args)
             else:
                 if action in {"send_media", "post_status"} and args.get("path"):
@@ -284,7 +319,9 @@ def register(ctx):
                         or not active_install(entry, ctx.plugin_id)):
                     raise ValueError("The owner turn or plugin activation changed before execution.")
                 result = await worker("execute", {"operation_id": prepared["operation_id"], "retry": retry})
-                if prepared.get("all_contacts"):
+                if prepared.get("destination_scope"):
+                    result["destinations_per_account"] = prepared["counts"]
+                elif prepared.get("all_contacts"):
                     result["synced_contacts_per_account"] = prepared["counts"]
             return json.dumps(result, ensure_ascii=False)
         except (OSError, RuntimeError, ValueError) as error:

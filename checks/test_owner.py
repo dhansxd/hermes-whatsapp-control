@@ -38,6 +38,8 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
             ctx = MagicMock(profile_name="default", plugin_id="hermes-whatsapp-control")
             with patch.dict(sys.modules, modules), patch("whatsapp_control_test.runtime.request_worker", new_callable=AsyncMock) as rpc:
                 PLUGIN.register(ctx)
+                ctx.register_auxiliary_task.assert_called_once()
+                self.assertEqual(ctx.register_auxiliary_task.call_args.args, ("whatsapp_control_chatbot",))
                 configured = ctx.register_platform.call_args.kwargs["is_connected"]
                 hook = ctx.register_hook.call_args.args[1]
                 tool = ctx.register_tool.call_args.args[3]
@@ -165,6 +167,7 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                 register_middleware=lambda name, handler: registered.update(middleware=handler),
                 register_cli_command=lambda *args: None,
                 register_platform=lambda **kwargs: None,
+                register_auxiliary_task=lambda *args, **kwargs: None,
             )
             async def worker(root, verb, request):
                 if request["action"] == "prepare":
@@ -901,3 +904,4 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["earlier_owner_requests"], ["Tolong kirim brosur ke tim A"])
         self.assertEqual(payload["operation"], proposal)
         self.assertNotIn("tools", seen[0])
+        self.assertNotIn("task", seen[0])

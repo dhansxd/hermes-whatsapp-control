@@ -30,9 +30,12 @@ class FakeLlm:
         self.action = "reply"
         self.started = None
         self.finish = None
+        self.reject_image = False
 
     async def acomplete_structured(self, **kwargs):
         self.calls.append(kwargs)
+        if self.reject_image and len(kwargs["input"]) > 1:
+            raise ValueError("Synthetic text-only model")
         if self.started is not None:
             self.started.set()
             await self.finish.wait()
@@ -227,6 +230,7 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.input_text(1)["prior_turns"], [{"role": "assistant", "text": "Got it."}])
         self.assertEqual(self.input_text(2)["prior_turns"], [])
         self.assertEqual(self.model.calls[0]["system_prompt"], "Reply in Indonesian.")
+        self.assertEqual({call["task"] for call in self.model.calls}, {"whatsapp_control_chatbot"})
         self.assertNotIn("tools", self.model.calls[0])
         self.assertNotIn("messages", self.model.calls[0])
         self.bot.trim_history("shop", 0)
@@ -405,6 +409,14 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         await self.bot.handle_event(self.event("image", text="", media={"type": "image"}))
         self.assertEqual(self.model.calls[-1]["input"][1], {"type": "image", "data": _PNG, "mime_type": "image/png"})
         self.assertFalse(self.downloaded[-1].exists())
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_image_fallback_uses_the_same_chatbot_task(self):
+        self.settings["shop"]["image_enabled"] = True
+        self.model.reject_image = True
+        await self.bot.handle_event(self.event("image-fallback", media={"type": "image"}))
+        self.assertEqual([call["task"] for call in self.model.calls], ["whatsapp_control_chatbot"] * 2)
+        self.assertEqual([len(call["input"]) for call in self.model.calls], [2, 1])
         self.assertEqual(len(self.sent), 1)
 
     async def test_quoted_image_passes_current_question_or_reports_unavailable(self):

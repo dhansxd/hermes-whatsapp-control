@@ -48,6 +48,14 @@ In a separate integration run, the actual Baileys 7.0.0-rc14 protobuf encoder/de
 - [x] Make automatic guest replies text only. Verify the guest path has no owner tools, owner memory, or call path. The owner can still explicitly send files or publish Status. The offline suite covers old voice output settings.
 - [ ] With both clients linked to one test number, verify the stock gateway continues to honor its existing settings and remains usable after the Control companion is unlinked.
 
+### Chatbot model selection
+
+- [x] Register a plugin-owned auxiliary task and use it only for automatic replies, including attachment fallback and handoff classification.
+- [x] Verify Auto uses the active profile's main model. Verify a model and provider pinned to the chatbot task route independently, while the owner verifier continues using the main task-free route.
+- [x] Document the native Hermes model picker, config key, default behavior, and Hermes fallback policy.
+
+On 4 December 2026 WIB, the chatbot and registration checks failed against `fefc946` because there was no named task. The candidate passed 102 Python checks on macOS arm64 and Python 3.14.9, 11 Node checks on Node 22, and native plugin validation on Hermes 0.23.5. The same baseline passed its 101 existing Python checks and 11 Node checks. An isolated Hermes 0.23.5 profile loaded the real candidate plugin and sent four synthetic requests to two local fixture providers. Auto and reset both used the main model. The pinned chatbot used its own provider, model and credential, while a task-free owner call during the pin still used the main provider and model. The slot appeared in the model picker's task list. Guest traffic was simulated.
+
 ## 2. Pause on a manual WhatsApp DM reply
 
 **Inspect** `bridge.mjs`, `service.py`, and `chatbot.py`. Extend `checks/test_bridge.mjs` and `checks/test_chatbot.py`.

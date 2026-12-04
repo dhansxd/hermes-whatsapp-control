@@ -173,11 +173,18 @@ def register(ctx):
 
     from .runtime import active_install, request_worker, runtime_path
     from .cli import add_arguments, run
+    from .chatbot import CHATBOT_LLM_TASK
 
     entry = __file__
     root = runtime_path(get_hermes_home())
     install = Path(entry).stat()
     generation = (install.st_dev, install.st_ino)
+
+    ctx.register_auxiliary_task(
+        CHATBOT_LLM_TASK,
+        display_name="WhatsApp Control Chatbot",
+        description="Model for automatic WhatsApp Control replies. Auto follows the main Hermes model.",
+    )
 
     def adapter_factory(config):
         from .adapter import ControlAdapter

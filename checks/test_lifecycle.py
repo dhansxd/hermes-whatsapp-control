@@ -239,6 +239,7 @@ class GatewayLifecycleTest(unittest.IsolatedAsyncioTestCase):
             register_hook=lambda *args: None, register_middleware=lambda *args: None,
             register_tool=lambda *args, **kwargs: None, register_cli_command=lambda *args: None,
             register_platform=lambda **kwargs: platforms.update(kwargs),
+            register_auxiliary_task=lambda *args, **kwargs: None,
         )
 
         class Base:

@@ -12,6 +12,9 @@ import uuid
 from weakref import WeakValueDictionary
 
 
+CHATBOT_LLM_TASK = "whatsapp_control_chatbot"
+
+
 _REPLY_SCHEMA = {
     "type": "object",
     "properties": {
@@ -577,7 +580,7 @@ class Chatbot:
         options = dict(
             json_schema=_REPLY_SCHEMA, timeout=45, max_tokens=550,
             system_prompt=settings.get("instructions") or "You are a helpful WhatsApp chatbot.",
-            schema_name="whatsapp_chatbot_reply", purpose="whatsapp_control.chatbot",
+            schema_name="whatsapp_chatbot_reply", purpose="whatsapp_control.chatbot", task=CHATBOT_LLM_TASK,
         )
         try:
             result = await self._llm.acomplete_structured(instructions=instructions, input=input_blocks, **options)

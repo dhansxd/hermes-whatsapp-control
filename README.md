@@ -70,7 +70,22 @@ hermes whatsapp-control configure shop '{"dm_mode":"allowlist","dm_allowlist":["
 
 Use group IDs ending in `@g.us` for `group_allowlist`. `require_mention` defaults to `true` and accepts a boolean or a map of group IDs to booleans. `exclude_chats` adds chats or senders to skip. By default, the chatbot remembers the last 20 individual messages from its exchanges in the current account and chat. A guest message and its reply count as two. An explicit `history_limit` still takes precedence, up to 100, with `0` disabling history. `handoff_seconds: 0` disables handoff when a sender asks to speak to a human.
 
-If you want photos or voice notes to inform the text reply, use `image_enabled` with a compatible Hermes model or `voice_enabled` with a local `stt_command` that reads `{input_path}` and prints the transcript. See [the example policy](examples/chatbot-policy.json).
+If you want photos or voice notes to inform the text reply, use `image_enabled` with a compatible model or `voice_enabled` with a local `stt_command` that reads `{input_path}` and prints the transcript. See [the example policy](examples/chatbot-policy.json).
+
+### Chatbot model
+
+In the profile that runs Control, open `hermes model` → **Configure auxiliary models** → **WhatsApp Control Chatbot**. **Auto** follows the profile's main Hermes model. Choose a provider and model to give automatic replies in that profile a separate route. You can choose another model on the same router or use a different provider already configured in Hermes. Owner conversations and owner command verification continue on their existing model route. [Hermes Plugin LLM Access](https://hermes-agent.nousresearch.com/docs/developer-guide/plugin-llm-access#task-routed-auxiliary-calls)
+
+The picker saves the choice to the profile's `config.yaml`. For a named custom provider such as 9Router, use the registered provider name and the exact model ID or alias available on that router.
+
+```yaml
+auxiliary:
+  whatsapp_control_chatbot:
+    provider: "custom:9router"
+    model: "your-model-alias"
+```
+
+Use the picker's reset to **Auto** to follow the main model again. Hermes manages credentials and fallback routing. Under some provider failures, Hermes can fall back to the main model even when the chatbot task has a preferred provider. [Hermes auxiliary fallbacks](https://hermes-agent.nousresearch.com/docs/user-guide/features/fallback-providers#auxiliary-task-fallback)
 
 ## Stop, disable, and remove
 
@@ -95,7 +110,7 @@ Pairing creates WhatsApp credentials and Signal keys. Session state, account set
 
 For relative permissions, Control records the owner chat ID, message ID and send time in its profile data. Pending entries survive a gateway restart. When Hermes processes another observed owner message in that chat, Control drops the timing entry for the previously processed message. The timing records contain no message text.
 
-Hermes sends the current owner request and the relevant prepared action to its configured model provider to check the action. When chatbot replies are enabled, Hermes sends the chatbot instructions and eligible conversation input to that provider. Image input can include the original attachment. Configured transcription services may receive the incoming recordings. Use synthetic data when reporting failures.
+Hermes sends the current owner request and the relevant prepared action to its configured model provider to check the action. When chatbot replies are enabled, Hermes sends the chatbot instructions and eligible conversation input to the provider selected for the chatbot task. Image input can include the original attachment. Configured transcription services may receive the incoming recordings. Use synthetic data when reporting failures.
 
 ## Verification before release
 

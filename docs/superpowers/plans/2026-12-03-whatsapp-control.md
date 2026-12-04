@@ -35,6 +35,10 @@ The comparison starts at `6aeba80`. Its 88 Python and 11 Node checks pass. With 
 
 The acceptance checks cover a three-hour permission, a 24-hour delayed start with no end, and a 48-hour delay followed by a five-day window. They also cover a late incoming message, expiry during model generation, PN/LID contact aliases, manual takeover, account isolation and an explicit zero history limit. These checks use synthetic contacts and an isolated Control data directory.
 
+On 4 December 2026 WIB, candidate [`04b403e`](https://github.com/dhansxd/hermes-whatsapp-control/commit/04b403e7f940e3a23daa40198ee12c96160f622a) passed 100 Python tests on Python 3.12.15 and 3.14.9, 11 Node tests on Node 22.23.5, the pinned Hermes API check, and all 15 checks of the installed Hermes 0.23.5 plugin validator on macOS arm64. The same new suite exposes the missing timestamp, permission window and default history on `6aeba80`. Regression coverage includes a gateway re-registration with a pending owner command and an earlier command followed by 33 more messages. The prior Python 3.14 SQLite warning came from the test fixture for an older pause database; closing that connection cleared the warning.
+
+In a separate integration run, the actual Baileys 7.0.0-rc14 protobuf encoder/decoder, the stock Hermes 0.23.5 WhatsApp bridge helper and adapter, the registered Control tool, and the restarted Control worker handled the same synthetic DM on both revisions. Only the candidate retained the original interval, accepted fresh messages within it, stopped at the deadline and preserved the other account's policy. Model responses and network sends were simulated. Phone-to-phone delivery and the installed production plugin were outside this check.
+
 ## 1. Pin owner and chatbot routing
 
 **Inspect** `__init__.py`, `owner_request.py`, `settings.py`, `chatbot.py`, and `examples/chatbot-policy.json`. Verify with `checks/test_owner.py` and `checks/test_chatbot.py`.

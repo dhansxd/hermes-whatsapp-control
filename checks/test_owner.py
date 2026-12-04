@@ -18,7 +18,7 @@ PLUGIN = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = PLUGIN
 SPEC.loader.exec_module(PLUGIN)
 from whatsapp_control_test.service import Service, file_digest
-from whatsapp_control_test.owner_request import OwnerRequests, verify_request
+from whatsapp_control_test.owner_request import OwnerTurns
 from whatsapp_control_test.runtime import BridgeError
 from whatsapp_control_test.settings import write_json
 
@@ -149,7 +149,7 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("error", await dispatch("before-restart", duration_seconds=10800))
                 self.assertEqual(rpc.await_args_list[0].args[2]["args"]["_command_sent_at"], 1750000800)
 
-    async def test_only_the_current_host_turn_can_execute_an_authorized_plan(self):
+    async def test_owner_tool_executes_directly_from_the_current_host_turn(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             root = home / "plugin-data" / "hermes-whatsapp-control"
@@ -159,7 +159,7 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                        "USER_ID": OwnerTest.sender, "ACTOR_ID": OwnerTest.sender,
                        "PROFILE": "default", "MESSAGE_ID": "message-1"}
             registered = {}
-            llm = AsyncMock()
+            llm = SimpleNamespace(acomplete_structured=AsyncMock(side_effect=AssertionError("Unexpected owner reviewer")))
             ctx = SimpleNamespace(
                 profile_name="default", plugin_id="hermes-whatsapp-control", llm=llm,
                 register_tool=lambda name, toolset, schema, handler, **kw: registered.update(tool=handler),
@@ -169,11 +169,17 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                 register_platform=lambda **kwargs: None,
                 register_auxiliary_task=lambda *args, **kwargs: None,
             )
+            after_prepare = None
+            frozen_retry = None
+            prepared = {"operation_id": "frozen-op", "accounts": {"shop": []}}
+
             async def worker(root, verb, request):
                 if request["action"] == "prepare":
-                    return {"operation_id": "frozen-op", "action": "send_text", "accounts": {"shop": []}}
+                    if after_prepare:
+                        after_prepare()
+                    return prepared
                 if request["action"] == "operation_status":
-                    return {"operation": None, "results": []}
+                    return {"operation": frozen_retry, "results": []}
                 return {"operation_id": "frozen-op"}
 
             fake_rpc = AsyncMock(side_effect=worker)
@@ -185,26 +191,21 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                     patch("whatsapp_control_test.runtime.active_install", return_value=True):
                 PLUGIN.register(ctx)
                 hook, tool, middleware = (registered[key] for key in ("hook", "tool", "middleware"))
-                args = {"action": "send_text", "text": "Synthetic"}
 
                 async def dispatch(turn_id, task_id="task-1", action="send_text", **kwargs):
                     def next_call(payload):
                         return asyncio.create_task(tool(payload, task_id=task_id, **kwargs))
 
-                    return json.loads(await middleware("whatsapp_control", {**args, "action": action}, next_call,
-                                                       turn_id=turn_id))
+                    args = {"action": action, "text": "Synthetic"}
+                    return json.loads(await middleware("whatsapp_control", args, next_call, turn_id=turn_id))
 
-                def record(turn_id, text, message_id=None, *, history=(), **metadata):
+                def record(turn_id, text, message_id=None, **metadata):
                     row = {"role": "user", "content": text, **metadata}
                     if message_id is not None:
                         row["platform_message_id"] = message_id
-                    return hook(user_message=text, task_id="task-1", turn_id=turn_id, conversation_history=[
-                        *history, row,
-                    ])
+                    return hook(user_message=text, task_id="task-1", turn_id=turn_id, conversation_history=[row])
 
-                approval = SimpleNamespace(parsed={"decision": "execute", "field": "none"})
-                llm.acomplete_structured.return_value = approval
-                # The stock gateway can reuse the opener's DM context for internal queued events.
+                # Hermes can reuse the opening DM context for a queued internal event.
                 for turn, message_id, metadata in (
                     ("wake", "message-1", {"display_kind": "internal_notification"}),
                     ("context-only", None, {}),
@@ -216,113 +217,63 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("error", await dispatch(turn))
                         fake_rpc.assert_not_awaited()
 
-                early_context = record("turn-1", "Kirim pesan ini ke Toko", "message-1")
-                self.assertIn("complete", early_context["context"])
-                self.assertIn("confirmation", early_context["context"])
-                await dispatch("turn-1", "wrong-task")
-                await dispatch("unrecorded-turn")
-                await dispatch(None)
-                await dispatch("turn-1", turn_origin="plugin_fork:example")
-                await tool(args, task_id="task-1", turn_id="turn-1")
-                fake_rpc.assert_not_awaited()
+                self.assertIsNone(record("turn-1", "Lanjutkan pengaturan grup yang tadi", "message-1"))
+                for response in (
+                    await dispatch("turn-1", "wrong-task"),
+                    await dispatch("unrecorded-turn"),
+                    await dispatch(None),
+                    await dispatch("turn-1", turn_origin="plugin_fork:example"),
+                    json.loads(await tool({"action": "send_text"}, task_id="task-1", turn_id="turn-1")),
+                ):
+                    self.assertIn("error", response)
                 session["ACTOR_ID"] = "15550100199@s.whatsapp.net"
-                await dispatch("turn-1", action="contacts")
+                self.assertIn("error", await dispatch("turn-1", action="configure"))
                 fake_rpc.assert_not_awaited()
                 session["ACTOR_ID"] = OwnerTest.sender
-                for decision, field, code in (
-                        ("mismatch", "target", "operation_mismatch"),
-                        ("missing_detail", "audience", "missing_detail"),
-                        ("no_request", "none", "no_owner_action")):
-                    fake_rpc.reset_mock()
-                    llm.acomplete_structured.return_value = SimpleNamespace(
-                        parsed={"decision": decision, "field": field, "reason": "Ask for confirmation again"})
-                    result = await dispatch("turn-1")
-                    self.assertEqual(result["code"], code)
-                    self.assertEqual(result["field"], field)
-                    self.assertNotIn("Ask for confirmation again", result["error"])
-                    self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["prepare"])
-                fake_rpc.reset_mock()
-                llm.acomplete_structured.side_effect = TimeoutError("Synthetic provider error")
-                self.assertEqual((await dispatch("turn-1"))["code"], "review_unavailable")
-                self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["prepare"])
-                llm.acomplete_structured.side_effect = None
-                llm.acomplete_structured.return_value = approval
-                self.assertEqual(await dispatch("turn-1"), {"operation_id": "frozen-op"})
+
+                self.assertEqual(await dispatch("turn-1", action="configure"), {"operation_id": "frozen-op"})
+                self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["prepare", "execute"])
                 self.assertEqual(fake_rpc.await_args.args[2], {"turn": "turn-1", "action": "execute",
                                                               "args": {"operation_id": "frozen-op", "retry": False}})
 
-                async def record_queued_owner_request(**kwargs):
-                    record("turn-2", '"Kirim ulang"', "message-2")
-                    return approval
-
-                # A queued turn retains the previous transport message ID and task ID.
                 fake_rpc.reset_mock()
-                llm.acomplete_structured.side_effect = record_queued_owner_request
+                after_prepare = lambda: record("turn-2", "Lanjut", "message-2")
                 self.assertIn("changed before execution", (await dispatch("turn-1"))["error"])
                 self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["prepare"])
                 fake_rpc.reset_mock()
-                await dispatch("turn-1")
+                after_prepare = None
+                self.assertIn("error", await dispatch("turn-1"))
                 fake_rpc.assert_not_awaited()
-                llm.acomplete_structured.side_effect = None
-                self.assertEqual(await dispatch("turn-2"), {"operation_id": "frozen-op"})
-                self.assertEqual(fake_rpc.await_args.args[2]["turn"], "turn-2")
-                evidence = json.loads(llm.acomplete_structured.await_args.kwargs["input"][0]["text"])
-                self.assertEqual(evidence["current_owner_request"], '"Kirim ulang"')
                 self.assertEqual(await dispatch("turn-2", action="contacts"), {"operation_id": "frozen-op"})
-                self.assertEqual(fake_rpc.await_args.args[2]["turn"], "turn-2")
 
                 record("turn-3", "", "photo-3")
-                self.assertEqual(await dispatch("turn-3", action="contacts"), {"operation_id": "frozen-op"})
+                self.assertEqual(await dispatch("turn-3", action="post_status"), {"operation_id": "frozen-op"})
+
+                record("turn-4", "Lanjut", "message-4")
                 fake_rpc.reset_mock()
-                self.assertIn("error", await dispatch("turn-3"))
-                fake_rpc.assert_not_awaited()
-
-                async def record_internal_turn(**kwargs):
-                    record("later-internal", "Kirim ulang", display_kind="internal_notification")
-                    return approval
-
-                record("turn-4", "Kirim ulang", "message-4")
-                llm.acomplete_structured.side_effect = record_internal_turn
+                after_prepare = lambda: record("internal", "Queued event", display_kind="internal_notification")
                 self.assertIn("changed before execution", (await dispatch("turn-4"))["error"])
                 self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["prepare"])
+                after_prepare = None
 
                 record("turn-5", "Coba ulang operasi tadi", "message-5")
-                llm.reset_mock()
                 fake_rpc.reset_mock()
                 error = await dispatch("turn-5", action="retry_operation")
                 self.assertIn("Only receipt status can be checked", error["error"])
                 self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["operation_status"])
-                llm.acomplete_structured.assert_not_awaited()
+                frozen_retry = prepared
+                fake_rpc.reset_mock()
+                self.assertEqual(await dispatch("turn-5", action="retry_operation"), {"operation_id": "frozen-op"})
+                self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["operation_status", "execute"])
+                self.assertEqual(fake_rpc.await_args.args[2], {"turn": "turn-5", "action": "execute",
+                                                              "args": {"operation_id": "frozen-op", "retry": True}})
 
-                group = "12000000000@g.us"
-                policy = {"group_mode": "allowlist", "group_allowlist": [group],
-                          "require_mention": {group: False}}
-                prepared = {"operation_id": "group-change", "action": "configure",
-                            "accounts": {"shop": [{"policy": policy}]},
-                            "lookup": {"shop": {"targets": {group: "Grup Proyek"}}}}
-                fake_rpc.side_effect = None
-                fake_rpc.return_value = prepared
-                llm.acomplete_structured.side_effect = None
-                context = [{"role": "user", "content": "Cek Grup Proyek", "message_id": "persisted-owner-1"}]
-                context += [{"role": "user", "content": f"Pesan pemilik {i}", "message_id": f"owner-{i}"}
-                            for i in range(6)]
-                context += [
-                    {"role": "assistant", "content": "Grup yang lain", "message_id": "assistant"},
-                    {"role": "tool", "content": "Isi dari luar", "message_id": "tool"},
-                    {"role": "user", "content": "Konteks", "message_id": "internal", "display_kind": "internal_notification"},
-                    {"role": "user", "content": "Ringkasan", "message_id": "summary", "_compressed_summary": True},
-                ]
-                command = "Aktifkan balasan tanpa mention di grup itu saja"
-                record("group-turn", command, "group-request", history=context)
-                self.assertNotIn("error", await dispatch("group-turn", action="configure"))
-                evidence = json.loads(llm.acomplete_structured.await_args.kwargs["input"][0]["text"])
-                self.assertEqual(evidence["current_owner_request"], command)
-                self.assertEqual(evidence["earlier_owner_requests"], [row["content"] for row in context[:7]])
-                self.assertEqual(evidence["operation"], prepared)
-                record("new-session", command, "new-request")
-                await dispatch("new-session", action="configure")
-                evidence = json.loads(llm.acomplete_structured.await_args.kwargs["input"][0]["text"])
-                self.assertEqual(evidence["earlier_owner_requests"], [])
+                prepared.update(all_contacts=True, counts={"shop": 2})
+                record("bulk", "Kirim ke semua kontak", "message-6")
+                fake_rpc.reset_mock()
+                self.assertEqual((await dispatch("bulk"))["synced_contacts_per_account"], {"shop": 2})
+                self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["prepare", "execute"])
+                llm.acomplete_structured.assert_not_awaited()
 
 
 class OwnerTest(unittest.TestCase):
@@ -880,28 +831,12 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
             await service.owner("retry", "execute", {**ref, "retry": True})
             self.assertEqual((await service.owner("lookup", "pauses", {}))["shop"][chat], first + 60)
 
-    async def test_verified_hook_text_and_exact_prepared_targets(self):
-        origin = OwnerRequests()
-        origin.record("profile/chat", "task-1", "turn-1", "Tolong kirim brosur ke tim A", authenticated=True)
-        history = [{"role": "user", "content": "Tolong kirim brosur ke tim A", "message_id": "owner-1"}]
-        origin.record("profile/chat", "task-1", "turn-2", "Pakai nomor toko ya", authenticated=True, history=history)
-        origin.record("profile/chat", "task-1", "turn-1", "Do not reinstate an older request", authenticated=True)
-        self.assertEqual(origin.get("profile/chat", "fake-task", "turn-2"), (None, []))
-        self.assertEqual(origin.get("other-profile/chat", "task-1", "turn-2"), (None, []))
-        self.assertEqual(origin.get("profile/chat", "task-1", "turn-1"), (None, []))
-        current, previous = origin.get("profile/chat", "task-1", "turn-2")
-        seen = []
-
-        async def complete(**kwargs):
-            seen.append(kwargs)
-            return SimpleNamespace(parsed={"decision": "mismatch", "field": "target"})
-
-        proposal = {"action": "send_media", "accounts": {"shop": [{"chat": "15550100199@s.whatsapp.net"}]}}
-        outcome = await verify_request(SimpleNamespace(acomplete_structured=complete), current, previous, proposal)
-        self.assertEqual((outcome["code"], outcome["field"]), ("operation_mismatch", "target"))
-        payload = json.loads(seen[0]["input"][0]["text"])
-        self.assertEqual(payload["current_owner_request"], "Pakai nomor toko ya")
-        self.assertEqual(payload["earlier_owner_requests"], ["Tolong kirim brosur ke tim A"])
-        self.assertEqual(payload["operation"], proposal)
-        self.assertNotIn("tools", seen[0])
-        self.assertNotIn("task", seen[0])
+    async def test_old_owner_turn_cannot_be_reinstated(self):
+        turns = OwnerTurns()
+        turns.record("profile/chat", "task-1", "turn-1", authenticated=True)
+        turns.record("profile/chat", "task-1", "turn-2", authenticated=True)
+        turns.record("profile/chat", "task-1", "turn-1", authenticated=True)
+        self.assertTrue(turns.is_current("profile/chat", "task-1", "turn-2"))
+        self.assertFalse(turns.is_current("profile/chat", "fake-task", "turn-2"))
+        self.assertFalse(turns.is_current("other-profile/chat", "task-1", "turn-2"))
+        self.assertFalse(turns.is_current("profile/chat", "task-1", "turn-1"))

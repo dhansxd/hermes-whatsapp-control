@@ -6,7 +6,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -188,23 +188,15 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.service.accounts["shop"]["dm_reply_windows"][self.b],
                              {"starts_at": start, "ends_at": end})
 
-    async def test_current_owner_request_can_enable_only_the_selected_contact_from_off(self):
+    async def test_owner_can_enable_only_the_selected_contact_without_an_llm_review(self):
         shop = self.service.accounts["shop"]
         shop.update(dm_mode="off", dm_allowlist=[self.b], instructions="Existing instructions.")
         registered, operations = {}, []
-        authorized = False
-
-        async def authorize(**kwargs):
-            evidence = json.loads(kwargs["input"][0]["text"])
-            operations.append(evidence)
-            decision = {"decision": "execute", "field": "none"} if authorized else {
-                "decision": "mismatch", "field": "target",
-            }
-            return SimpleNamespace(parsed=decision)
+        review = AsyncMock(side_effect=AssertionError("Owner commands must execute without an LLM review"))
 
         context = SimpleNamespace(
             profile_name="default", plugin_id="hermes-whatsapp-control",
-            llm=SimpleNamespace(acomplete_structured=authorize),
+            llm=SimpleNamespace(acomplete_structured=review),
             register_tool=lambda name, toolset, schema, handler, **kw: registered.update(schema=schema, tool=handler),
             register_hook=lambda name, handler: registered.update(hook=handler),
             register_middleware=lambda name, handler: registered.update(middleware=handler),
@@ -216,14 +208,17 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
                    "USER_ID": self.owner, "ACTOR_ID": self.owner, "MESSAGE_ID": "message"}
 
         async def rpc(root, action, request):
-            return await self.service.owner(request["turn"], request["action"], request["args"])
+            result = await self.service.owner(request["turn"], request["action"], request["args"])
+            if request["action"] == "prepare":
+                operations.append(result)
+            return result
 
-        async def dispatch():
+        async def dispatch(turn_id="turn"):
             def call(args):
                 return asyncio.create_task(registered["tool"](args, task_id="task"))
             return json.loads(await registered["middleware"](
                 "whatsapp_control", {"action": "set_dm_reply", "chat": self.a_lid, "enabled": True}, call,
-                turn_id="turn",
+                turn_id=turn_id,
             ))
 
         modules = {
@@ -235,7 +230,7 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
                 patch("wa_contact_access_test.runtime.active_install", return_value=True):
             PLUGIN.register(context)
             result = await dispatch()
-            self.assertIn("No authenticated owner request", result["error"])
+            self.assertIn("authenticated owner", result["error"])
             request = "Aktifkan balasan otomatis WhatsApp untuk A"
             registered["hook"](user_message=request, task_id="task", turn_id="turn", conversation_history=[
                 {"role": "user", "content": request, "platform_message_id": "message"},
@@ -243,19 +238,19 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
             session["ACTOR_ID"] = self.b
             self.assertIn("verified WhatsApp owner DM", (await dispatch())["error"])
             session["ACTOR_ID"] = self.owner
-            rejected = await dispatch()
-            self.assertIn("error", rejected)
-            self.assertEqual((rejected["code"], rejected["field"]), ("operation_mismatch", "target"))
+            session.update(CHAT_ID=self.b, USER_ID=self.b, ACTOR_ID=self.b)
+            self.assertIn("verified WhatsApp owner DM", (await dispatch())["error"])
+            session.update(CHAT_ID=self.owner, USER_ID=self.owner, ACTOR_ID=self.owner)
+            self.assertIn("authenticated owner", (await dispatch("unrecorded"))["error"])
             self.assertEqual(shop["dm_mode"], "off")
-            authorized = True
+            self.assertEqual(operations, [])
             result = await dispatch()
+            self.assertNotIn("error", result, result)
             self.assertEqual(result["results"][0]["state"], "done")
             self.assertIn("set_dm_reply", registered["schema"]["parameters"]["properties"]["action"]["enum"])
 
-        self.assertEqual(len(operations), 2)
-        evidence = operations[-1]
-        self.assertEqual(evidence["current_owner_request"], request)
-        operation = evidence["operation"]
+        review.assert_not_awaited()
+        operation, = operations
         self.assertTrue(operation["uses_default"])
         self.assertEqual(set(operation["accounts"]), {"shop"})
         self.assertEqual(operation["lookup"]["shop"]["targets"][self.a_lid], "A")

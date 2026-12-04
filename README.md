@@ -32,7 +32,7 @@ To give natural-language commands from an existing Hermes WhatsApp DM, run `herm
 
 Use `hermes whatsapp-control status` to check the worker. A running Hermes gateway can host Control under its own adapter, `whatsapp_control`. For standalone use, run `hermes whatsapp-control serve` in a terminal while the Control worker is stopped. This starts only Control. When you use the native plugin manager, follow Hermes's reload instructions for the installed version.
 
-Send commands from the configured owner DM. For example, “Post a text Status from shop and share it with these two contacts,” or “Make shop my default account and turn off its group replies.” The owner’s complete command authorizes execution in the same turn, including details already established in the conversation. If tool arguments differ from the request, Hermes can correct them in the same turn. A question is for a specific detail that remains unavailable after lookup. With one linked account, Control uses and shows it as the default automatically. After linking a second account, you can name the sender in a request or set a default. A request to send to all contacts uses the contacts synced for the selected accounts and shows the size of that selection. Group changes follow the account's WhatsApp admin permissions. Open a new Hermes conversation if the tool list has not refreshed.
+Send commands from the configured owner DM. For example, “Post a text Status from shop and share it with these two contacts,” or “Make shop my default account and turn off its group replies.” Hermes interprets the conversation. Control executes the tool call from the authenticated owner turn and returns the result directly. With one linked account, Control uses and shows it as the default automatically. After linking a second account, you can name the sender in a request or set a default. A request to send to all contacts uses the contacts synced for the selected accounts and reports the size of that selection in the result. Group changes follow the account's WhatsApp admin permissions. Open a new Hermes conversation if the tool list has not refreshed.
 
 Voice Status takes a selected local mono Ogg/Opus file and an audience. “All contacts” and group sends use explicit recipients resolved in the selected account. WhatsApp's native saved broadcast lists are outside that workflow. [Baileys Status support](https://github.com/WhiskeySockets/Baileys/blob/v7.0.0-rc14/README.md#broadcast-lists--stories)
 
@@ -74,7 +74,7 @@ If you want photos or voice notes to inform the text reply, use `image_enabled` 
 
 ### Chatbot model
 
-In the profile that runs Control, open `hermes model` → **Configure auxiliary models** → **WhatsApp Control Chatbot**. **Auto** follows the profile's main Hermes model. Choose a provider and model to give automatic replies in that profile a separate route. You can choose another model on the same router or use a different provider already configured in Hermes. Owner conversations and owner command verification continue on their existing model route. [Hermes Plugin LLM Access](https://hermes-agent.nousresearch.com/docs/developer-guide/plugin-llm-access#task-routed-auxiliary-calls)
+In the profile that runs Control, open `hermes model` → **Configure auxiliary models** → **WhatsApp Control Chatbot**. **Auto** follows the profile's main Hermes model. Choose a provider and model to give automatic replies in that profile a separate route. You can choose another model on the same router or use a different provider already configured in Hermes. Owner conversations use the model selected by Hermes for that conversation. [Hermes Plugin LLM Access](https://hermes-agent.nousresearch.com/docs/developer-guide/plugin-llm-access#task-routed-auxiliary-calls)
 
 The picker saves the choice to the profile's `config.yaml`. For a named custom provider such as 9Router, use the registered provider name and the exact model ID or alias available on that router.
 
@@ -110,7 +110,7 @@ Pairing creates WhatsApp credentials and Signal keys. Session state, account set
 
 For relative permissions, Control records the owner chat ID, message ID and send time in its profile data. Pending entries survive a gateway restart. When Hermes processes another observed owner message in that chat, Control drops the timing entry for the previously processed message. The timing records contain no message text.
 
-Hermes sends the current owner request and the relevant prepared action to its configured model provider to check the action. When chatbot replies are enabled, Hermes sends the chatbot instructions and eligible conversation input to the provider selected for the chatbot task. Image input can include the original attachment. Configured transcription services may receive the incoming recordings. Use synthetic data when reporting failures.
+Owner messages follow the normal Hermes conversation and model settings. When chatbot replies are enabled, Hermes sends the chatbot instructions and eligible conversation input to the provider selected for the chatbot task. Image input can include the original attachment. Configured transcription services may receive the incoming recordings. Use synthetic data when reporting failures.
 
 ## Verification before release
 

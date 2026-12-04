@@ -75,6 +75,23 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["results"][0]["state"], "done")
         return result
 
+    async def test_mention_only_group_policy_resolves_group_names(self):
+        other_group = "103@g.us"
+        settings = self.service.accounts["shop"]
+        settings.update(group_mode="allowlist", group_allowlist=[self.group])
+
+        async def groups(action, account):
+            self.assertEqual((action, account), ("group_list", "shop"))
+            return [{"id": group, "subject": "Grup Proyek"} for group in (self.group, other_group)]
+
+        self.service.bridge.call = groups
+        policy = {"require_mention": {self.group: False}}
+        proposed = await self.service.prepare_operation("owner-turn", {"action": "configure", "policy": policy})
+        self.assertEqual(proposed["accounts"], {"shop": [{"policy": policy}]})
+        self.assertEqual(proposed["lookup"], {"shop": {
+            "targets": {self.group: "Grup Proyek"}, "ambiguous_names": {self.group: [other_group]},
+        }})
+
     async def test_legacy_dm_modes_owner_exclusion_and_group_mentions(self):
         settings = self.service.accounts["shop"]
         await self.message("guest-off", self.a)
@@ -180,7 +197,10 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         async def authorize(**kwargs):
             evidence = json.loads(kwargs["input"][0]["text"])
             operations.append(evidence)
-            return SimpleNamespace(parsed={"allow": authorized, "reason": "Fixture authorization"})
+            decision = {"decision": "execute", "field": "none"} if authorized else {
+                "decision": "mismatch", "field": "target",
+            }
+            return SimpleNamespace(parsed=decision)
 
         context = SimpleNamespace(
             profile_name="default", plugin_id="hermes-whatsapp-control",
@@ -222,7 +242,9 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
             session["ACTOR_ID"] = self.b
             self.assertIn("verified WhatsApp owner DM", (await dispatch())["error"])
             session["ACTOR_ID"] = self.owner
-            self.assertEqual((await dispatch())["error"], "Fixture authorization")
+            rejected = await dispatch()
+            self.assertIn("error", rejected)
+            self.assertEqual((rejected["code"], rejected["field"]), ("operation_mismatch", "target"))
             self.assertEqual(shop["dm_mode"], "off")
             authorized = True
             result = await dispatch()

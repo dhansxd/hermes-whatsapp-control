@@ -626,8 +626,12 @@ class Service:
             if all_contacts:
                 targets = {job["source_chat"] for job in jobs if "source_chat" in job}
             if action == "configure":
+                policy = jobs[0]["policy"]
                 fields = ("dm_allowlist", "dm_contact_replies", "group_allowlist", "exclude_chats")
-                targets.update(whatsapp_id(jid) for field in fields for jid in jobs[0]["policy"].get(field, []))
+                targets.update(whatsapp_id(jid) for field in fields for jid in policy.get(field, []))
+                mention = policy.get("require_mention")
+                if isinstance(mention, dict):
+                    targets.update(mention)
             if any(not target.endswith("@g.us") for target in targets):
                 with contextlib.suppress(RuntimeError, OSError):
                     contacts = contact_lists.get(account)

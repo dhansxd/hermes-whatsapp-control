@@ -18,6 +18,12 @@ OWNER_ACTIONS = {
     "operation_status", "retry_operation", "set_dm_reply",
 }
 READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata", "group_list", "contacts", "operation_status"}
+OWNER_CONTROL_GUIDANCE = (
+    "For WhatsApp Control, a complete request from this owner is authorization to act in this turn. "
+    "Use this conversation and Control lookups to resolve details. Do not ask for confirmation again. "
+    "Correct mismatched tool arguments in this turn. Ask only for a specific detail that remains missing. "
+    "Report technical failures and unknown receipts as such."
+)
 
 SCHEMA = {
     "name": "whatsapp_control",
@@ -37,7 +43,8 @@ SCHEMA = {
         "For a quoted reply use send_text with quote_id and one account and chat containing the original. "
         "For an existing operation use "
         "operation_status with its returned operation_id, or retry_operation if the owner wants to retry. "
-        "If authorization reports unclear details, ask the owner to clarify."
+        "On operation_mismatch, correct the arguments in this turn. On missing_detail, use conversation or "
+        "lookups first and ask only for the reported field if still unknown. Report review_unavailable as a failure."
     ),
     "parameters": {
         "type": "object",
@@ -229,6 +236,8 @@ def register(ctx):
                          and row.get("display_kind") is None)
         requests.record((str(root), chat), task_id, turn_id, user_message, authenticated=authenticated,
                         message_id=message_id, history=conversation_history[:-1] if authenticated else ())
+        if authenticated and active_install(entry, ctx.plugin_id):
+            return {"context": OWNER_CONTROL_GUIDANCE}
 
     def bind_tool_turn(tool_name, args, next_call, turn_id=None, **_):
         if tool_name != "whatsapp_control":
@@ -281,7 +290,8 @@ def register(ctx):
                         raise ValueError("All accounts from this operation were unlinked.")
                 else:
                     prepared = await worker("prepare", args)
-                await verify_request(ctx.llm, current, previous, prepared, retry=retry)
+                if issue := await verify_request(ctx.llm, current, previous, prepared, retry=retry):
+                    return json.dumps(issue)
                 if prepared.get("all_contacts") and not retry:
                     summary = ", ".join(f"{account}: {count}" for account, count in prepared["counts"].items())
                     await asyncio.to_thread(ctx.post_message, f"WhatsApp · {prepared['action']} · synced contacts ({summary})")

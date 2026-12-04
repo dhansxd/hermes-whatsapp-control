@@ -72,7 +72,8 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                 "hermes_constants": SimpleNamespace(get_hermes_home=lambda: home),
             }
             ctx = MagicMock(profile_name="default", plugin_id="hermes-whatsapp-control")
-            ctx.llm.acomplete_structured = AsyncMock(return_value=SimpleNamespace(parsed={"allow": True}))
+            ctx.llm.acomplete_structured = AsyncMock(return_value=SimpleNamespace(
+                parsed={"decision": "execute", "field": "none"}))
             rpc = AsyncMock(return_value={"operation_id": "frozen", "action": "set_dm_reply"})
             with patch.dict(sys.modules, modules), patch("whatsapp_control_test.runtime.request_worker", rpc), \
                     patch("whatsapp_control_test.runtime.active_install", return_value=True):
@@ -194,11 +195,12 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                     row = {"role": "user", "content": text, **metadata}
                     if message_id is not None:
                         row["platform_message_id"] = message_id
-                    hook(user_message=text, task_id="task-1", turn_id=turn_id, conversation_history=[
+                    return hook(user_message=text, task_id="task-1", turn_id=turn_id, conversation_history=[
                         *history, row,
                     ])
 
-                llm.acomplete_structured.return_value = SimpleNamespace(parsed={"allow": True, "reason": "Sesuai"})
+                approval = SimpleNamespace(parsed={"decision": "execute", "field": "none"})
+                llm.acomplete_structured.return_value = approval
                 # The stock gateway can reuse the opener's DM context for internal queued events.
                 for turn, message_id, metadata in (
                     ("wake", "message-1", {"display_kind": "internal_notification"}),
@@ -206,12 +208,14 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                     ("wrong-tail", "message-1", {"role": "assistant"}),
                 ):
                     with self.subTest(turn=turn):
-                        record(turn, "Kirim pesan ini ke Toko", message_id, **metadata)
+                        self.assertIsNone(record(turn, "Kirim pesan ini ke Toko", message_id, **metadata))
                         self.assertIn("error", await dispatch(turn, action="contacts"))
                         self.assertIn("error", await dispatch(turn))
                         fake_rpc.assert_not_awaited()
 
-                record("turn-1", "Kirim pesan ini ke Toko", "message-1")
+                early_context = record("turn-1", "Kirim pesan ini ke Toko", "message-1")
+                self.assertIn("complete", early_context["context"])
+                self.assertIn("confirmation", early_context["context"])
                 await dispatch("turn-1", "wrong-task")
                 await dispatch("unrecorded-turn")
                 await dispatch(None)
@@ -222,17 +226,31 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                 await dispatch("turn-1", action="contacts")
                 fake_rpc.assert_not_awaited()
                 session["ACTOR_ID"] = OwnerTest.sender
-                llm.acomplete_structured.return_value = SimpleNamespace(parsed={"allow": False, "reason": "Tujuan berbeda"})
-                self.assertEqual((await dispatch("turn-1"))["error"], "Tujuan berbeda")
-                self.assertEqual(fake_rpc.await_args.args[2]["action"], "prepare")
-                llm.acomplete_structured.return_value = SimpleNamespace(parsed={"allow": True, "reason": "Sesuai"})
+                for decision, field, code in (
+                        ("mismatch", "target", "operation_mismatch"),
+                        ("missing_detail", "audience", "missing_detail"),
+                        ("no_request", "none", "no_owner_action")):
+                    fake_rpc.reset_mock()
+                    llm.acomplete_structured.return_value = SimpleNamespace(
+                        parsed={"decision": decision, "field": field, "reason": "Ask for confirmation again"})
+                    result = await dispatch("turn-1")
+                    self.assertEqual(result["code"], code)
+                    self.assertEqual(result["field"], field)
+                    self.assertNotIn("Ask for confirmation again", result["error"])
+                    self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["prepare"])
+                fake_rpc.reset_mock()
+                llm.acomplete_structured.side_effect = TimeoutError("Synthetic provider error")
+                self.assertEqual((await dispatch("turn-1"))["code"], "review_unavailable")
+                self.assertEqual([call.args[2]["action"] for call in fake_rpc.await_args_list], ["prepare"])
+                llm.acomplete_structured.side_effect = None
+                llm.acomplete_structured.return_value = approval
                 self.assertEqual(await dispatch("turn-1"), {"operation_id": "frozen-op"})
                 self.assertEqual(fake_rpc.await_args.args[2], {"turn": "turn-1", "action": "execute",
                                                               "args": {"operation_id": "frozen-op", "retry": False}})
 
                 async def record_queued_owner_request(**kwargs):
                     record("turn-2", '"Kirim ulang"', "message-2")
-                    return SimpleNamespace(parsed={"allow": True})
+                    return approval
 
                 # A queued turn retains the previous transport message ID and task ID.
                 fake_rpc.reset_mock()
@@ -258,7 +276,7 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
 
                 async def record_internal_turn(**kwargs):
                     record("later-internal", "Kirim ulang", display_kind="internal_notification")
-                    return SimpleNamespace(parsed={"allow": True})
+                    return approval
 
                 record("turn-4", "Kirim ulang", "message-4")
                 llm.acomplete_structured.side_effect = record_internal_turn
@@ -873,11 +891,11 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
 
         async def complete(**kwargs):
             seen.append(kwargs)
-            return SimpleNamespace(parsed={"allow": False, "reason": "Tujuan berbeda"})
+            return SimpleNamespace(parsed={"decision": "mismatch", "field": "target"})
 
         proposal = {"action": "send_media", "accounts": {"shop": [{"chat": "15550100199@s.whatsapp.net"}]}}
-        with self.assertRaisesRegex(ValueError, "Tujuan berbeda"):
-            await verify_request(SimpleNamespace(acomplete_structured=complete), current, previous, proposal)
+        outcome = await verify_request(SimpleNamespace(acomplete_structured=complete), current, previous, proposal)
+        self.assertEqual((outcome["code"], outcome["field"]), ("operation_mismatch", "target"))
         payload = json.loads(seen[0]["input"][0]["text"])
         self.assertEqual(payload["current_owner_request"], "Pakai nomor toko ya")
         self.assertEqual(payload["earlier_owner_requests"], ["Tolong kirim brosur ke tim A"])

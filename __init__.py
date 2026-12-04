@@ -26,6 +26,8 @@ SCHEMA = {
         "If the owner omits the account, omit accounts and use the effective default. The only paired account "
         "is automatically the default. Ask for a sender only if there is no default and the action needs one. "
         "Look up paired accounts with status and WhatsApp IDs with contacts or group_list. "
+        "Status reports each account separately from the running service. Reconnecting means the saved "
+        "device is retrying automatically. Suggest a QR repair only for an unpaired account or logout code 401. "
         "Select '*' only when the owner requests all accounts. "
         "Use set_dm_reply with one contact's phone or LID in chat and enabled true or false when the owner "
         "asks to enable or disable automatic replies for that contact. For a timed permission pass the "

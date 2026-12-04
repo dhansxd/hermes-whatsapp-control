@@ -28,6 +28,10 @@ const other = '12000000001@g.us';
 const quoteChat = '15550100103@s.whatsapp.net';
 const quoteParticipant = '4065@lid';
 const quoteFixtures = process.env.WA_FIXTURE_TEXT_QUOTES;
+if (process.env.WA_FIXTURE_CONNECT_DEADLINE === '1') {
+  const timer = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, delay, ...args) => timer(callback, delay === 35_000 ? 50 : delay, ...args);
+}
 let sockets = 0;
 let stanzas = 0;
 let versionLookups = 0;
@@ -45,15 +49,30 @@ export default function makeSocket({auth, version}) {
   const ev = new EventEmitter();
   const ws = new EventEmitter();
   const index = ++sockets;
+  const reconnect = process.env.WA_FIXTURE_RECONNECT;
+  if ((reconnect === 'temporary-after-close' && index === 2)
+      || (reconnect === 'temporary-on-start' && index === 1)) {
+    throw Error('Temporary fixture socket construction failure');
+  }
   const user = auth.creds.me ?? {id: index === 2 ? second : first};
   const image = {url:'https://example.invalid/image', caption:'original photo'};
   const message = (remoteJid,id,content) => ({key:{remoteJid,id}, message:content, messageTimestamp:1});
   function end() { ev.emit('connection.update',{connection:'close'}); }
   setImmediate(() => {
+    if (index === 1 && reconnect === 'silent-on-start') return;
+    if (index === 1 && reconnect === 'pairing-required') {
+      ev.emit('connection.update', { qr: 'synthetic-new-pairing-required' });
+      return;
+    }
     if (!auth.creds.me) ev.emit('connection.update',{qr:'synthetic-test-token'});
     auth.creds.me = user;
     ev.emit('creds.update',{});
     ev.emit('connection.update',{connection:'open'});
+    const closeCode = reconnect === 'temporary-after-close' ? 408 : Number(reconnect);
+    if (index === 1 && Number.isFinite(closeCode)) {
+      setImmediate(() => ev.emit('connection.update', { connection: 'close',
+        lastDisconnect: { error: { output: { statusCode: closeCode } } } }));
+    }
     ev.emit('contacts.upsert', [
       { id: saved, name: 'Saved contact' },
       { id: savedLidOnly, lid: savedLidOnly, name: 'Saved LID-only contact' },
@@ -272,6 +291,105 @@ test('pairing uses the resolved WhatsApp web version and retains it after a look
     assert.equal(live.events.filter(({ event }) => event === 'qr').length, 2);
   } finally {
     await live.close();
+  }
+});
+
+async function waitForConnection(live, predicate) {
+  const deadline = Date.now() + 7000;
+  let connections = [];
+  while (Date.now() < deadline) {
+    connections = live.events.filter(({ event }) => event === 'connection');
+    if (predicate(connections)) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return connections;
+}
+
+for (const failure of ['temporary-after-close', '500']) {
+  test(`automatically reconnects a saved session after ${failure}`, { timeout: 10000 }, async (t) => {
+    const temp = await mkdtemp(path.join(tmpdir(), 'wa-saved-reconnect-'));
+    t.after(() => rm(temp, { recursive: true, force: true }));
+    const live = bridge(temp, { ...process.env, WA_FIXTURE_RECONNECT: failure });
+    try {
+      const paired = await live.request('pair');
+      assert.equal(paired.ok, true, paired.error);
+      const states = await waitForConnection(live,
+        (events) => events.filter(({ status }) => status === 'connected').length === 2);
+      const status = (await live.request('status')).result;
+      assert.equal(status.status, 'connected', JSON.stringify(states.map(({ status, code }) => [status, code])));
+      assert.deepEqual(status.identity, paired.result.identity);
+      assert.equal(live.events.filter(({ event }) => event === 'qr').length, 1);
+    } finally {
+      await live.close();
+    }
+  });
+}
+
+for (const deadline of [false, true]) {
+  const scenario = deadline ? 'past the connection request deadline' : 'after opening fails at startup';
+  test(`automatically reconnects a saved session ${scenario}`, { timeout: 10000 }, async (t) => {
+    const temp = await mkdtemp(path.join(tmpdir(), 'wa-startup-reconnect-'));
+    t.after(() => rm(temp, { recursive: true, force: true }));
+    const original = bridge(temp);
+    const paired = await original.request('pair');
+    await original.close();
+    assert.equal(paired.ok, true, paired.error);
+    const restarted = bridge(temp, { ...process.env,
+      WA_FIXTURE_RECONNECT: deadline ? 'silent-on-start' : 'temporary-on-start',
+      WA_FIXTURE_CONNECT_DEADLINE: deadline ? '1' : '0' });
+    try {
+      const connect = restarted.request('connect');
+      if (deadline) assert.equal((await connect).code, 'timeout');
+      const states = await waitForConnection(restarted,
+        (events) => events.some(({ status }) => status === 'connected'));
+      const status = (await restarted.request('status')).result;
+      assert.equal(status.status, 'connected', JSON.stringify(states.map(({ status, code }) => [status, code])));
+      assert.deepEqual(status.identity, paired.result.identity);
+      if (!deadline) assert.equal((await connect).ok, true);
+      assert.equal(restarted.events.filter(({ event }) => event === 'qr').length, 0);
+    } finally {
+      await restarted.close();
+    }
+  });
+}
+
+test('explicit logout stops reconnect and preserves saved credentials for repair', { timeout: 10000 }, async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-logged-out-reconnect-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const live = bridge(temp, { ...process.env, WA_FIXTURE_RECONNECT: '401' });
+  try {
+    const paired = await live.request('pair');
+    assert.equal(paired.ok, true, paired.error);
+    const states = await waitForConnection(live, (events) => events.some(({ code }) => code === 401));
+    const logout = states.find(({ code }) => code === 401);
+    assert.ok(logout, 'A logout connection update reached the client');
+    assert.notEqual(logout.status, 'reconnecting');
+    const status = (await live.request('status')).result;
+    assert.notEqual(status.status, 'connected');
+    assert.deepEqual(status.identity, paired.result.identity);
+    assert.equal(live.events.filter(({ event }) => event === 'qr').length, 1);
+  } finally {
+    await live.close();
+  }
+});
+
+test('an explicit QR challenge on a saved session reports that pairing is required', { timeout: 10000 }, async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-reconnect-requires-pairing-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const original = bridge(temp);
+  try {
+    assert.equal((await original.request('pair')).ok, true);
+  } finally {
+    await original.close();
+  }
+  const restarted = bridge(temp, { ...process.env, WA_FIXTURE_RECONNECT: 'pairing-required',
+    WA_FIXTURE_CONNECT_DEADLINE: '1' });
+  try {
+    assert.equal((await restarted.request('connect')).code, 'unpaired');
+    assert.equal(restarted.events.find(({ event }) => event === 'connection')?.status, 'unpaired');
+    assert.equal(restarted.events.filter(({ event }) => event === 'qr').length, 0);
+  } finally {
+    await restarted.close();
   }
 });
 

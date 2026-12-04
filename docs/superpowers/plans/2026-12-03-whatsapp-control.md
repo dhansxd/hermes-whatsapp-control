@@ -10,6 +10,12 @@
 
 **Product rules** [README project direction](../../../README.md#project-direction).
 
+## Recovery of a linked device
+
+On 4 December 2026 at 20.44 WIB, the owner tool reported the account offline while the worker was running. An ordinary Hermes gateway restart reconnected the same stored device without a QR. The original disconnect code was unavailable in `fdcd6b1`. Fixtures reproduced permanent disconnection after a socket creation error, generic Baileys code 500, and a startup deadline. The candidate retries from the saved session in the existing bridge loop, reports the connection code, and preserves the stop on explicit logout. A server QR challenge reports pairing required without starting a pairing flow.
+
+On macOS arm64 with Hermes Python 3.14.9 and Node 22.23.5, baseline `fdcd6b1` passed its existing 135 Python and 12 Node checks. The added recovery and status fixtures reproduced the reported gaps with simulated network events. The candidate passes 136 Python and 18 Node checks, plus Hermes plugin validation.
+
 ## WhatsApp scheduling
 
 The owner first asked to enable one group's replies for two hours. The subsequent scope includes selected or all groups and DMs, scheduled activation and pauses, and one-time outbound actions. Resolve local dates against the profile or host clock. Anchor relative requests to the original authenticated WhatsApp message. Use the existing owner tool and operation receipts.

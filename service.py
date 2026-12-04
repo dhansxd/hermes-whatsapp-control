@@ -5,6 +5,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import signal
@@ -29,6 +30,7 @@ SEND = {"send_text", "send_media", "forward_message"}
 MUTATIONS = SEND | {"post_status", "group_create", "group_members", "group_settings"}
 READS = {"group_metadata", "group_list", "contacts", "recent_messages", "pauses", "policy"}
 SETTINGS = {"configure", "set_default", "pause", "extend_pause", "resume", "set_dm_reply"} | SCHEDULE_ACTIONS
+logger = logging.getLogger(__name__)
 
 
 def whatsapp_id(raw, *, groups=True):
@@ -211,7 +213,12 @@ class Service:
     def on_event(self, event):
         account = event.get("account")
         if event.get("event") == "connection":
+            previous = self.ready.get(account, {})
+            status, code = event.get("status"), event.get("code")
             self.ready[account] = event
+            if (status, code) != (previous.get("status"), previous.get("code")):
+                logger.info("WhatsApp Control account %s is %s%s.", account, status,
+                            f" (code {code})" if code is not None else "")
             self.schedule_changed.set()
         elif event.get("event") == "qr" and account in self.qr_writer:
             writer = self.qr_writer[account]
@@ -246,6 +253,8 @@ class Service:
             current = self.ready.get(account, {})
             accounts[account] = {"status": current.get("status", "offline"),
                                  "identity": current.get("identity") or settings.get("_identity")}
+            if current.get("code") is not None:
+                accounts[account]["code"] = current["code"]
         return {"running": self.is_active(), "accounts": accounts,
                 "default_account": self.default_account()}
 
@@ -259,6 +268,10 @@ class Service:
             if account in self.accounts and result.get("identity"):
                 self.accounts[account]["_identity"] = result["identity"]
                 self.save_accounts()
+        except BridgeError as error:
+            status = "unpaired" if error.code == "unpaired" else "offline"
+            if account not in self.ready:
+                self.on_event({"event": "connection", "account": account, "status": status, "code": error.code})
         except (RuntimeError, OSError):
             self.ready.setdefault(account, {"status": "offline"})
 

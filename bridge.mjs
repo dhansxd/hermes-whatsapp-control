@@ -310,14 +310,41 @@ function settle(entry, error) {
   else pending.resolve(accountStatus(entry));
 }
 
-function closeEntry(entry, error) {
-  clearTimeout(entry.reconnect);
+function stopSocket(entry) {
+  clearTimeout(entry.socketDeadline);
   const socket = entry.socket;
   entry.socket = null;
   entry.authGeneration = null;
+  if (socket) void socket.end(undefined).catch(() => {});
+}
+
+function closeEntry(entry, error) {
+  clearTimeout(entry.reconnect);
   sockets.delete(entry.account);
   settle(entry, error);
-  if (socket) void socket.end(undefined).catch(() => {});
+  stopSocket(entry);
+}
+
+function retryConnection(entry, code) {
+  publishStatus(entry, 'reconnecting', code);
+  const attempt = entry.failures++;
+  const delay = code === DisconnectReason.restartRequired && attempt === 0
+    ? 0 : Math.min(30_000, 1_000 * 2 ** Math.min(attempt, 5));
+  entry.reconnect = setTimeout(() => startConnection(entry), delay);
+}
+
+function startConnection(entry) {
+  if (sockets.get(entry.account) !== entry) return;
+  void openSocket(entry).catch(() => {
+    if (sockets.get(entry.account) !== entry) return;
+    if (entry.pairing) {
+      publishStatus(entry, 'disconnected', 'connection_failed');
+      closeEntry(entry, connectionError('Could not open WhatsApp connection', 'connection_failed'));
+      return;
+    }
+    stopSocket(entry);
+    retryConnection(entry, 'connection_failed');
+  });
 }
 
 function rejectPairing(entry, socket, error) {
@@ -519,6 +546,13 @@ async function openSocket(entry) {
     getMessage: async () => undefined,
   });
   entry.socket = socket;
+  if (!entry.pairing) {
+    entry.socketDeadline = setTimeout(() => {
+      if (!boundSocket(entry, socket)) return;
+      stopSocket(entry);
+      retryConnection(entry, 'timeout');
+    }, 35_000);
+  }
   socket.ws.on('CB:iq', (frame) => {
     if (boundSocket(entry, socket) && !entry.stagedAuth) recordCreationReceipt(entry.account, frame);
   });
@@ -551,11 +585,17 @@ async function openSocket(entry) {
   });
   socket.ev.on('connection.update', ({ connection, qr, lastDisconnect }) => {
     if (!boundSocket(entry, socket)) return;
-    if (qr && entry.pairing) {
+    if (qr) {
+      if (!entry.pairing) {
+        publishStatus(entry, 'unpaired', 'pairing_required');
+        closeEntry(entry, connectionError('WhatsApp requires this device to pair again.', 'unpaired'));
+        return;
+      }
       publishStatus(entry, 'pairing');
       qrcode.generate(qr, { small: true }, (terminal) => output({ event: 'qr', account: entry.account, terminal }));
     }
     if (connection === 'open') {
+      clearTimeout(entry.socketDeadline);
       const connected = identity(socket.user ?? auth.creds.me);
       if (!connected?.id) {
         publishStatus(entry, 'disconnected', 'identity_unavailable');
@@ -592,14 +632,19 @@ async function openSocket(entry) {
       settle(entry);
     }
     if (connection !== 'close') return;
+    clearTimeout(entry.socketDeadline);
     entry.socket = null;
     entry.authGeneration = null;
     const code = lastDisconnect?.error?.output?.statusCode;
     if (entry.loggingOut) return;
+    // Baileys also uses badSession (500) for unclassified WebSocket and stream errors.
     if (code === DisconnectReason.loggedOut || code === DisconnectReason.connectionReplaced
-        || code === DisconnectReason.badSession || code === DisconnectReason.multideviceMismatch) {
+        || code === DisconnectReason.multideviceMismatch) {
       publishStatus(entry, 'disconnected', code);
-      closeEntry(entry, connectionError('WhatsApp session is unavailable. Check Linked Devices and pair again if needed.', 'session_unavailable'));
+      const message = code === DisconnectReason.loggedOut
+        ? 'WhatsApp logged out this linked device. Pair the account again.'
+        : 'WhatsApp stopped this connection. Check the reported connection code.';
+      closeEntry(entry, connectionError(message, 'session_unavailable'));
       return;
     }
     if (!entry.pairing && !auth.creds.me?.id) {
@@ -607,18 +652,7 @@ async function openSocket(entry) {
       closeEntry(entry, connectionError('Pair this account before connecting', 'unpaired'));
       return;
     }
-    publishStatus(entry, 'reconnecting', code);
-    const delay = code === DisconnectReason.restartRequired ? 0 : Math.min(30_000, 1_000 * 2 ** Math.min(entry.failures++, 5));
-    entry.reconnect = setTimeout(async () => {
-      if (sockets.get(entry.account) !== entry) return;
-      try {
-        await openSocket(entry);
-      } catch {
-        if (sockets.get(entry.account) !== entry) return;
-        publishStatus(entry, 'disconnected', 'connection_failed');
-        closeEntry(entry, connectionError('Could not reconnect to WhatsApp', 'connection_failed'));
-      }
-    }, delay);
+    retryConnection(entry, code);
   });
 }
 
@@ -637,14 +671,16 @@ async function connect(account, pairing = false, expectedIds = null, expectedPho
   const ready = new Promise((resolve, reject) => { entry.pending = { resolve, reject }; });
   entry.ready = ready;
   entry.deadline = setTimeout(() => {
-    publishStatus(entry, 'disconnected', 'timeout');
-    closeEntry(entry, connectionError('Timed out connecting to WhatsApp', 'timeout'));
-  }, pairing ? 120_000 : 35_000);
-  void openSocket(entry).catch(() => {
-    if (sockets.get(entry.account) === entry) {
-      closeEntry(entry, connectionError('Could not open WhatsApp connection', 'connection_failed'));
+    const error = connectionError('Timed out connecting to WhatsApp', 'timeout');
+    if (entry.pairing) {
+      publishStatus(entry, 'disconnected', 'timeout');
+      closeEntry(entry, error);
+    } else {
+      // Bound the caller's wait while the saved session continues recovering in the background.
+      settle(entry, error);
     }
-  });
+  }, pairing ? 120_000 : 35_000);
+  startConnection(entry);
   return ready;
 }
 

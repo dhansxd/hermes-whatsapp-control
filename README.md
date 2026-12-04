@@ -46,7 +46,7 @@ When one owner turn repeats a send to the same account and recipient, `duplicate
 
 While a send is unconfirmed, a later request with the same verified recipient and content points to the original operation. Unlinking one account removes its data from that operation. The operation ID still shows receipts for accounts that remain linked, and retries stay within those accounts and their originally selected recipients. If an older version already removed the plan, the surviving receipts can still be checked by operation ID.
 
-If a device session stops working and must be linked again, run `hermes whatsapp-control repair shop` and scan the new QR from the same WhatsApp account. The plugin validates the identity before replacing the pairing and keeps the label, chatbot settings, and history. Remove an obsolete companion from Linked Devices if it is still listed.
+While the gateway is running, temporary disconnects are retried using the existing linked device. `hermes whatsapp-control status` shows each account's connection state and any disconnect code. If WhatsApp logs out the device or requires pairing again, run `hermes whatsapp-control repair shop` and scan the QR from the same account. Repair keeps the label, chatbot settings, and history and verifies the identity before replacing the pairing.
 
 ## Chatbot behavior
 

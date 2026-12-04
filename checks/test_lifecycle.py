@@ -149,6 +149,19 @@ class LifecycleTest(unittest.TestCase):
             "running": False, "default_account": "shop", "accounts": {"shop": {"status": "offline"}},
         })
 
+    def test_live_status_reports_the_connection_code_and_clears_it_after_recovery(self):
+        self.root.mkdir()
+        write_json(self.root / "accounts.json", {"shop": {}})
+        worker = service.Service(self.root, None, lambda: True)
+        self.addCleanup(worker.ledger.close)
+        self.addCleanup(worker.bot.close)
+        event = {"event": "connection", "account": "shop"}
+        worker.on_event({**event, "status": "reconnecting", "code": 500})
+        account = asyncio.run(worker.status())["accounts"]["shop"]
+        self.assertEqual((account["status"], account.get("code")), ("reconnecting", 500))
+        worker.on_event({**event, "status": "connected", "code": None})
+        self.assertNotIn("code", asyncio.run(worker.status())["accounts"]["shop"])
+
     def test_setup_can_pair_in_one_terminal_without_a_running_gateway(self):
         self.run_pairing(["setup", "--owner", "15550100111", "--account", "shop"])
         self.assertEqual(read_json(self.root / "setup.json")["owner"], "15550100111")

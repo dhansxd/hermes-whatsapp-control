@@ -1,5 +1,6 @@
 import asyncio
 from base64 import b64decode
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -135,6 +136,88 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
                                                    mentions=mentions, text="@62822 Halo"))
         self.assertEqual([data["chat"] for _, _, data, _ in self.sent], ["101@g.us", "202@g.us"])
 
+    async def test_window_uses_send_and_delivery_time_for_one_contact(self):
+        self.settings["shop"].update(dm_mode="all", dm_reply_windows={
+            "62811@s.whatsapp.net": {"starts_at": 1010, "ends_at": 1020},
+        })
+        await self.bot.handle_event(self.event("too-soon"))
+        self.now = 1010
+        await self.bot.handle_event(self.event("late-delivery", timestamp=1009))
+        await self.bot.handle_event(self.event("missing-time", timestamp=None))
+        await self.bot.handle_event(self.event("first", sender_alt=None))
+        self.now = 1019
+        await self.bot.handle_event(self.event("last"))
+        self.now = 1020
+        await self.bot.handle_event(self.event("expired", timestamp=1019))
+        await self.bot.handle_event(self.event("other", chat="800@lid", sender="800@lid", sender_alt=None))
+        await self.bot.handle_event(self.event("different-account", account="personal"))
+        self.assertEqual([data["chat"] for _, _, data, _ in self.sent],
+                         ["99411@lid", "99411@lid", "800@lid", "99411@lid"])
+        self.assertEqual(len(self.model.calls), 4)
+
+    async def test_window_allows_only_its_contact_when_off_and_keeps_handoff(self):
+        self.settings["shop"] = {"dm_reply_windows": {
+            "62811@s.whatsapp.net": {"starts_at": 1000, "ends_at": None},
+        }}
+        await self.bot.handle_event(self.event("phone-and-lid"))
+        self.now += 86400
+        await self.bot.handle_event(self.event("lid-only", sender_alt=None))
+        await self.bot.handle_event(self.event("other", chat="800@lid", sender="800@lid", sender_alt=None))
+        self.bot.handle_manual_reply(self.event("manual", from_me=True, manual_outbound=True))
+        await self.bot.handle_event(self.event("paused"))
+        self.bot.resume("shop", "62811")
+        self.settings["shop"]["_owner_exclusions"] = ["62811"]
+        await self.bot.handle_event(self.event("protected", sender_alt=None))
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.model.calls), 2)
+
+    async def test_window_expiry_during_generation_discards_reply(self):
+        self.settings["shop"]["dm_reply_windows"] = {
+            "62811@s.whatsapp.net": {"starts_at": 990, "ends_at": 1001},
+        }
+        self.model.started, self.model.finish = asyncio.Event(), asyncio.Event()
+        pending = asyncio.create_task(self.bot.handle_event(self.event("during-model")))
+        await asyncio.wait_for(self.model.started.wait(), timeout=2)
+        self.now = 1001
+        self.model.finish.set()
+        await pending
+        self.assertFalse(self.sent)
+
+    async def test_lid_reassignment_cannot_transfer_a_contact_window(self):
+        for account, has_phone in (("shop", True), ("personal", False)):
+            with self.subTest(account=account):
+                phone, lid, new_phone = "62811@s.whatsapp.net", "99411@lid", "85711@s.whatsapp.net"
+                rule = {"starts_at": 1000, "ends_at": None}
+                windows = {lid: rule}
+                if has_phone:
+                    rule["contact"] = phone
+                    windows[phone] = rule
+                self.settings[account] = {"dm_reply_windows": windows}
+                before = len(self.sent)
+                await self.bot.handle_event(self.event("old-owner", account=account))
+                await self.bot.handle_event(self.event("new-owner", account=account, sender_alt=new_phone))
+                self.bot.close()
+                self.bot = self.create_bot()
+                await self.bot.handle_event(self.event("replayed-alias", account=account, sender_alt=None))
+                self.assertEqual(len(self.sent), before + 1)
+                replacement = {"starts_at": 1000, "ends_at": None, "contact": new_phone}
+                self.settings[account]["dm_reply_windows"] = {lid: replacement, new_phone: replacement}
+                await self.bot.handle_event(self.event("explicit-new-owner", account=account, sender_alt=None))
+                self.assertEqual(len(self.sent), before + 2)
+
+    async def test_default_memory_counts_twenty_messages_and_preserves_explicit_zero(self):
+        del self.settings["shop"]["history_limit"]
+        for index in range(12):
+            await self.bot.handle_event(self.event(str(index), text=str(index)))
+        self.assertEqual(self.input_text()["prior_turns"], [
+            entry for index in range(1, 11)
+            for entry in ({"role": "user", "text": str(index)}, {"role": "assistant", "text": "Got it."})
+        ])
+        self.settings["personal"]["history_limit"] = 0
+        await self.bot.handle_event(self.event("other-1", account="personal"))
+        await self.bot.handle_event(self.event("other-2", account="personal"))
+        self.assertEqual(self.input_text()["prior_turns"], [])
+
     async def test_completion_has_no_tools_and_uses_only_scoped_bounded_history(self):
         self.settings["shop"].update(history_limit=1, instructions="Reply in Indonesian.")
         await self.bot.handle_event(self.event("first", text="First DM"))
@@ -250,7 +333,7 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
     async def test_upgrade_keeps_existing_pause_and_records_resume(self):
         self.bot.close()
         path = self.directory / "chatbot.sqlite"
-        with sqlite3.connect(path) as legacy:
+        with closing(sqlite3.connect(path)) as legacy, legacy:
             legacy.execute("ALTER TABLE pauses DROP COLUMN changed_at")
             legacy.execute("ALTER TABLE pauses DROP COLUMN resumed_at")
             legacy.execute("INSERT INTO pauses VALUES (?, ?, ?, ?)",

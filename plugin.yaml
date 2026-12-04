@@ -10,6 +10,7 @@ description: >
 provides_tools:
   - whatsapp_control
 provides_hooks:
+  - pre_gateway_dispatch
   - pre_llm_call
 provides_middleware:
   - tool_execution

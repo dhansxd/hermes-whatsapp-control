@@ -59,6 +59,93 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(hook(turn_id="other-turn", user_message="hello"))
                 rpc.assert_not_awaited()
 
+    async def test_timed_permission_uses_only_the_original_owner_message_timestamp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            root = home / "plugin-data" / "hermes-whatsapp-control"
+            root.mkdir(parents=True)
+            write_json(root / "setup.json", {"owner": OwnerTest.owner})
+            session = {"PLATFORM": "whatsapp", "CHAT_TYPE": "dm", "CHAT_ID": OwnerTest.sender,
+                       "USER_ID": OwnerTest.sender, "ACTOR_ID": OwnerTest.sender, "MESSAGE_ID": "first"}
+            modules = {
+                "gateway.session_context": SimpleNamespace(get_session_env=lambda key: session.get(key.removeprefix("HERMES_SESSION_"), "")),
+                "hermes_constants": SimpleNamespace(get_hermes_home=lambda: home),
+            }
+            ctx = MagicMock(profile_name="default", plugin_id="hermes-whatsapp-control")
+            ctx.llm.acomplete_structured = AsyncMock(return_value=SimpleNamespace(parsed={"allow": True}))
+            rpc = AsyncMock(return_value={"operation_id": "frozen", "action": "set_dm_reply"})
+            with patch.dict(sys.modules, modules), patch("whatsapp_control_test.runtime.request_worker", rpc), \
+                    patch("whatsapp_control_test.runtime.active_install", return_value=True):
+                PLUGIN.register(ctx)
+                hooks = dict(call.args for call in ctx.register_hook.call_args_list)
+                self.assertIn("pre_gateway_dispatch", hooks)
+                tool = ctx.register_tool.call_args.args[3]
+                middleware = ctx.register_middleware.call_args.args[1]
+                text = "Mulai besok balas otomatis selama 3 jam"
+
+                def inbound(message_id, stamp, *, platform="whatsapp", chat=OwnerTest.sender, **raw_overrides):
+                    source = SimpleNamespace(platform=SimpleNamespace(value=platform), chat_type="dm",
+                                             chat_id=chat, user_id=chat)
+                    raw = {"messageId": message_id, "chatId": chat, "senderId": chat,
+                           "timestamp": stamp, **raw_overrides}
+                    event = SimpleNamespace(source=source, message_id=message_id, raw_message=raw)
+                    self.assertIsNone(hooks["pre_gateway_dispatch"](event=event))
+
+                def stage(message_id):
+                    hooks["pre_llm_call"](user_message=text, task_id="owner", turn_id=message_id,
+                                          conversation_history=[{"platform_message_id": message_id, "role": "user",
+                                                                 "content": text, "timestamp": 444}])
+
+                async def dispatch(turn, **fields):
+                    rpc.reset_mock()
+                    args = {"action": "set_dm_reply", "enabled": True, "chat": "15550100101",
+                            "_command_sent_at": 555, **fields}
+                    def next_call(payload):
+                        return asyncio.create_task(tool(payload, task_id="owner"))
+                    return json.loads(await middleware("whatsapp_control", args, next_call, turn_id=turn))
+
+                inbound("first", 1700000000)
+                inbound("queued", {"low": 1750000000, "high": 0, "unsigned": True})
+                for message_id, expected in [("first", 1700000000), ("queued", 1750000000)]:
+                    stage(message_id)
+                    self.assertNotIn("error", await dispatch(message_id, start_after_seconds=86400, duration_seconds=10800))
+                    prepared = rpc.await_args_list[0].args[2]
+                    self.assertEqual(prepared["action"], "prepare")
+                    self.assertEqual(prepared["args"]["_command_sent_at"], expected)
+
+                inbound("other-account", 1700000000, chat="15550100199@s.whatsapp.net")
+                inbound("other-platform", 1700000000, platform="telegram")
+                inbound("mismatched", 1700000000, messageId="other-id")
+                inbound("malformed", {"low": True, "high": 0, "unsigned": True})
+                for message_id in ("unobserved", "other-account", "other-platform", "mismatched", "malformed"):
+                    with self.subTest(message_id=message_id):
+                        stage(message_id)
+                        self.assertIn("error", await dispatch(message_id, duration_seconds=10800))
+                        rpc.assert_not_awaited()
+
+                stage("untimed")
+                self.assertNotIn("error", await dispatch("untimed"))
+                self.assertNotIn("_command_sent_at", rpc.await_args_list[0].args[2]["args"])
+
+                # A busy owner DM can enqueue another burst before the pending turn runs.
+                inbound("oldest-pending", 1750000500)
+                for offset in range(33):
+                    inbound(f"later-{offset}", 1750000600 + offset)
+                stage("oldest-pending")
+                self.assertNotIn("error", await dispatch("oldest-pending", duration_seconds=10800))
+                self.assertEqual(rpc.await_args_list[0].args[2]["args"]["_command_sent_at"], 1750000500)
+
+                # Hermes can admit a message, restart its gateway, then execute the queued turn.
+                inbound("before-restart", 1750000800)
+                ctx.reset_mock()
+                PLUGIN.register(ctx)
+                hooks = dict(call.args for call in ctx.register_hook.call_args_list)
+                tool = ctx.register_tool.call_args.args[3]
+                middleware = ctx.register_middleware.call_args.args[1]
+                stage("before-restart")
+                self.assertNotIn("error", await dispatch("before-restart", duration_seconds=10800))
+                self.assertEqual(rpc.await_args_list[0].args[2]["args"]["_command_sent_at"], 1750000800)
+
     async def test_only_the_current_host_turn_can_execute_an_authorized_plan(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

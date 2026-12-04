@@ -29,7 +29,10 @@ SCHEMA = {
         "Look up paired accounts with status and WhatsApp IDs with contacts or group_list. "
         "Select '*' only when the owner requests all accounts. "
         "Use set_dm_reply with one contact's phone or LID in chat and enabled true or false when the owner "
-        "asks to enable or disable automatic replies for that contact. Use configure to set an overall policy. "
+        "asks to enable or disable automatic replies for that contact. For a timed permission pass the "
+        "requested start delay and/or duration in seconds. Tomorrow means 86400 seconds after the "
+        "owner's message. Ask for a duration if the owner only says 'hari ini saja'. "
+        "Use send_text for one manual reply. Use configure to set an overall policy. "
         "Use recent_messages to locate an original message for forwarding or a quoted text reply. "
         "For a quoted reply use send_text with quote_id and one account and chat containing the original. "
         "For an existing operation use "
@@ -45,6 +48,10 @@ SCHEMA = {
             "chat": {"type": "string", "description": "WhatsApp chat ID, or phone number for a DM."},
             "chats": {"type": "array", "items": {"type": "string"}, "description": "Explicit destinations, or ['*'] when the owner asks for all synced contacts."},
             "enabled": {"type": "boolean", "description": "For set_dm_reply, enable or disable automatic DM replies for this contact."},
+            "start_after_seconds": {"type": "integer", "minimum": 0,
+                                    "description": "For set_dm_reply with enabled true. Delay from the owner's original message; defaults to zero."},
+            "duration_seconds": {"type": "integer", "minimum": 1,
+                                 "description": "For set_dm_reply with enabled true. Duration from the start; omit for no end."},
             "text": {"type": "string"},
             "type": {"type": "string", "enum": ["text", "image", "video", "audio", "voice", "document"],
                      "description": "For Status, use text, image, video, or voice. Voice uses a mono Ogg/Opus file."},
@@ -96,6 +103,12 @@ def owner_turn(setup_file, session_env, expected_profile):
     alternative = value("USER_ID_ALT")
     chat = value("CHAT_ID")
     if not actor or actor not in {sender, alternative}:
+        return False
+    return owner_dm(setup_file, chat, sender, alternative, actor)
+
+
+def owner_dm(setup_file, chat, sender, alternative, actor):
+    if not isinstance(chat, str):
         return False
     chat_number = phone_number(chat)
     if not chat_number and not (JID.fullmatch(chat) and chat.endswith("@lid")):
@@ -180,6 +193,26 @@ def register(ctx):
             return root, session_value(get_session_env, "CHAT_ID")
         return root, ""
 
+    def observe_whatsapp_time(event=None, **_):
+        source = getattr(event, "source", None)
+        platform = getattr(source, "platform", None)
+        if getattr(platform, "value", platform) != "whatsapp" or source.chat_type not in {"dm", "direct"}:
+            return
+        if getattr(source, "profile", None) not in {None, "", ctx.profile_name}:
+            return
+        raw = getattr(event, "raw_message", None)
+        message_id = getattr(event, "message_id", None)
+        if (not isinstance(raw, dict) or not isinstance(message_id, str) or not message_id
+                or raw.get("messageId") != message_id or raw.get("nativeType") == "pollUpdateMessage"):
+            return
+        chat = source.chat_id
+        sender = source.user_id
+        root = runtime_path(get_hermes_home())
+        if raw.get("chatId") == chat and raw.get("senderId") == sender and owner_dm(
+            root / "setup.json", chat, sender, getattr(source, "user_id_alt", None), sender
+        ):
+            requests.observe((str(root), chat), message_id, raw.get("timestamp"))
+
     def record_request(user_message=None, conversation_history=None, task_id=None, turn_id=None,
                        parent_session_id=None, **_):
         if parent_session_id:
@@ -194,7 +227,8 @@ def register(ctx):
         authenticated = (isinstance(message_id, str) and bool(message_id.strip())
                          and row.get("role") == "user" and isinstance(row.get("content"), (str, list))
                          and row.get("display_kind") is None)
-        requests.record((str(root), chat), task_id, turn_id, user_message, authenticated=authenticated)
+        requests.record((str(root), chat), task_id, turn_id, user_message, authenticated=authenticated,
+                        message_id=message_id)
 
     def bind_tool_turn(tool_name, args, next_call, turn_id=None, **_):
         if tool_name != "whatsapp_control":
@@ -220,6 +254,12 @@ def register(ctx):
             current, previous = requests.get(*request_key)
             if current is None:
                 raise ValueError("No authenticated owner request is available for this Hermes turn.")
+            args = {key: val for key, val in args.items() if key != "_command_sent_at"}
+            if action == "set_dm_reply" and args.keys() & {"start_after_seconds", "duration_seconds"}:
+                sent_at = requests.sent_at(*request_key)
+                if sent_at is None:
+                    raise ValueError("The original WhatsApp message time is unavailable. Please send the timed request again.")
+                args["_command_sent_at"] = sent_at
 
             async def worker(verb, arguments):
                 return await request_worker(root, "owner", {"turn": host_turn, "action": verb, "args": arguments})
@@ -255,6 +295,7 @@ def register(ctx):
         except (OSError, RuntimeError, ValueError) as error:
             return json.dumps({"error": str(error)})
 
+    ctx.register_hook("pre_gateway_dispatch", observe_whatsapp_time)
     ctx.register_hook("pre_llm_call", record_request)
     ctx.register_middleware("tool_execution", bind_tool_turn)
     ctx.register_tool("whatsapp_control", "whatsapp_control", SCHEMA, handle, is_async=True)

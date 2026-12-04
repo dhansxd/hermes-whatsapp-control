@@ -1,7 +1,10 @@
 """Use Hermes's authenticated turn input to review the exact prepared action."""
 
 from collections import OrderedDict
+from contextlib import closing
 import json
+from pathlib import Path
+import sqlite3
 from threading import Lock
 
 
@@ -10,7 +13,48 @@ class OwnerRequests:
         self._lock = Lock()
         self._requests = OrderedDict()
 
-    def record(self, route, task, turn_id, user_message, *, authenticated):
+    def observe(self, route, message_id, stamp):
+        # Baileys also serializes protobuf Long as two signed 32-bit words.
+        if isinstance(stamp, dict):
+            low, high = stamp.get("low"), stamp.get("high")
+            if (type(low) is not int or type(high) is not int
+                    or not -(1 << 31) <= low < (1 << 31) or not 0 <= high < (1 << 31)):
+                return
+            stamp = (high << 32) | (low & 0xffffffff)
+        if type(stamp) is not int or stamp <= 0:
+            return
+        root, chat = route
+        try:
+            with closing(sqlite3.connect(Path(root) / "owner-message-times.sqlite", timeout=0.25)) as db, db:
+                db.execute("""CREATE TABLE IF NOT EXISTS owner_times(
+                    chat TEXT, message TEXT, sent_at INTEGER NOT NULL, staged INTEGER DEFAULT 0,
+                    PRIMARY KEY(chat, message))""")
+                db.execute("INSERT OR IGNORE INTO owner_times(chat, message, sent_at) VALUES (?, ?, ?)",
+                           (chat, message_id, stamp))
+        except (sqlite3.Error, OverflowError):
+            # Missing timing evidence must never interrupt normal gateway delivery.
+            return
+
+    @staticmethod
+    def _stage_time(route, message_id):
+        root, chat = route
+        path = Path(root) / "owner-message-times.sqlite"
+        if not path.is_file():
+            return None
+        try:
+            with closing(sqlite3.connect(path, timeout=0.25)) as db, db:
+                result = db.execute("SELECT sent_at FROM owner_times WHERE chat=? AND message=?",
+                                    (chat, message_id)).fetchone()
+                if result:
+                    # Keep this turn replayable after a restart, and leave queued messages untouched.
+                    db.execute("DELETE FROM owner_times WHERE chat=? AND staged=1 AND message<>?", (chat, message_id))
+                    db.execute("UPDATE owner_times SET staged=1 WHERE chat=? AND message=?", (chat, message_id))
+                    return result[0]
+        except sqlite3.Error:
+            pass
+        return None
+
+    def record(self, route, task, turn_id, user_message, *, authenticated, message_id=None):
         if not (route and task and turn_id):
             return
         if isinstance(user_message, list):
@@ -18,17 +62,24 @@ class OwnerRequests:
                                      if isinstance(block, dict) and isinstance(block.get("text"), str))
         text = user_message[:16_000] if isinstance(user_message, str) and user_message.strip() else ""
         with self._lock:
-            self._requests.setdefault((route, task, turn_id), text if authenticated else None)
+            key = (route, task, turn_id)
+            if key not in self._requests:
+                sent_at = self._stage_time(route, message_id) if authenticated and message_id else None
+                self._requests[key] = (text if authenticated else None, sent_at)
             while len(self._requests) > 32:
                 self._requests.popitem(last=False)
 
     def get(self, route, task, turn_id):
         key = (route, task, turn_id)
         with self._lock:
-            recent = [(identity, text) for identity, text in self._requests.items() if identity[0] == route]
+            recent = [(identity, value[0]) for identity, value in self._requests.items() if identity[0] == route]
             if not recent or recent[-1][0] != key or recent[-1][1] is None:
                 return None, []
             return recent[-1][1], [text for _, text in recent[:-1] if text][-4:]
+
+    def sent_at(self, route, task, turn_id):
+        with self._lock:
+            return self._requests.get((route, task, turn_id), (None, None))[1]
 
 
 async def verify_request(llm, current, previous, prepared, *, retry=False):
@@ -48,6 +99,10 @@ async def verify_request(llm, current, previous, prepared, *, retry=False):
             "quote, the prepared operation must include it. "
             "For set_dm_reply check the contact and whether the owner explicitly wants to enable or disable "
             "automatic responses to their DMs. The aliases in that operation identify the same contact. "
+            "Check the requested start delay and duration against start_after_seconds and duration_seconds. "
+            "Tomorrow is a delay of 86400 seconds; each day is 86400 seconds. Reject a permanent grant "
+            "for a time-limited request, an invented duration, or an ambiguous duration such as 'hari ini saja'. "
+            "For a retry use the original frozen window. A request for one manual reply authorizes only that send. "
             "For a new action, if the owner omits the sender, operation.default_account is the effective default "
             "computed by the worker at preparation. If exactly that account is used, the sender is resolved even if an account "
             "label was passed to the tool. Check any sender the owner explicitly requests and any all-account scope. "

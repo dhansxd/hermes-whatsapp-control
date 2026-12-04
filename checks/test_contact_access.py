@@ -100,6 +100,77 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
             ("shop", self.group, "Fixture reply"),
         ])
 
+    async def test_relative_permission_is_frozen_and_scoped_to_one_contact(self):
+        args = {"action": "set_dm_reply", "chat": self.a_lid, "enabled": True, "_command_sent_at": 1000,
+                "start_after_seconds": 2 * 86400, "duration_seconds": 5 * 86400}
+        plan = await self.service.prepare_operation("grant", args)
+        result = await self.service.execute_operation("grant", plan["operation_id"], retry=False)
+        self.assertEqual(result["results"][0]["state"], "done")
+        start = 1000 + 2 * 86400
+        window = {"contact": self.a, "starts_at": start, "ends_at": start + 5 * 86400}
+        stored = read_json(self.root / "accounts.json")
+        self.assertEqual(stored["shop"]["dm_reply_windows"], {self.a: window, self.a_lid: window})
+        self.assertEqual(stored["shop"].get("dm_mode", "off"), "off")
+        self.assertEqual(stored["personal"], {"dm_mode": "all"})
+        self.assertEqual((await self.service.prepare_operation("grant", args))["operation_id"], plan["operation_id"])
+        await self.change("revoke", self.a, False)
+        self.assertFalse(self.service.accounts["shop"].get("dm_reply_windows"))
+        await self.service.execute_operation("later", plan["operation_id"], retry=True)
+        self.assertFalse(self.service.accounts["shop"].get("dm_reply_windows"))
+
+    async def test_window_replaced_by_explicit_configure_and_global_stop(self):
+        async def grant(turn, target):
+            args = {"action": "set_dm_reply", "chat": target, "enabled": True,
+                    "duration_seconds": 10800, "_command_sent_at": 1000}
+            plan = await self.service.prepare_operation(turn, args)
+            await self.service.execute_operation(turn, plan["operation_id"], retry=False)
+
+        await grant("grant-a", self.a_lid)
+        await grant("grant-b", self.b)
+        shop = self.service.accounts["shop"]
+        self.service.configure(["shop"], {"instructions": "updated"}, local=True)
+        self.assertEqual(set(shop["dm_reply_windows"]), {self.a, self.a_lid, self.b})
+        self.service.configure(["shop"], {"dm_contact_replies": {self.a: False}}, local=True)
+        self.assertEqual(set(shop["dm_reply_windows"]), {self.b})
+        self.service.configure(["shop"], {"dm_mode": "off"}, local=True)
+        self.assertFalse(shop.get("dm_reply_windows"))
+
+    async def test_narrowing_account_policy_revokes_scheduled_contacts_on_all_aliases(self):
+        async def grant(turn):
+            request = {"action": "set_dm_reply", "chat": self.a, "enabled": True, "duration_seconds": 30,
+                       "_command_sent_at": 1000}
+            plan = await self.service.prepare_operation(turn, request)
+            await self.service.execute_operation(turn, plan["operation_id"], retry=False)
+
+        self.service.configure(["shop"], {"dm_mode": "all"}, local=True)
+        await grant("grant")
+        self.service.configure(["shop"], {"dm_contact_replies": {self.a: False}}, local=True)
+        await self.message("lid-only-after-revoke", self.a_lid)
+        self.assertFalse(self.sends)
+        await grant("grant-again")
+        self.service.configure(["shop"], {"dm_mode": "allowlist", "dm_allowlist": [self.b]}, local=True)
+        self.assertFalse(self.service.accounts["shop"].get("dm_reply_windows"))
+
+    async def test_invalid_countdown_cannot_become_a_permanent_grant(self):
+        args = {"action": "set_dm_reply", "chat": self.a, "enabled": True, "_command_sent_at": 1000}
+        for change in ({"duration_seconds": 0}, {"duration_seconds": False}, {"start_after_seconds": -1},
+                       {"start_after_seconds": None}, {"enabled": False, "duration_seconds": 100},
+                       {"duration_seconds": 3600, "_command_sent_at": None}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                await self.service.prepare_operation("invalid", {**args, **change})
+
+    async def test_duration_only_and_delayed_start_without_an_end(self):
+        for turn, timing, start, end in [
+            ("three-hours", {"duration_seconds": 10800}, 1000, 11800),
+            ("tomorrow", {"start_after_seconds": 86400}, 87400, None),
+        ]:
+            args = {"action": "set_dm_reply", "chat": self.b, "enabled": True,
+                    "_command_sent_at": 1000, **timing}
+            plan = await self.service.prepare_operation(turn, args)
+            await self.service.execute_operation(turn, plan["operation_id"], retry=False)
+            self.assertEqual(self.service.accounts["shop"]["dm_reply_windows"][self.b],
+                             {"starts_at": start, "ends_at": end})
+
     async def test_current_owner_request_can_enable_only_the_selected_contact_from_off(self):
         shop = self.service.accounts["shop"]
         shop.update(dm_mode="off", dm_allowlist=[self.b], instructions="Existing instructions.")
@@ -312,3 +383,15 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["results"][0]["state"], "invalid")
         self.assertIn("conflicting phone and LID", result["results"][0]["result"]["error"])
         self.assertNotIn("dm_contact_replies", shop)
+
+    async def test_configure_does_not_transfer_a_saved_window_to_a_different_phone(self):
+        plan = await self.service.prepare_operation("grant", {
+            "action": "set_dm_reply", "chat": self.a, "enabled": True,
+            "_command_sent_at": 1000, "duration_seconds": 10800,
+        })
+        await self.service.execute_operation("grant", plan["operation_id"], retry=False)
+        original = read_json(self.root / "accounts.json")
+        await self.message("updated-alias", self.a_lid, alternative=self.b)
+        with self.assertRaisesRegex(ValueError, "conflicting phone and LID"):
+            self.service.configure(["shop"], {"dm_contact_replies": {self.a_lid: True}}, local=True)
+        self.assertEqual(read_json(self.root / "accounts.json"), original)

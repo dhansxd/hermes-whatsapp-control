@@ -103,6 +103,11 @@ def conflicting_dm_contact(identities):
     return sum(jid.endswith("@s.whatsapp.net") for jid in identities) > 1
 
 
+def window_aliases(windows, identities):
+    contacts = {windows[jid].get("contact", jid) for jid in identities if jid in windows}
+    return identities | {jid for jid, window in windows.items() if window.get("contact", jid) in contacts}
+
+
 def unique_recipients(recipients, aliases):
     selected = {}
     for jid in recipients:
@@ -377,12 +382,35 @@ class Service:
     def configure(self, accounts, patch, *, local):
         self.check_active()
         normalized = policy_patch(patch, local=local)
+        updates = {}
         for account in accounts:
+            settings = {**self.accounts[account], **normalized}
+            windows = settings.get("dm_reply_windows", {})
+            if windows:
+                replaced = set()
+                if "dm_contact_replies" in normalized:
+                    choices = {}
+                    for target, flag in normalized["dm_contact_replies"].items():
+                        aliases = window_aliases(windows, self.bot.dm_identities(account, target))
+                        if conflicting_dm_contact(aliases):
+                            raise ValueError("This contact has conflicting phone and LID mappings.")
+                        for jid in aliases:
+                            choices[jid] = choices.get(jid, True) and flag
+                        replaced.update(aliases)
+                    settings["dm_contact_replies"] = choices
+                if normalized.get("dm_mode") == "off":
+                    replaced.update(windows)
+                elif settings.get("dm_mode") == "allowlist" and normalized.keys() & {"dm_mode", "dm_allowlist"}:
+                    allowed = self.bot.dm_identities(account, *settings.get("dm_allowlist", []))
+                    replaced.update(windows.keys() - window_aliases(windows, allowed))
+                settings["dm_reply_windows"] = {jid: rule for jid, rule in windows.items() if jid not in replaced}
+            updates[account] = settings
+        write_json(self.root / "accounts.json", {**self.accounts, **updates})
+        for account, settings in updates.items():
             # A pairing keeps its object identity until unlink, even when its policy changes.
-            self.accounts[account].update(normalized)
+            self.accounts[account].update(settings)
             if "history_limit" in normalized:
                 self.bot.trim_history(account, normalized["history_limit"])
-        self.save_accounts()
         return {"accounts": accounts, "updated": sorted(normalized)}
 
     async def account_read(self, account, action, args):
@@ -407,7 +435,21 @@ class Service:
             enabled = args.get("enabled")
             if type(enabled) is not bool:
                 raise ValueError("Enable or disable automatic DM replies with a boolean enabled value.")
-            return [{"chat": targets[0], "enabled": enabled}]
+            job = {"chat": targets[0], "enabled": enabled}
+            if "start_after_seconds" in args or "duration_seconds" in args:
+                sent = args.get("_command_sent_at")
+                delay = args.get("start_after_seconds", 0)
+                duration = args.get("duration_seconds")
+                if not enabled or type(sent) is not int or sent <= 0:
+                    raise ValueError("A timed reply permission requires its original WhatsApp message time.")
+                if type(delay) is not int or delay < 0:
+                    raise ValueError("The start delay must be a nonnegative whole number of seconds.")
+                if "duration_seconds" in args and (type(duration) is not int or duration <= 0):
+                    raise ValueError("The reply duration must be a positive whole number of seconds.")
+                start = sent + delay
+                job.update(start_after_seconds=delay, duration_seconds=duration,
+                           starts_at=start, ends_at=start + duration if duration is not None else None)
+            return [job]
         if action in {"pause", "extend_pause", "resume"}:
             chat = whatsapp_id(args.get("chat"))
             seconds = args.get("seconds")
@@ -737,12 +779,26 @@ class Service:
             settings = self.accounts[account]
             enabled, chat = payload["enabled"], payload["chat"]
             identities = self.bot.dm_identities(account, chat, *payload["aliases"])
+            current_windows = settings.get("dm_reply_windows", {})
+            # Keep all saved aliases together even before this account receives its first DM.
+            identities = window_aliases(current_windows, identities)
             if conflicting_dm_contact(identities):
                 raise BridgeError("This contact has conflicting phone and LID mappings.", "invalid")
+            windows = {jid: rule for jid, rule in current_windows.items() if jid not in identities}
+            if "starts_at" in payload:
+                window = {"starts_at": payload["starts_at"], "ends_at": payload["ends_at"]}
+                if len(identities) > 1:
+                    window["contact"] = next((jid for jid in sorted(identities) if jid.endswith("@s.whatsapp.net")), chat)
+                windows.update(dict.fromkeys(identities, window))
+                write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, "dm_reply_windows": windows}})
+                settings["dm_reply_windows"] = windows
+                return {"chat": chat, "enabled": True, "starts_at": window["starts_at"], "ends_at": window["ends_at"]}
             overrides = {whatsapp_id(target, groups=False): choice
                          for target, choice in settings.get("dm_contact_replies", {}).items()}
             overrides.update(dict.fromkeys(sorted(identities), enabled))
             patch = {"dm_contact_replies": overrides}
+            if current_windows:
+                patch["dm_reply_windows"] = windows
             mode = settings.get("dm_mode", "off")
             if enabled and mode == "off":
                 patch.update(dm_mode="allowlist", dm_allowlist=sorted(identities))

@@ -26,6 +26,14 @@
 - Keep one normal install and one guided setup flow in the existing Hermes profile. Scan one QR per account selected for Control. An existing valid session reconnects after enable or an ordinary restart.
 - Keep manual operations tied to the verified owner's current request. Keep guest requests scoped to that chat and the account's text chatbot instructions.
 - Use the existing account settings and tests. Preserve recipient resolution, account isolation, group permissions, receipts, deduplication, and existing pairing data.
+- Count relative reply permissions from the time WhatsApp records for the owner's command. For a delayed start, add the requested delay to that time. For a limited duration, add the duration to the start. One day is 86,400 seconds. Apply the resulting window to the selected account and contact, including its verified phone/LID aliases. An expired permission stays closed until the owner changes it.
+- When no chat history limit has been set, retain the last 20 individual messages from the chatbot's exchanges in each account and chat. Preserve explicit limits, including zero.
+
+## Audit of relative reply permissions
+
+The comparison starts at `6aeba80`. Its 88 Python and 11 Node checks pass. With a synthetic owner DM passed through the WhatsApp bridge helper and platform adapter from Hermes 0.23.5, the baseline accepted a request for a two-day delay and five-day duration, enabled the contact immediately and stored no deadline. A separate regression showed an unset history limit yielding zero remembered messages. The original contact chatbot at `eb34d5ae` kept the last 20 individual messages.
+
+The acceptance checks cover a three-hour permission, a 24-hour delayed start with no end, and a 48-hour delay followed by a five-day window. They also cover a late incoming message, expiry during model generation, PN/LID contact aliases, manual takeover, account isolation and an explicit zero history limit. These checks use synthetic contacts and an isolated Control data directory.
 
 ## 1. Pin owner and chatbot routing
 

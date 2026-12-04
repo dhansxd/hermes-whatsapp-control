@@ -54,6 +54,10 @@ Automatic replies are text even when a saved policy previously selected voice ou
 
 Ask Hermes in the owner DM to enable or disable automatic DM replies for one contact. Turning on one contact when DMs are off starts an allowlist for that contact alone. Changes to a contact’s DM replies leave group policy and other linked accounts intact. You can still ask Hermes to reply manually to a contact whose automatic replies are off.
 
+You can give one linked account permission to reply to a contact for a limited time. For example, “Di akun shop, balas Rina selama tiga jam” starts a three-hour window when you send the command. “Mulai dua hari lagi, balas Rina selama lima hari” starts 48 hours after you send it and ends 120 hours after that. “Mulai besok” means 24 hours from the command. A start without a duration stays in effect until you change it. If you just say “hari ini saja”, specify how long you want replies to run.
+
+The window uses elapsed time. Control reads the send time from the WhatsApp message that Hermes received. When that time is unavailable, the owner can send the command again. Processing delays, retries, midnight and worker restarts keep the original deadline. Only new DMs sent within the window qualify. After it ends, automatic replies to that contact stay off, including on an account that replies to everyone. You can enable the contact again from the owner DM.
+
 DM and group replies start disabled. Set each account's instructions for a personal auto-reply, community FAQ, or store chatbot. DMs and groups can each be set to `off`, `allowlist`, or `all`. The chatbot excludes configured owner identities. Group replies can require a WhatsApp mention or respond to eligible messages directly.
 
 When you reply directly from the linked WhatsApp account in a DM, Control pauses that account and chat for 30 minutes from the latest manual reply. The chatbot also recognizes a DM sender asking to speak to a human and pauses it for the duration configured in `handoff_seconds`. You can ask Hermes to show active pauses, pause or extend one, or resume early. New eligible messages can receive replies after the pause ends. [Hermes Plugin LLM API](https://hermes-agent.nousresearch.com/docs/developer-guide/plugin-llm-access)
@@ -64,7 +68,7 @@ Ask Hermes to change ordinary settings in natural language, or run `configure` w
 hermes whatsapp-control configure shop '{"dm_mode":"allowlist","dm_allowlist":["15550100100"],"group_mode":"off","instructions":"Answer shop questions using the information I provide.","history_limit":0,"handoff_seconds":3600}'
 ```
 
-Use group IDs ending in `@g.us` for `group_allowlist`. `require_mention` defaults to `true` and accepts a boolean or a map of group IDs to booleans. `exclude_chats` adds chats or senders to skip. `history_limit` sets the recent message count for the current account and chat, up to 100, with `0` disabling history. `handoff_seconds: 0` disables handoff when a sender asks to speak to a human.
+Use group IDs ending in `@g.us` for `group_allowlist`. `require_mention` defaults to `true` and accepts a boolean or a map of group IDs to booleans. `exclude_chats` adds chats or senders to skip. By default, the chatbot remembers the last 20 individual messages from its exchanges in the current account and chat. A guest message and its reply count as two. An explicit `history_limit` still takes precedence, up to 100, with `0` disabling history. `handoff_seconds: 0` disables handoff when a sender asks to speak to a human.
 
 If you want photos or voice notes to inform the text reply, use `image_enabled` with a compatible Hermes model or `voice_enabled` with a local `stt_command` that reads `{input_path}` and prints the transcript. See [the example policy](examples/chatbot-policy.json).
 
@@ -88,6 +92,8 @@ The first v0.2.0 start associates an existing transport database with the profil
 ## Data handling
 
 Pairing creates WhatsApp credentials and Signal keys. Session state, account settings, handoff state, and configured chat history live under `plugin-data/hermes-whatsapp-control` in the Hermes profile. Keep that data, QR codes, and account IDs shown by `status` private.
+
+For relative permissions, Control records the owner chat ID, message ID and send time in its profile data. Pending entries survive a gateway restart. When Hermes processes another observed owner message in that chat, Control drops the timing entry for the previously processed message. The timing records contain no message text.
 
 Hermes sends the current owner request and the relevant prepared action to its configured model provider to check the action. When chatbot replies are enabled, Hermes sends the chatbot instructions and eligible conversation input to that provider. Image input can include the original attachment. Configured transcription services may receive the incoming recordings. Use synthetic data when reporting failures.
 

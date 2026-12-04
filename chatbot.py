@@ -59,7 +59,7 @@ def _chat_key(event):
 
 
 def _limit(settings):
-    return max(0, min(_MAX_HISTORY, int(settings.get("history_limit", 0))))
+    return max(0, min(_MAX_HISTORY, int(settings.get("history_limit", 20))))
 
 
 def _image_shape(data):
@@ -145,7 +145,7 @@ class Chatbot:
                 PRIMARY KEY (account, chat)
             );
             CREATE TABLE IF NOT EXISTS dm_aliases (
-                account TEXT NOT NULL, lid TEXT NOT NULL, phone TEXT NOT NULL,
+                account TEXT NOT NULL, lid TEXT NOT NULL, phone TEXT NOT NULL, first_phone TEXT,
                 PRIMARY KEY (account, lid)
             );
             CREATE INDEX IF NOT EXISTS dm_aliases_phone ON dm_aliases(account, phone);
@@ -157,6 +157,8 @@ class Chatbot:
         """)
         columns = {column[1] for column in self._db.execute("PRAGMA table_info(pauses)")}
         with self._db:
+            if "first_phone" not in {column[1] for column in self._db.execute("PRAGMA table_info(dm_aliases)")}:
+                self._db.execute("ALTER TABLE dm_aliases ADD COLUMN first_phone TEXT")
             if "resumed_at" not in columns:
                 self._db.execute("ALTER TABLE pauses ADD COLUMN resumed_at REAL NOT NULL DEFAULT 0")
             if "changed_at" not in columns:
@@ -206,8 +208,9 @@ class Chatbot:
         for lid in sorted(value for value in lids if value.endswith("@lid")):
             with self._db:
                 changed = self._db.execute(
-                    """INSERT INTO dm_aliases VALUES (?, ?, ?)
-                       ON CONFLICT(account, lid) DO UPDATE SET phone = excluded.phone
+                    """INSERT INTO dm_aliases(account, lid, phone) VALUES (?, ?, ?)
+                       ON CONFLICT(account, lid) DO UPDATE SET phone = excluded.phone,
+                       first_phone = COALESCE(first_phone, dm_aliases.phone)
                        WHERE phone <> excluded.phone""",
                     (account, lid, chat),
                 ).rowcount
@@ -297,6 +300,37 @@ class Chatbot:
                 (account, limit),
             )
 
+    def _window_permission(self, event, targets, windows):
+        matching = targets.intersection(windows)
+        if not matching:
+            return None
+        phones = {target for target in targets if target.endswith("@s.whatsapp.net")}
+        if len(phones) > 1:
+            return False
+        applies = False
+        for target in matching:
+            window = windows[target]
+            contact = window.get("contact", target)
+            if contact.endswith("@lid") and phones:
+                # An initially LID-only grant belongs to the first phone learned for it.
+                row = self._db.execute(
+                    "SELECT COALESCE(first_phone, phone) FROM dm_aliases WHERE account = ? AND lid = ?",
+                    (event["account"], contact),
+                ).fetchone()
+                if row:
+                    contact = row[0]
+            if phones and contact.endswith("@s.whatsapp.net") and contact not in phones:
+                continue
+            stamp, now = event.get("timestamp"), self._now()
+            if type(stamp) not in (int, float) or not math.isfinite(stamp):
+                return False
+            if min(stamp, now) < window["starts_at"] or (
+                window["ends_at"] is not None and max(stamp, now) >= window["ends_at"]
+            ):
+                return False
+            applies = True
+        return True if applies else None
+
     def _eligible(self, event, settings):
         if not settings or not self._is_active() or settings.get("enabled") is False:
             return False
@@ -318,6 +352,9 @@ class Chatbot:
             return False
         chat_type = event.get("chat_type")
         if chat_type == "dm" and chat.endswith(("@s.whatsapp.net", "@lid")):
+            permission = self._window_permission(event, targets, settings.get("dm_reply_windows", {}))
+            if permission is not None:
+                return permission
             mode = settings.get("dm_mode", "off")
             if mode == "allowlist":
                 if not sender & _identities(settings.get("dm_allowlist")):
@@ -468,7 +505,7 @@ class Chatbot:
         settings = self._settings_for(account) or {}
         if (self._is_active() and event.get("event") == "message" and event.get("live") is True
                 and not event.get("from_me") and event.get("chat_type") == "dm"
-                and settings.get("dm_mode") in {"all", "allowlist"}):
+                and (settings.get("dm_mode") in {"all", "allowlist"} or settings.get("dm_reply_windows"))):
             self._link_dm(event, _chat_key(event))
         if not self._eligible(event, settings):
             return

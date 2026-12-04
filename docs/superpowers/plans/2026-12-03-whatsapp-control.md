@@ -28,6 +28,12 @@ On macOS arm64 with Hermes Python 3.14.9 and Node 22.23.5, archive `9659533` pas
 
 ## WhatsApp scheduling
 
+### Background chatbot model credentials
+
+On macOS arm64 with Hermes `a428f5344f` in multiplex mode, the primary adapter's background worker inherited no profile credential scope. Hermes rejected 9Router route resolution before the network call. The same synthetic eligible inbound message through `a1f6832` raised `UnscopedSecretError` and reached the transport zero times. The candidate resolved the configured provider, generated a reply, and reached the simulated transport once. The handler restored the caller's prior scope. The model input was synthetic and no WhatsApp message was sent.
+
+On Hermes Python 3.14.9 and Node 22.23.5, the archived baseline passed its 143 Python and 20 Node checks. The added scope and diagnostic checks fail on baseline and pass on the candidate. The candidate passes 145 Python and 20 Node checks, the Hermes public API import check, and native plugin validation.
+
 The owner first asked to enable one group's replies for two hours. The subsequent scope includes selected or all groups and DMs, scheduled activation and pauses, and one-time outbound actions. Resolve local dates against the profile or host clock. Anchor relative requests to the original authenticated WhatsApp message. Use the existing owner tool and operation receipts.
 
 - [x] Reproduce missing owner schedule actions and reply expiry on `abc24f7`.

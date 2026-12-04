@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Run background chatbot completions in their Hermes profile's credential scope when a multiplexed gateway starts the adapter outside a chat turn. Record background exception types and HTTP status codes without logging message content.
+
 - Reuse the last working WhatsApp Web version on routine Baileys reconnects, and refresh it when WhatsApp rejects the version.
 - Resume due scheduled sends that were waiting for a linked account to reconnect. Keep confirmed and unconfirmed receipts from earlier attempts.
 

@@ -215,6 +215,32 @@ class LifecycleTest(unittest.TestCase):
 
 
 class GatewayLifecycleTest(unittest.IsolatedAsyncioTestCase):
+    async def test_background_failure_logs_only_class_and_http_status(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        worker = service.Service(home, None, lambda: True)
+        self.addCleanup(worker.ledger.close)
+        self.addCleanup(worker.bot.close)
+
+        class ModelRequestError(RuntimeError):
+            status_code = 429
+
+        async def fail():
+            raise ModelRequestError("private prompt, response and token")
+
+        failed = asyncio.create_task(fail())
+        cancelled = asyncio.create_task(asyncio.Event().wait())
+        cancelled.cancel()
+        await asyncio.gather(failed, cancelled, return_exceptions=True)
+
+        with self.assertLogs(service.logger, level="WARNING") as logs:
+            worker.job_done(failed)
+            worker.job_done(cancelled)
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("ModelRequestError", logs.output[0])
+        self.assertIn("429", logs.output[0])
+        self.assertNotIn("private prompt, response and token", logs.output[0])
+
     async def test_purge_via_another_profiles_symlink_leaves_the_worker_running(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         root = runtime.runtime_path(home / "first")

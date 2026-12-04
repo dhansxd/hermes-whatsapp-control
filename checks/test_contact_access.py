@@ -1,4 +1,5 @@
 import asyncio
+from contextvars import ContextVar
 import importlib.util
 import json
 from pathlib import Path
@@ -75,6 +76,44 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         result = await self.service.execute_operation(turn, plan["operation_id"], retry=False)
         self.assertEqual(result["results"][0]["state"], "done")
         return result
+
+    async def test_background_dm_model_uses_its_hermes_profile_scope(self):
+        scope = ContextVar("fixture_profile_model_scope", default=None)
+        profile_mapping = {"FIXTURE_PROVIDER_KEY": "synthetic"}
+        built = []
+
+        def build(profile_home):
+            built.append(profile_home)
+            return profile_mapping
+
+        def bind(mapping, *, profile_home):
+            self.assertEqual(profile_home, str(self.home))
+            return scope.set(mapping)
+
+        async def reply(**kwargs):
+            self.assertEqual(kwargs["task"], "whatsapp_control_chatbot")
+            await asyncio.sleep(0)
+            self.assertIs(scope.get(), profile_mapping)
+            return await self.chat_reply(**kwargs)
+
+        scoped_secrets = SimpleNamespace(
+            is_multiplex_active=lambda: True, current_secret_scope=scope.get,
+            build_profile_secret_scope=build, set_secret_scope=bind, reset_secret_scope=scope.reset,
+        )
+        await self.change("enable-contact", self.a, True)
+        self.llm.acomplete_structured = reply
+        with patch.dict(sys.modules, {"agent": SimpleNamespace(secret_scope=scoped_secrets),
+                                     "agent.secret_scope": scoped_secrets}):
+            await self.message("from-background-worker", self.a)
+            self.assertIsNone(scope.get())
+            token = scope.set(profile_mapping)
+            try:
+                await self.message("from-routed-worker", self.a)
+                self.assertIs(scope.get(), profile_mapping)
+            finally:
+                scope.reset(token)
+        self.assertEqual(built, [self.home])
+        self.assertEqual([chat for _, chat, _ in self.sends], [self.a, self.a])
 
     async def test_mention_only_group_policy_resolves_group_names(self):
         other_group = "103@g.us"

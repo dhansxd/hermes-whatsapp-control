@@ -122,8 +122,9 @@ async def _run(argv, *, output_limit=0, timeout=45):
 class Chatbot:
     def __init__(self, db_path, llm, transport, settings_for, is_active,
                  managed_identities=None, *, media_root=None,
-                 all_managed_identities=None, now=time.time):
+                 all_managed_identities=None, profile_home=None, now=time.time):
         self._llm = llm
+        self._profile_home = profile_home
         self._transport = transport
         self._settings_for = settings_for
         self._is_active = is_active
@@ -507,6 +508,23 @@ class Chatbot:
         )
         return True
 
+    async def _complete_reply(self, **options):
+        try:
+            import agent.secret_scope as secrets
+        except ImportError:
+            secrets = None
+        if (self._profile_home is None or secrets is None or not secrets.is_multiplex_active()
+                or secrets.current_secret_scope() is not None):
+            return await self._llm.acomplete_structured(**options)
+
+        # Primary adapter tasks can start outside a Hermes message turn.
+        mapping = await asyncio.to_thread(secrets.build_profile_secret_scope, self._profile_home)
+        token = secrets.set_secret_scope(mapping, profile_home=str(self._profile_home))
+        try:
+            return await self._llm.acomplete_structured(**options)
+        finally:
+            secrets.reset_secret_scope(token)
+
     def handle_manual_reply(self, event):
         if (event.get("manual_outbound") is not True or event.get("event") != "message"
                 or event.get("live") is not True or event.get("from_me") is not True
@@ -622,11 +640,11 @@ class Chatbot:
             schema_name="whatsapp_chatbot_reply", purpose="whatsapp_control.chatbot", task=CHATBOT_LLM_TASK,
         )
         try:
-            result = await self._llm.acomplete_structured(instructions=instructions, input=input_blocks, **options)
+            result = await self._complete_reply(instructions=instructions, input=input_blocks, **options)
         except Exception:
             if image is None or not self._can_reply(event, chat, generation):
                 raise
-            result = await self._llm.acomplete_structured(
+            result = await self._complete_reply(
                 instructions=instructions + " The image was unavailable. Do not infer what it shows. Ask for a written description.",
                 input=input_blocks[:1], **options,
             )

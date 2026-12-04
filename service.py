@@ -180,7 +180,8 @@ class Service:
             self.db.execute("""CREATE TABLE IF NOT EXISTS scheduled_operations(
                 id TEXT PRIMARY KEY, run_at INTEGER NOT NULL, state TEXT NOT NULL, error TEXT)""")
         self.bot = Chatbot(root / "chatbot.sqlite", llm, self.bot_transport, self.bot_settings,
-                           self.is_active, managed_identities=self.identities, media_root=root / "bridge" / "media")
+                           self.is_active, managed_identities=self.identities, media_root=root / "bridge" / "media",
+                           profile_home=root.parent.parent)
 
     def is_active(self):
         return not self.stop.is_set() and not self.purging and self.active()
@@ -240,8 +241,12 @@ class Service:
     def job_done(self, task):
         self.jobs.discard(task)
         self.chatbot_jobs.pop(task, None)
-        if not task.cancelled() and task.exception() is not None:
-            print("WhatsApp Control: chatbot processing failed.", file=sys.stderr)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            status = getattr(error, "status_code", None)
+            if status is None:
+                status = getattr(getattr(error, "response", None), "status_code", None)
+            http_status = f", HTTP {status}" if type(status) is int and 100 <= status <= 599 else ""
+            logger.warning("WhatsApp Control background task failed (%s%s).", type(error).__name__, http_status)
 
     def save_accounts(self):
         write_json(self.root / "accounts.json", self.accounts)

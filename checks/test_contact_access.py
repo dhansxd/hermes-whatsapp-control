@@ -17,6 +17,7 @@ PLUGIN = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = PLUGIN
 SPEC.loader.exec_module(PLUGIN)
 from wa_contact_access_test.service import Service
+from wa_contact_access_test.runtime import BridgeError
 from wa_contact_access_test.settings import read_json, write_json
 
 
@@ -189,6 +190,154 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         checked = await self.service.operation_status(operation_id)
         self.assertEqual(checked["schedule"]["state"], "cancelled")
 
+    async def queue_fixture_send(self, turn, **args):
+        with patch("wa_contact_access_test.service.time.time", return_value=1000):
+            plan = await self.service.prepare_operation(turn, {
+                "action": "send_text", "chat": self.a, "text": "Fixture",
+                "run_after_seconds": 60, "_command_sent_at": 1000, **args,
+            })
+            operation_id = plan["operation_id"]
+            await self.service.execute_operation(turn, operation_id, retry=False)
+        return operation_id
+
+    async def test_scheduled_send_waits_for_reconnect_and_runs_once(self):
+        operation = await self.queue_fixture_send("owner")
+        self.service.on_event({"event": "connection", "account": "shop", "status": "reconnecting", "code": 408})
+        await self.service.dispatch_scheduled(1060)
+        queued = await self.service.owner("inspect", "scheduled_operations", {})
+        self.assertEqual([item["operation_id"] for item in queued], [operation])
+        self.assertEqual(self.sends, [])
+
+        self.service.on_event({"event": "connection", "account": "shop", "status": "connected"})
+        await self.service.dispatch_scheduled(1061)
+        await self.service.dispatch_scheduled(1062)
+        result = await self.service.operation_status(operation)
+        self.assertEqual(result["schedule"]["state"], "dispatched")
+        self.assertEqual(result["results"][0]["state"], "done")
+        self.assertEqual(len(self.sends), 1)
+
+    async def test_connection_event_wakes_the_scheduler_for_a_waiting_send(self):
+        operation = await self.queue_fixture_send("owner")
+        self.service.ready["shop"] = {"status": "reconnecting"}
+        await self.service.dispatch_scheduled(1060)
+        sent = asyncio.Event()
+
+        async def bridge(action, account, payload=None):
+            result = await self.bridge(action, account, payload)
+            if action == "send_text":
+                sent.set()
+            return result
+
+        self.service.bridge.call = bridge
+        with patch("wa_contact_access_test.service.time.time", return_value=1061):
+            watcher = asyncio.create_task(self.service.watch_schedules())
+            try:
+                await asyncio.sleep(0)
+                self.assertEqual(self.sends, [])
+                self.assertEqual(self.service.schedule_status(operation)["state"], "queued")
+                self.service.on_event({"event": "connection", "account": "shop", "status": "connected"})
+                await asyncio.wait_for(sent.wait(), 2)
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+        self.assertEqual(len(self.sends), 1)
+        self.assertEqual(self.service.schedule_status(operation)["state"], "dispatched")
+
+    async def test_scheduled_accounts_resume_independently_after_restart(self):
+        operation = await self.queue_fixture_send("owner", accounts=["shop", "personal"])
+        self.service.ready["personal"] = {"status": "reconnecting"}
+        await self.service.dispatch_scheduled(1060)
+        self.assertEqual([account for account, _, _ in self.sends], ["shop"])
+        self.assertEqual(self.service.schedule_status(operation)["state"], "queued")
+        self.service.save_accounts()
+
+        restarted = Service(self.root, self.llm, lambda: True)
+        self.addCleanup(restarted.bot.close)
+        self.addCleanup(restarted.ledger.close)
+        restarted.ready = {"personal": {"status": "connected"}, "shop": {"status": "reconnecting"}}
+        restarted.bridge.call = self.bridge
+        await restarted.dispatch_scheduled(1061)
+        await restarted.dispatch_scheduled(1062)
+        self.assertEqual([account for account, _, _ in self.sends], ["shop", "personal"])
+        status = await restarted.operation_status(operation)
+        self.assertEqual(status["schedule"]["state"], "dispatched")
+        self.assertEqual([receipt["state"] for receipt in status["results"]], ["done", "done"])
+
+    async def test_scheduled_send_retries_only_a_definite_offline_result(self):
+        attempts = []
+
+        async def bridge(action, account, payload=None):
+            if action == "send_text":
+                attempts.append(payload["message_id"])
+                if len(attempts) == 1:
+                    raise BridgeError("Socket closed before sending", "offline")
+            return await self.bridge(action, account, payload)
+
+        self.service.bridge.call = bridge
+        operation = await self.queue_fixture_send("owner")
+        await self.service.dispatch_scheduled(1060)
+        self.assertEqual(self.service.schedule_status(operation)["state"], "queued")
+        self.assertEqual(self.sends, [])
+
+        self.service.on_event({"event": "connection", "account": "shop", "status": "connected"})
+        await self.service.dispatch_scheduled(1061)
+        await self.service.dispatch_scheduled(1062)
+        self.assertEqual(len(attempts), 2)
+        result = await self.service.operation_status(operation)
+        self.assertEqual(result["schedule"]["state"], "dispatched")
+        self.assertEqual(result["results"][0]["state"], "done")
+        self.assertEqual(len(self.sends), 1)
+
+    async def test_scheduled_send_after_explicit_logout_reports_unavailable(self):
+        operation = await self.queue_fixture_send("owner")
+        self.service.on_event({"event": "connection", "account": "shop", "status": "disconnected", "code": 401})
+        await self.service.dispatch_scheduled(1060)
+        result = await self.service.operation_status(operation)
+        self.assertEqual(result["schedule"]["state"], "dispatched")
+        self.assertEqual(result["results"][0]["state"], "unavailable")
+        self.assertEqual(self.sends, [])
+
+    async def test_reconnecting_account_does_not_retry_another_accounts_terminal_failure(self):
+        operation = await self.queue_fixture_send("owner", accounts=["shop", "personal"])
+        self.service.ready["shop"] = {"status": "reconnecting"}
+        self.service.ready["personal"] = {"status": "disconnected", "code": 401}
+        await self.service.dispatch_scheduled(1060)
+        self.assertEqual(self.service.schedule_status(operation)["state"], "queued")
+        self.assertEqual(self.sends, [])
+
+        self.service.ready["shop"] = self.service.ready["personal"] = {"status": "connected"}
+        await self.service.dispatch_scheduled(1061)
+        result = await self.service.operation_status(operation)
+        self.assertEqual(result["schedule"]["state"], "dispatched")
+        self.assertEqual({item["account"]: item["state"] for item in result["results"]},
+                         {"personal": "unavailable", "shop": "done"})
+        self.assertEqual([account for account, _, _ in self.sends], ["shop"])
+
+    async def test_reconnecting_account_does_not_resend_an_unconfirmed_delivery(self):
+        receipts = []
+
+        async def bridge(action, account, payload=None):
+            if action == "send_result":
+                receipts.append(payload["message_id"])
+                return {"message_id": payload["message_id"], "status": "unknown"}
+            result = await self.bridge(action, account, payload)
+            if action == "send_text" and account == "shop":
+                raise BridgeError("WhatsApp did not confirm the delivery", "unknown")
+            return result
+
+        self.service.bridge.call = bridge
+        operation = await self.queue_fixture_send("owner", accounts=["shop", "personal"])
+        self.service.ready["personal"] = {"status": "reconnecting"}
+        await self.service.dispatch_scheduled(1060)
+        self.assertEqual(self.service.schedule_status(operation)["state"], "queued")
+        self.service.ready["personal"] = {"status": "connected"}
+        await self.service.dispatch_scheduled(1061)
+        await self.service.dispatch_scheduled(1062)
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual([account for account, _, _ in self.sends], ["shop", "personal"])
+        self.assertEqual({item["account"]: item["state"] for item in self.service.ledger.status(operation)},
+                         {"personal": "done", "shop": "unconfirmed"})
+
     async def test_scheduled_send_reconciles_a_lost_receipt_without_sending_twice(self):
         async def bridge(action, account, payload=None):
             if action == "send_result":
@@ -208,6 +357,7 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.schedule_status(operation_id)["state"], "queued")
         await self.service.dispatch_scheduled(1061)
         self.assertEqual(len(self.sends), 1)
+        self.assertEqual(self.service.ledger.status(operation_id)[0]["state"], "done")
         checked = await self.service.operation_status(operation_id)
         self.assertEqual(checked["results"][0]["state"], "done")
 
@@ -255,7 +405,12 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
             plan = await self.service.prepare_operation("status-turn", args)
             await self.service.execute_operation("status-turn", plan["operation_id"], retry=False)
         source.unlink()
+        self.service.ready["shop"] = {"status": "reconnecting"}
         await self.service.dispatch_scheduled(1120)
+        self.assertEqual(self.service.schedule_status(plan["operation_id"])["state"], "queued")
+        self.assertEqual(wire, [])
+        self.service.ready["shop"] = {"status": "connected"}
+        await self.service.dispatch_scheduled(1121)
         self.assertEqual(len(wire), 1)
         self.assertFalse(wire[0].exists())
 

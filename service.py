@@ -16,7 +16,7 @@ from pathlib import Path
 from weakref import WeakValueDictionary
 
 from .chatbot import Chatbot
-from .operations import OperationLedger
+from .operations import DEFERRED_FOR_CONNECTION, OperationLedger
 from .reply_schedule import get_local_time, make_run_time, make_schedule
 from .runtime import Bridge, BridgeError, MAX_FRAME, encode_frame, socket_dir
 from .scheduled_media import remove_scheduled_attachment, stage_attachment
@@ -167,7 +167,6 @@ class Service:
         self.chatbot_jobs = {}
         self.active_plans = {}
         self.schedule_changed = asyncio.Event()
-        self.schedule_startup_deadline = 0
         self.scheduled_destinations = WeakValueDictionary()
         self.clients = set()
         self.account_changes = asyncio.Lock()
@@ -269,7 +268,7 @@ class Service:
                 self.accounts[account]["_identity"] = result["identity"]
                 self.save_accounts()
         except BridgeError as error:
-            status = "unpaired" if error.code == "unpaired" else "offline"
+            status = {"unpaired": "unpaired", "timeout": "reconnecting"}.get(error.code, "offline")
             if account not in self.ready:
                 self.on_event({"event": "connection", "account": account, "status": status, "code": error.code})
         except (RuntimeError, OSError):
@@ -976,6 +975,7 @@ class Service:
     async def run_plan(self, turn, operation_id, action, accounts, *, scheduled=False):
         try:
             schedule = self.schedule_status(operation_id)
+            waiting = False
             for account, jobs in accounts.items():
                 for job in jobs:
                     payload = {key: value for key, value in job.items() if key != "_effect"}
@@ -989,16 +989,23 @@ class Service:
                             if schedule else contextlib.nullcontext())
                     async with lock:
                         self.check_active()
+                        connection = self.ready.get(account, {}).get("status")
                         available = account not in self.removing and (action in SETTINGS or
-                                     self.ready.get(account, {}).get("status") == "connected")
-                        await self.ledger.run(action, account, payload, operation_id, call,
-                                              available=available, target=target, turn=turn, effect_payload=effect,
-                                              retry_failures=not scheduled)
-            if scheduled:
+                                     connection == "connected")
+                        recovering = connection in (None, "connecting", "reconnecting")
+                        result = await self.ledger.run(action, account, payload, operation_id, call,
+                                                       available=available, target=target, turn=turn,
+                                                       effect_payload=effect, retry_failures=not scheduled,
+                                                       defer_unavailable=scheduled and (recovering or available))
+                        if result is DEFERRED_FOR_CONNECTION:
+                            waiting = True
+            results = self.ledger.status(operation_id)
+            if scheduled and not waiting:
+                if any(receipt["state"] in {"unconfirmed", "partial"} for receipt in results):
+                    results = await self.reconcile(operation_id)
                 with self.db:
                     self.db.execute("UPDATE scheduled_operations SET state='dispatched' WHERE id=?", (operation_id,))
-            results = self.ledger.status(operation_id)
-            if schedule and results and all(receipt["state"] == "done" for receipt in results):
+            if schedule and not waiting and results and all(receipt["state"] == "done" for receipt in results):
                 await self.release_scheduled_inputs(operation_id, accounts)
             return {"operation_id": operation_id, "running": False, "results": results}
         except (OSError, RuntimeError, ValueError) as error:
@@ -1028,9 +1035,6 @@ class Service:
                                     ("The scheduled accounts are no longer available.", operation_id))
                 continue
             if self.removing.intersection(accounts):
-                continue
-            if now < self.schedule_startup_deadline and any(
-                    self.ready.get(account, {}).get("status") != "connected" for account in accounts):
                 continue
             self.active_plans[operation_id] = set(accounts)
             task = asyncio.create_task(self.run_plan(operation_id, operation_id, plan["action"], accounts, scheduled=True))
@@ -1236,7 +1240,6 @@ class Service:
 
             background = [asyncio.create_task(self.watch()), asyncio.create_task(stop_on_transport_exit())]
             if reconnect:
-                self.schedule_startup_deadline = time.time() + 30
                 background += [asyncio.create_task(self.connect(account)) for account in self.accounts]
             background.append(asyncio.create_task(self.watch_schedules()))
             if started is not None:

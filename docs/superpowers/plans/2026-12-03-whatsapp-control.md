@@ -16,6 +16,16 @@ On 4 December 2026 at 20.44 WIB, the owner tool reported the account offline whi
 
 On macOS arm64 with Hermes Python 3.14.9 and Node 22.23.5, baseline `fdcd6b1` passed its existing 135 Python and 12 Node checks. The added recovery and status fixtures reproduced the reported gaps with simulated network events. The candidate passes 136 Python and 18 Node checks, plus Hermes plugin validation.
 
+### Recovery follow-up
+
+The owner chose to keep the plugin's Baileys bridge. On `9659533`, a stalled version lookup blocked an ordinary reconnect even after a successful connection. The scheduled-send fixture also showed that an account marked reconnecting could lose a due send by recording it as dispatched and unavailable. Keep two changes within the existing bridge and schedule ledger.
+
+- [x] Reuse the working version for the account. Test a stalled lookup on reconnect and a server rejection that requires a refresh before the next successful connection.
+- [x] Keep due jobs queued during temporary disconnects. Test device recovery, the offline-before-send race, recovery across restart with multiple accounts, terminal logout, and receipt reconciliation without replay.
+- [x] Verify both suites against the archived baseline and candidate.
+
+On macOS arm64 with Hermes Python 3.14.9 and Node 22.23.5, archive `9659533` passed its original 136 Python and 18 Node checks, but failed the added reconnect and due-send reproductions. The candidate passes 143 Python and 20 Node checks, JavaScript syntax validation, the Hermes public API import check, and native plugin validation. The fixtures exercise simulated sends and network conditions.
+
 ## WhatsApp scheduling
 
 The owner first asked to enable one group's replies for two hours. The subsequent scope includes selected or all groups and DMs, scheduled activation and pauses, and one-time outbound actions. Resolve local dates against the profile or host clock. Anchor relative requests to the original authenticated WhatsApp message. Use the existing owner tool and operation receipts.

@@ -36,8 +36,15 @@ let sockets = 0;
 let stanzas = 0;
 let versionLookups = 0;
 const compatibleVersion = [2, 3000, 9000000000];
+const refreshedVersion = [2, 3000, 9000000001];
+const reconnectVersion = process.env.WA_FIXTURE_RECONNECT_VERSION;
 export async function fetchLatestBaileysVersion() {
-  if (process.env.WA_FIXTURE_REQUIRE_WEB_VERSION === '1' && versionLookups++ > 0) {
+  const lookup = ++versionLookups;
+  if (reconnectVersion === '405' && lookup === 2) {
+    return { version: refreshedVersion, isLatest: true };
+  }
+  if (reconnectVersion && lookup > 1) return new Promise(() => {});
+  if (process.env.WA_FIXTURE_REQUIRE_WEB_VERSION === '1' && lookup > 1) {
     return { version: [2, 3000, 10], isLatest: false };
   }
   return { version: compatibleVersion, isLatest: true };
@@ -49,6 +56,10 @@ export default function makeSocket({auth, version}) {
   const ev = new EventEmitter();
   const ws = new EventEmitter();
   const index = ++sockets;
+  const expected = reconnectVersion === '405' && index >= 3 ? refreshedVersion : compatibleVersion;
+  if (reconnectVersion && String(version) !== String(expected)) {
+    throw Error('Unexpected WhatsApp protocol version for this connection attempt');
+  }
   const reconnect = process.env.WA_FIXTURE_RECONNECT;
   if ((reconnect === 'temporary-after-close' && index === 2)
       || (reconnect === 'temporary-on-start' && index === 1)) {
@@ -58,7 +69,13 @@ export default function makeSocket({auth, version}) {
   const image = {url:'https://example.invalid/image', caption:'original photo'};
   const message = (remoteJid,id,content) => ({key:{remoteJid,id}, message:content, messageTimestamp:1});
   function end() { ev.emit('connection.update',{connection:'close'}); }
+  const closeWith = (code) => ev.emit('connection.update', { connection: 'close',
+    lastDisconnect: { error: { output: { statusCode: code } } } });
   setImmediate(() => {
+    if (reconnectVersion === '405' && index === 2) {
+      closeWith(405);
+      return;
+    }
     if (index === 1 && reconnect === 'silent-on-start') return;
     if (index === 1 && reconnect === 'pairing-required') {
       ev.emit('connection.update', { qr: 'synthetic-new-pairing-required' });
@@ -69,9 +86,10 @@ export default function makeSocket({auth, version}) {
     ev.emit('creds.update',{});
     ev.emit('connection.update',{connection:'open'});
     const closeCode = reconnect === 'temporary-after-close' ? 408 : Number(reconnect);
-    if (index === 1 && Number.isFinite(closeCode)) {
-      setImmediate(() => ev.emit('connection.update', { connection: 'close',
-        lastDisconnect: { error: { output: { statusCode: closeCode } } } }));
+    if (reconnectVersion && (index === 1 || (reconnectVersion === '405' && index === 3))) {
+      setImmediate(() => closeWith(408));
+    } else if (index === 1 && Number.isFinite(closeCode)) {
+      setImmediate(() => closeWith(closeCode));
     }
     ev.emit('contacts.upsert', [
       { id: saved, name: 'Saved contact' },
@@ -303,6 +321,31 @@ async function waitForConnection(live, predicate) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   return connections;
+}
+
+for (const scenario of [
+  { mode: 'offline-lookup', codes: [408], connections: 2 },
+  { mode: '405', codes: [408, 405, 408], connections: 3 },
+]) {
+  test(`reuses a linked device protocol version through reconnects (${scenario.mode})`, { timeout: 10000 }, async (t) => {
+    const temp = await mkdtemp(path.join(tmpdir(), 'wa-reconnect-version-'));
+    t.after(() => rm(temp, { recursive: true, force: true }));
+    const live = bridge(temp, { ...process.env, WA_FIXTURE_RECONNECT_VERSION: scenario.mode });
+    try {
+      const paired = await live.request('pair');
+      assert.equal(paired.ok, true, paired.error);
+      const states = await waitForConnection(live,
+        (events) => events.filter(({ status }) => status === 'connected').length === scenario.connections);
+      assert.deepEqual(states.filter(({ status }) => status === 'reconnecting').map(({ code }) => code), scenario.codes);
+      assert.equal(states.filter(({ status }) => status === 'connected').length, scenario.connections);
+      const status = (await live.request('status')).result;
+      assert.equal(status.status, 'connected');
+      assert.deepEqual(status.identity, paired.result.identity);
+      assert.equal(live.events.filter(({ event }) => event === 'qr').length, 1);
+    } finally {
+      await live.close();
+    }
+  });
 }
 
 for (const failure of ['temporary-after-close', '500']) {

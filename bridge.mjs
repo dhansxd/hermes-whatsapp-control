@@ -507,6 +507,7 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
 }
 
 let lastKnownWebVersion;
+const WEB_VERSION_REJECTED = 405;
 
 async function resolveWebVersion() {
   let deadline;
@@ -528,7 +529,7 @@ async function resolveWebVersion() {
 }
 
 async function openSocket(entry) {
-  const version = await resolveWebVersion();
+  const version = entry.connectedWebVersion === undefined ? await resolveWebVersion() : entry.connectedWebVersion;
   if (sockets.get(entry.account) !== entry) return;
   const generation = Symbol();
   entry.authGeneration = generation;
@@ -626,6 +627,8 @@ async function openSocket(entry) {
         }
       }
       entry.identity = connected;
+      // Null records that the bundled Baileys version connected successfully.
+      entry.connectedWebVersion = version ?? null;
       entry.pairing = false;
       entry.failures = 0;
       publishStatus(entry, 'connected');
@@ -652,6 +655,7 @@ async function openSocket(entry) {
       closeEntry(entry, connectionError('Pair this account before connecting', 'unpaired'));
       return;
     }
+    if (code === WEB_VERSION_REJECTED) entry.connectedWebVersion = undefined;
     retryConnection(entry, code);
   });
 }

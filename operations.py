@@ -12,6 +12,7 @@ from .runtime import BridgeError
 SEND_ACTIONS = {"send_text", "send_media", "post_status", "forward_message"}
 RETRYABLE = {"rejected", "unavailable"}
 KNOWN_FAILURES = {"unavailable", "invalid", "rejected"}
+DEFERRED_FOR_CONNECTION = object()
 GROUP_ID = re.compile(r"[0-9]+(?:-[0-9]+)?@g\.us\Z")
 
 
@@ -157,7 +158,7 @@ class OperationLedger:
         return None
 
     async def run(self, action, account, payload, operation_id, call, *, available=True, target=None,
-                  turn=None, effect_payload=None, retry_failures=True):
+                  turn=None, effect_payload=None, retry_failures=True, defer_unavailable=False):
         _check_id(operation_id)
         chat = payload.get("chat")
         # Keep existing hashes stable for records from the initial release.
@@ -186,6 +187,8 @@ class OperationLedger:
                 # not granular enough to retry individual members or settings safely.
                 return _failure("unconfirmed", "A previous aggregate operation must be checked in WhatsApp.")
 
+        if not available and defer_unavailable:
+            return DEFERRED_FOR_CONNECTION
         message_id = "3EB0" + uuid.uuid4().hex[:18].upper() if action in SEND_ACTIONS | {"group_create"} else None
         state = "pending" if available else "unavailable"
         result = None if available else _failure(state, "WhatsApp account is offline or being removed.")
@@ -244,6 +247,11 @@ class OperationLedger:
             state, result = "pending", _failure("unconfirmed")
         finally:
             self._active.discard(key)
+        if state == "unavailable" and defer_unavailable:
+            # The bridge rejected the operation before sending. Leave this destination queued.
+            with self.db:
+                self.db.execute("DELETE FROM operations WHERE key=?", (key,))
+            return DEFERRED_FOR_CONNECTION
         self._record(key, signature, state, result, group_check)
         return result
 

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Reuse the last working WhatsApp Web version on routine Baileys reconnects, and refresh it when WhatsApp rejects the version.
+- Resume due scheduled sends that were waiting for a linked account to reconnect. Keep confirmed and unconfirmed receipts from earlier attempts.
+
 - Schedule chatbot availability and temporary pauses for selected WhatsApp contacts, selected groups, all chats of a type, or both. Set relative, one-time local, or weekly intervals.
 - Queue one-time messages, media, forwards, Status posts, and supported group changes. Keep the selected accounts and recipients, staged inputs, and existing operation receipts across gateway restarts.
 

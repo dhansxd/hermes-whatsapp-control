@@ -46,7 +46,7 @@ When one owner turn repeats a send to the same account and recipient, `duplicate
 
 While a send is unconfirmed, a later request with the same verified recipient and content points to the original operation. Unlinking one account removes its data from that operation. The operation ID still shows receipts for accounts that remain linked, and retries stay within those accounts and their originally selected recipients. If an older version already removed the plan, the surviving receipts can still be checked by operation ID.
 
-While the gateway is running, temporary disconnects are retried using the existing linked device. `hermes whatsapp-control status` shows each account's connection state and any disconnect code. If WhatsApp logs out the device or requires pairing again, run `hermes whatsapp-control repair shop` and scan the QR from the same account. Repair keeps the label, chatbot settings, and history and verifies the identity before replacing the pairing.
+While the gateway is running, temporary disconnects are retried using the existing linked device and the last WhatsApp Web version that connected for that account. A version rejection triggers a new lookup. `hermes whatsapp-control status` shows each account's connection state and any disconnect code. If WhatsApp logs out the device or requires pairing again, run `hermes whatsapp-control repair shop` and scan the QR from the same account. Repair keeps the label, chatbot settings, and history and verifies the identity before replacing the pairing.
 
 ## Chatbot behavior
 
@@ -71,7 +71,7 @@ Kirim perintah jadwal dari DM pemilik. Zona waktu mengikuti pengaturan Hermes at
 - “Besok pukul delapan, teruskan pesan ini ke grup Proyek.” Kirim pesan, media, dan forward bisa dijadwalkan ke chat pilihan, semua kontak tersinkron, semua grup, atau kedua jenis tujuan. Untuk Status, pilih audiens WhatsApp yang akan melihatnya.
 - “Dua jam lagi, unggah gambar ini sebagai Status.” Plugin menyimpan salinan lampiran dan mempertahankan akun serta tujuan saat jadwal dibuat. Jadwal dapat dilihat atau dibatalkan melalui Hermes sebelum mulai.
 
-Jadwal balasan berlaku untuk pesan baru. Jadwal kirim berjalan sekali. Jika gateway mati pada waktunya, jadwal yang belum dijalankan diproses saat gateway kembali. Hermes dapat melihat status per tujuan, termasuk pengiriman dengan hasil yang belum pasti.
+Jadwal balasan berlaku untuk pesan baru. Jika akun sedang menyambung ulang atau gateway mati saat jadwal kirim jatuh tempo, pengiriman yang belum dimulai tetap antre sampai akun terhubung. Akun lain yang sudah terhubung tetap memproses tujuannya. Jika hasil pengiriman belum pasti, Hermes mengecek tanda terima dari operasi yang sama.
 
 Ask Hermes to change ordinary settings in natural language, or run `configure` while the worker is running. This example enables replies to one example number, keeps group replies off, and pauses for an hour on handoff.
 

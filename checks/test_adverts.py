@@ -66,3 +66,29 @@ class AdvertTest(ControlFixture):
         self.assertEqual(self.sent[-1][2]["text"],"Iklan putih")
         await self.service.dispatch_scheduled(now+101)
         self.assertEqual(len(self.sent),4)
+
+    async def test_advert_audience_does_not_expand_into_all_groups(self):
+        await self.call("set_audience",audience_name="one",chats=[self.b])
+        with self.assertRaisesRegex(ValueError,"destination"):
+            await self.call("send_text",text="group?",audience_name="one",destination_scope="groups")
+        self.assertFalse(self.sent)
+
+    async def test_advert_alias_deduplication_when_directory_is_temporarily_empty(self):
+        self.service.bot._link_dm(self.event("one","guest",self.lid,sender_alt=self.a), self.a)
+        async def sparse(op, account, args=None):
+            if op == "contacts":
+                return []
+            return await self.transport(op,account,args)
+        self.service.bridge.call = sparse
+        await self.call("set_audience",audience_name="one",chats=[self.a,self.lid])
+        await self.call("send_text",text="once",audience_name="one")
+        self.assertEqual(len(self.sent),1)
+
+    async def test_advert_ad_only_enabled_during_generation(self):
+        await self.call("configure", policy={"group_mode":"all","require_mention":False})
+        async def change(**options):
+            await self.call("set_sales",chat=self.group,ad_only=True)
+            return self.model.return_value
+        self.model.side_effect = change
+        await self.receive("unrelated","test",self.group)
+        self.assertFalse(self.sent)

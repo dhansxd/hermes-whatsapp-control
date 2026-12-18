@@ -748,7 +748,7 @@ class Service:
             targets = None if saved_content and args.get("audience_name") else target_selection(action, args)
         else:
             if (action not in SEND or destination_scope not in ("groups", "all_chats")
-                    or args.keys() & {"chat", "chats"}):
+                    or args.keys() & {"chat", "chats", "audience_name"}):
                 raise ValueError("Select either specific chat destinations or one overall destination scope.")
             targets = ["*"]
         jobs = [args] if saved_content else self.operation_jobs(action, args, targets)
@@ -863,6 +863,12 @@ class Service:
                     raise ValueError("The owner command conversation does not use automatic DM replies.")
                 operations[account] = [{**jobs[0], "aliases": sorted(identities - {chat})}]
                 continue
+            if saved_content or conditional:
+                for target in recipients:
+                    if target.endswith("@lid"):
+                        resolved = self.bot._resolve_chat(account,target)
+                        if resolved != target:
+                            aliases.setdefault(target,resolved)
             selected = unique_recipients(recipients, aliases)
             if action == "post_status":
                 operations[account] = [{**jobs[0], "audience": list(selected.values()), "_effect": sorted(selected)}]
@@ -901,6 +907,8 @@ class Service:
             self.db.execute("""INSERT OR IGNORE INTO plans(id,turn,plan) SELECT ?,?,?
                 WHERE NOT EXISTS (SELECT 1 FROM operations WHERE operation_id=?)""",
                             (operation_id, turn, json.dumps(plan, ensure_ascii=False), operation_id))
+            if conditional:
+                self.followups.watch(operation_id, operations)
         _, _, saved = self.get_plan(operation_id, required=False)
         if saved is None:
             raise ValueError("The original plan is unavailable. Only receipt status can be checked.")
@@ -1170,7 +1178,6 @@ class Service:
                                     (json.dumps(staged, ensure_ascii=False), operation_id))
                     self.db.execute("INSERT INTO scheduled_operations VALUES (?, ?, 'queued', NULL)",
                                     (operation_id, plan["run_at"]))
-                    self.followups.watch(operation_id, staged["accounts"])
             except (OSError, RuntimeError, ValueError):
                 await self.release_scheduled_inputs(operation_id, plan["accounts"])
                 raise

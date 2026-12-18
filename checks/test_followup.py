@@ -119,3 +119,13 @@ class FollowupTest(ControlFixture):
         await self.call("send_text",chat=self.a,text="manual via owner tool")
         await self.service.dispatch_scheduled(self.when)
         self.assertEqual(len(self.sent),1)
+
+    async def test_followup_buyer_reply_between_prepare_and_execute(self):
+        self.sync()
+        now = int(time.time())
+        job = await self.service.owner("one","prepare",{"action":"send_text", "if_unanswered":True,
+            "text":"check", "chat":self.a, "run_after_seconds":60, "_command_sent_at":now})
+        await self.receive("buyer","reply")
+        await self.service.owner("one","execute",{"operation_id":job["operation_id"]})
+        await self.service.dispatch_scheduled(now+65)
+        self.assertFalse(self.sent)

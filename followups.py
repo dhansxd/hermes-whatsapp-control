@@ -91,7 +91,7 @@ class Followups:
         for stamp, raw in self.db.execute("""SELECT run_at,plan FROM scheduled_operations JOIN plans USING(id)
                 WHERE state='queued' AND run_at>=? ORDER BY run_at""", (now,)):
             for job in json.loads(raw)["accounts"].get(account, ()):
-                if job.get("_owner_reminder"):
+                if job.get("_owner_reminder") and job["chat"] == self.service.bot_settings(account).get("_owner_dm"):
                     when = datetime.fromtimestamp(stamp, _zone(timezone))
                     lines.append(f"Janji {when:%d/%m %H:%M} · {job['text']}")
         return "\n".join(lines)

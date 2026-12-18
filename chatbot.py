@@ -811,6 +811,9 @@ class Chatbot:
 
     def _can_answer(self, batch, chat, aliases):
         account = batch.events[0]["account"]
+        if (self.customers and chat.endswith("@g.us") and self.customers.rule(account, chat, "sales").get("ad_only")
+                and not all(event.get("_ad") for event in batch.events)):
+            return False
         return (not batch.interrupted
                 and self._flow_rule(account, self._settings_for(account) or {}, chat, aliases) == batch.options
                 and all(self._can_reply(event, chat, batch.generation) for event in batch.events))

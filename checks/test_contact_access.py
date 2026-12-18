@@ -5,9 +5,10 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +59,8 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
     async def bridge(self, action, account, payload=None):
         if action == "contacts":
             return self.contact_records
+        if action == "group_list":
+            return [{"id": self.group, "subject": "Toko"}]
         self.assertEqual(action, "send_text")
         self.sends.append((account, payload["chat"], payload["text"]))
         return {"status": "accepted", "message_id": payload["message_id"]}
@@ -76,6 +79,190 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         result = await self.service.execute_operation(turn, plan["operation_id"], retry=False)
         self.assertEqual(result["results"][0]["state"], "done")
         return result
+
+    async def persona(self, turn, instructions=None, **selection):
+        action = "set_persona" if instructions is not None or "source_chat" in selection else "clear_persona"
+        if instructions is not None:
+            selection["instructions"] = instructions
+        plan = await self.service.owner(turn, "prepare", {"action": action, **selection})
+        result = await self.service.owner(turn, "execute", {"operation_id": plan["operation_id"]})
+        self.assertEqual(result["results"][0]["state"], "done", result)
+
+    async def test_persona_scopes_apply_to_the_actual_model_call(self):
+        self.service.accounts["shop"].update(dm_mode="all", group_mode="all", require_mention=False)
+        self.llm.acomplete_structured = AsyncMock(side_effect=self.chat_reply)
+        other = "103@g.us"
+        await self.persona("all", "Short.", persona_scope="all")
+        await self.persona("dms", "Indonesian.", persona_scope="dm")
+        await self.persona("groups", "Professional.", persona_scope="group")
+        await self.persona("pair", "Friends.", chats=[self.a, self.b])
+        await self.persona("shops", "Admin.", chats=[self.group, other])
+        before = await self.service.owner("view", "get_persona", {"chats": [self.a, self.b, self.group, other]})
+        for target in [self.a, self.b, self.group, other]:
+            style = "Admin." if target.endswith("@g.us") else "Friends."
+            self.assertTrue(before["shop"][target]["system_prompt"].endswith(style))
+        await self.persona("rina", "Jawa ngoko.", chat="15550100101")
+        await self.persona("shop", "Formal.", chat=self.group)
+        await self.persona("mixed", "Sales.", chats=[other, self.b])
+        for chat, expected in (
+            (self.a, "Short.\n\nIndonesian.\n\nJawa ngoko."),
+            (self.a_lid, "Short.\n\nIndonesian.\n\nJawa ngoko."),
+            (self.group, "Short.\n\nProfessional.\n\nFormal."),
+            (self.b, "Short.\n\nIndonesian.\n\nSales."),
+            (other, "Short.\n\nProfessional.\n\nSales."),
+            ("15550100999@s.whatsapp.net", "Short.\n\nIndonesian."),
+            ("104@g.us", "Short.\n\nProfessional."),
+        ):
+            with self.subTest(chat=chat):
+                group = chat if chat.endswith("@g.us") else None
+                await self.message("msg-" + chat, self.a if group else chat, group=group)
+                call = self.llm.acomplete_structured.await_args.kwargs
+                self.assertEqual(call["system_prompt"], expected)
+                self.assertIn("unless", call["instructions"])
+                effective = await self.service.owner("read", "get_persona", {"chat": chat})
+                self.assertEqual(effective["shop"][chat]["system_prompt"], expected)
+        self.assertEqual(self.llm.acomplete_structured.await_count, 7)
+        await self.message("separate", self.a, account="personal")
+        self.assertEqual(self.llm.acomplete_structured.await_args.kwargs["system_prompt"],
+                         "You are a helpful WhatsApp chatbot.")
+
+    async def test_persona_edit_snapshot_and_clear_after_restart(self):
+        self.service.configure(["shop"], {"instructions": "Global."}, local=False)
+        await self.persona("kind", "DM.", persona_scope="dm")
+        await self.persona("first", "Ngoko.", chat=self.a_lid)
+        for _ in range(2):
+            await self.persona("add", "No emoji.", chats=[self.a, self.a_lid], persona_mode="append")
+        before = await self.service.owner("view", "get_persona", {"chat": self.a})
+        rule = before["shop"][self.a]
+        self.assertEqual(rule["sources"], ["all", "dm", self.a])
+        self.assertEqual(rule["system_prompt"], "Global.\n\nDM.\n\nNgoko.\n\nNo emoji.")
+        await self.persona("snapshot", source_chat=self.a, chats=[self.b, self.group])
+        await self.persona("replace", "Jawa.", persona_mode="only", chat=self.a)
+        await self.persona("append", "Singkat.", persona_mode="append", chat=self.a)
+        await self.persona("global", "Updated.", persona_scope="all")
+        self.assertEqual(self.service.accounts["shop"]["instructions"], "Updated.")
+        self.contact_records.clear()
+        restored = Service(self.root, self.llm, lambda: True)
+        self.addCleanup(restored.ledger.close)
+        self.addCleanup(restored.bot.close)
+        restored.bridge.call = self.bridge
+        self.service = restored
+        output = await restored.owner("read", "get_persona", {"chats": [self.a_lid, self.b, self.group]})
+        self.assertEqual(output["shop"][self.a_lid]["system_prompt"], "Jawa.\n\nSingkat.")
+        for target in (self.b, self.group):
+            self.assertEqual(output["shop"][target]["system_prompt"], rule["system_prompt"])
+        await self.persona("remove", chat=self.a_lid)
+        output = await restored.owner("read", "get_persona", {"chat": self.a})
+        self.assertEqual(output["shop"][self.a]["system_prompt"], "Updated.\n\nDM.")
+        await self.persona("remove-kind", persona_scope="dm")
+        await self.persona("remove-all", persona_scope="all")
+        output = await restored.owner("read", "get_persona", {"chat": self.a})
+        self.assertEqual(output["shop"][self.a]["system_prompt"], "You are a helpful WhatsApp chatbot.")
+        self.assertEqual(set((await restored.owner("list", "get_persona", {}))["shop"]), {self.b, self.group})
+        self.assertEqual(self.sends, [])
+
+    async def test_persona_never_opens_access_or_cancels_a_pause(self):
+        await self.persona("off", "Hi.", chats=[self.a, self.group])
+        await self.message("off", self.a)
+        self.service.configure(["shop"], {"dm_mode": "all", "group_mode": "all"}, local=False)
+        self.service.bot.handle_manual_reply({
+            "event": "message", "id": "manual", "chat": self.a, "chat_type": "dm", "account": "shop",
+            "live": True, "from_me": True, "manual_outbound": True, "timestamp": time.time(),
+        })
+        await self.apply_schedule("closed", {"action": "set_reply_schedule", "schedule_mode": "active",
+                                  "chat": self.b, "starts_at_local": "2099-01-01T00:00+00:00"})
+        await self.persona("while-closed", "Bye.", chats=[self.a, self.group, self.b])
+        await self.message("paused", self.a)
+        await self.message("closed", self.b)
+        await self.message("mention", self.a, group=self.group)
+        self.assertEqual(self.sends, [])
+
+    async def test_persona_lid_only_rule_does_not_follow_a_reassigned_lid(self):
+        self.contact_records.clear()
+        self.service.accounts["shop"]["dm_mode"] = "all"
+        self.llm.acomplete_structured = AsyncMock(side_effect=self.chat_reply)
+        await self.persona("lid", "Private.", chat=self.a_lid)
+        await self.message("one", self.a_lid, alternative=self.a)
+        await self.message("two", self.a)
+        await self.message("three", self.a_lid, alternative=self.b)
+        self.assertEqual([c.kwargs["system_prompt"] for c in self.llm.acomplete_structured.await_args_list],
+                         ["Private.", "Private.", "You are a helpful WhatsApp chatbot."])
+        await self.persona("new-owner", "Public.", chat=self.b, persona_mode="append")
+        await self.message("four", self.b)
+        self.assertEqual(self.llm.acomplete_structured.await_args.kwargs["system_prompt"], "Public.")
+
+    async def test_persona_retains_old_phone_rule_when_an_alias_moves(self):
+        self.service.accounts["shop"]["dm_mode"] = "all"
+        await self.persona("phone", "First.", chat=self.a)
+        await self.message("learn", self.a_lid, alternative=self.a)
+        await self.message("move", self.a_lid, alternative=self.b)
+        self.contact_records[:] = [{"id": self.a_lid, "phone": self.b}]
+        await self.persona("other", "Second.", chat=self.a_lid, persona_mode="append")
+        output = await self.service.owner("read", "get_persona", {"chats": [self.a, self.b, self.a_lid]})
+        self.assertEqual(output["shop"][self.a]["system_prompt"], "First.")
+        for target in [self.b, self.a_lid]:
+            self.assertEqual(output["shop"][target]["system_prompt"], "Second.")
+
+    async def test_persona_legacy_settings_survive_upgrade_without_rewriting(self):
+        legacy = {"shop": {"instructions": "Short.", "dm_mode": "all", "history_limit": 0}}
+        write_json(self.root / "accounts.json", legacy)
+        restored = Service(self.root, self.llm, lambda: True)
+        self.addCleanup(restored.ledger.close)
+        self.addCleanup(restored.bot.close)
+        restored.bridge.call = self.bridge
+        self.service = restored
+        self.llm.acomplete_structured = AsyncMock(side_effect=self.chat_reply)
+        await self.message("legacy", self.a)
+        self.assertEqual(self.llm.acomplete_structured.await_args.kwargs["system_prompt"], "Short.")
+        self.assertEqual(read_json(self.root / "accounts.json"), legacy)
+        await self.persona("upgrade", "Friendly.", chat=self.a)
+        await self.message("updated", self.a)
+        self.assertEqual(self.llm.acomplete_structured.await_args.kwargs["system_prompt"], "Short.\n\nFriendly.")
+        await self.persona("clear", chat=self.a)
+        await self.message("old-style", self.a)
+        self.assertEqual(self.llm.acomplete_structured.await_args.kwargs["system_prompt"], "Short.")
+        self.assertEqual(restored.accounts["shop"]["history_limit"], 0)
+
+    async def test_persona_owner_tool_applies_in_one_turn_without_a_reviewer(self):
+        session = {"PLATFORM": "whatsapp", "CHAT_TYPE": "dm", "CHAT_ID": self.owner,
+                   "USER_ID": self.owner, "ACTOR_ID": self.owner, "MESSAGE_ID": "request"}
+        modules = {
+            "gateway.session_context": SimpleNamespace(
+                get_session_env=lambda key: session.get(key.removeprefix("HERMES_SESSION_"), "")),
+            "hermes_constants": SimpleNamespace(get_hermes_home=lambda: self.home),
+        }
+        self.service.accounts = {"shop": {}}
+        write_json(self.root / "setup.json", {"owner": self.owner_number})
+        ctx = MagicMock(profile_name="default", plugin_id="hermes-whatsapp-control")
+        ctx.llm.acomplete_structured = AsyncMock(side_effect=AssertionError("Unexpected model call"))
+
+        async def worker(root, verb, request):
+            self.assertEqual(verb, "owner")
+            return await self.service.owner(**request)
+
+        with patch.dict(sys.modules, modules), patch("wa_contact_access_test.runtime.request_worker", worker), \
+                patch("wa_contact_access_test.runtime.active_install", return_value=True):
+            PLUGIN.register(ctx)
+            _, _, schema, handler = ctx.register_tool.call_args.args
+            properties = schema["parameters"]["properties"]
+            self.assertTrue({"get_persona", "set_persona", "clear_persona"} <= set(properties["action"]["enum"]))
+            self.assertTrue({"persona_scope", "instructions", "persona_mode"} <= properties.keys())
+            hooks = dict(call.args for call in ctx.register_hook.call_args_list)
+            hooks["pre_llm_call"](task_id="owner", turn_id="turn", conversation_history=[
+                {"platform_message_id": "request", "role": "user", "content": "Pakai ngoko untuk Rina."}])
+            middleware = ctx.register_middleware.call_args.args[1]
+
+            async def dispatch(action, **fields):
+                args = {"action": action, "chat": self.a, **fields}
+                return json.loads(await middleware("whatsapp_control", args,
+                    lambda data: asyncio.create_task(handler(data, task_id="owner")), turn_id="turn"))
+
+            self.assertEqual((await dispatch("set_persona", instructions="Ngoko."))["results"][0]["state"], "done")
+            self.assertEqual((await dispatch("get_persona"))["shop"][self.a]["system_prompt"], "Ngoko.")
+            self.assertEqual((await dispatch("clear_persona"))["results"][0]["state"], "done")
+            self.assertEqual((await dispatch("get_persona"))["shop"][self.a]["sources"], ["default"])
+            ctx.llm.acomplete_structured.assert_not_awaited()
+            self.assertEqual(self.sends, [])
 
     async def test_background_dm_model_uses_its_hermes_profile_scope(self):
         scope = ContextVar("fixture_profile_model_scope", default=None)

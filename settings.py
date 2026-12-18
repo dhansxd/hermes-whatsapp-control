@@ -8,6 +8,7 @@ from pathlib import Path
 
 PLUGIN = "hermes-whatsapp-control"
 SCHEDULE_ACTIONS = {"set_reply_schedule", "clear_reply_schedule"}
+PERSONA_ACTIONS = {"set_persona", "clear_persona"}
 ACCOUNT = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 PHONE = re.compile(r"[1-9][0-9]{5,14}\Z")
 JID = re.compile(r"[0-9]+(?:-[0-9]+)?@(?:s\.whatsapp\.net|lid|g\.us)\Z")

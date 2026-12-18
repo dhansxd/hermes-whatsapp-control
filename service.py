@@ -21,15 +21,16 @@ from .reply_schedule import get_local_time, make_run_time, make_schedule
 from .runtime import Bridge, BridgeError, MAX_FRAME, encode_frame, socket_dir
 from .scheduled_media import remove_scheduled_attachment, stage_attachment
 from .settings import (
-    JID, SCHEDULE_ACTIONS, account_id, control_configured, effective_default_account, phone_number, policy_patch,
-    private_dir, read_json, write_json,
+    JID, PERSONA_ACTIONS, SCHEDULE_ACTIONS, account_id, control_configured, effective_default_account,
+    phone_number, policy_patch, private_dir, read_json, write_json,
 )
 
 
 SEND = {"send_text", "send_media", "forward_message"}
 MUTATIONS = SEND | {"post_status", "group_create", "group_members", "group_settings"}
-READS = {"group_metadata", "group_list", "contacts", "recent_messages", "pauses", "policy"}
-SETTINGS = {"configure", "set_default", "pause", "extend_pause", "resume", "set_dm_reply"} | SCHEDULE_ACTIONS
+READS = {"group_metadata", "group_list", "contacts", "recent_messages", "pauses", "policy", "get_persona"}
+SETTINGS = ({"configure", "set_default", "pause", "extend_pause", "resume", "set_dm_reply"}
+            | SCHEDULE_ACTIONS | PERSONA_ACTIONS)
 logger = logging.getLogger(__name__)
 
 
@@ -115,15 +116,15 @@ def window_aliases(windows, identities):
     return identities | {jid for jid, window in windows.items() if window.get("contact", jid) in contacts}
 
 
-def schedule_targets(args):
-    scope = args.get("schedule_scope")
+def scoped_targets(args, field):
+    scope = args.get(field)
     chats = args.get("chats", [args["chat"]] if args.get("chat") else None)
     if scope is not None:
         if scope not in ("dm", "group", "all") or chats is not None:
-            raise ValueError("Select either specific chats or one overall schedule scope.")
-        return ["dm", "group"] if scope == "all" else [scope]
+            raise ValueError("Select either specific chats or one overall scope.")
+        return ["dm", "group"] if field == "schedule_scope" and scope == "all" else [scope]
     if not isinstance(chats, list) or not chats:
-        raise ValueError("Select the chats for this schedule.")
+        raise ValueError("Select the chats or a scope.")
     return sorted({whatsapp_id(chat) for chat in chats})
 
 
@@ -478,6 +479,18 @@ class Service:
         return {"accounts": accounts, "updated": sorted(normalized)}
 
     async def account_read(self, account, action, args):
+        if action == "get_persona":
+            settings = self.accounts[account]
+            if not args.keys() & {"chat", "chats", "persona_scope"}:
+                saved = {key: rule for key, rule in settings.get("personas", {}).items()
+                         if rule.get("contact", key) == key}
+                if settings.get("instructions"):
+                    saved["all"] = {"instructions": settings["instructions"]}
+                return saved
+            targets = scoped_targets(args, "persona_scope")
+            aliases = await self.resolve_dm_targets(account, targets, {})
+            return {target: self.bot.effective_persona(account, settings, target, aliases.get(target, ()))
+                    for target in targets}
         if action == "pauses":
             if args.get("chat"):
                 return {"paused_until": self.bot.paused_until(account, whatsapp_id(args["chat"])) or None}
@@ -495,11 +508,21 @@ class Service:
             return [{"policy": policy_patch(args.get("policy"))}]
         if action == "set_default":
             return [{}]
+        if action in PERSONA_ACTIONS:
+            job = {"persona_targets": scoped_targets(args, "persona_scope")}
+            if action == "set_persona":
+                if args.get("source_chat"):
+                    job["source_chat"] = whatsapp_id(args["source_chat"])
+                else:
+                    if not isinstance(args.get("instructions"), str) or not args["instructions"].strip():
+                        raise ValueError("Provide persona instructions or a source chat.")
+                    job.update(instructions=args["instructions"], persona_mode=args.get("persona_mode", "inherit"))
+            return [job]
         if action in SCHEDULE_ACTIONS:
             mode = args.get("schedule_mode")
             if mode not in ("active", "pause") and (action == "set_reply_schedule" or mode is not None):
                 raise ValueError("Select an active or pause schedule.")
-            job = {"schedule_targets": schedule_targets(args), "schedule_mode": mode}
+            job = {"schedule_targets": scoped_targets(args, "schedule_scope"), "schedule_mode": mode}
             if action == "set_reply_schedule":
                 job["window"] = make_schedule(args)
             return [job]
@@ -646,8 +669,23 @@ class Service:
         all_contacts = targets == ["*"] and destination_scope != "groups"
         operations, contact_lists = {}, {}
         for account in accounts:
-            if action in SCHEDULE_ACTIONS:
-                operations[account] = [await self.resolve_schedule_targets(account, jobs[0], contact_lists)]
+            if action in SCHEDULE_ACTIONS | PERSONA_ACTIONS:
+                job = dict(jobs[0])
+                if action in SCHEDULE_ACTIONS:
+                    aliases = await self.resolve_dm_targets(account, job["schedule_targets"], contact_lists,
+                                                            self.accounts[account].get("reply_schedules", {}))
+                    if aliases:
+                        job["schedule_aliases"] = aliases
+                else:
+                    source = job.get("source_chat")
+                    selected = job["persona_targets"] + ([source] if source else [])
+                    aliases = await self.resolve_dm_targets(account, selected, contact_lists)
+                    job["persona_aliases"] = aliases
+                    if source:
+                        snapshot = self.bot.effective_persona(account, self.accounts[account], source,
+                                                              aliases.get(source, ()))
+                        job.update(instructions=snapshot["system_prompt"], persona_mode="only")
+                operations[account] = [job]
                 continue
             groups = set()
             if destination_scope is not None:
@@ -728,27 +766,28 @@ class Service:
             raise ValueError("An account from this operation was unlinked. Use a new request to send again.")
         return self.preview(operation_id, saved)
 
-    async def resolve_schedule_targets(self, account, job, contact_lists):
-        dm_targets = [target for target in job["schedule_targets"]
+    async def resolve_dm_targets(self, account, targets, contact_lists, schedules=None):
+        dm_targets = [target for target in targets
                       if "@" in target and not target.endswith("@g.us")]
         if not dm_targets:
-            return job
+            return {}
         records = []
         with contextlib.suppress(RuntimeError, OSError):
             records = results_list(await self.bridge.call("contacts", account), "contacts")
         contact_lists[account] = records
         aliases = recipient_aliases(records)
-        schedules = self.accounts[account].get("reply_schedules", {})
         identities_by_target = {}
         for target in dm_targets:
             identities = self.bot.dm_identities(account, target, aliases.get(target))
             identities.update(lid for lid, phone in aliases.items() if phone in identities)
-            identities = window_aliases(schedules, self.bot.dm_identities(account, *identities))
+            identities = self.bot.dm_identities(account, *identities)
+            if schedules:
+                identities = window_aliases(schedules, identities)
             directory_phones = {aliases[lid] for lid in identities if lid in aliases}
             if conflicting_dm_contact(identities | directory_phones):
                 raise ValueError("This contact has conflicting phone and LID mappings.")
             identities_by_target[target] = sorted(identities)
-        return {**job, "schedule_aliases": identities_by_target}
+        return identities_by_target
 
     async def target_names(self, operations, action, all_contacts, contact_lists):
         lookup = {}
@@ -758,6 +797,8 @@ class Service:
             targets.update(jid for job in jobs for field in ("participants", "audience", "aliases") for jid in job.get(field, []))
             if action in SCHEDULE_ACTIONS:
                 targets.update(chat for chat in jobs[0]["schedule_targets"] if "@" in chat)
+            if action in PERSONA_ACTIONS:
+                targets.update(chat for chat in jobs[0]["persona_targets"] if "@" in chat)
             if all_contacts:
                 targets = {job["source_chat"] for job in jobs if "source_chat" in job}
             if action == "configure":
@@ -1070,6 +1111,8 @@ class Service:
             return {"default_account": account}
         if action in SCHEDULE_ACTIONS:
             return self.apply_schedule(account, payload)
+        if action in PERSONA_ACTIONS:
+            return self.apply_persona(account, payload)
         if action == "set_dm_reply":
             settings = self.accounts[account]
             enabled, chat = payload["enabled"], payload["chat"]
@@ -1119,6 +1162,47 @@ class Service:
             return {"paused_until": None}
         pause = self.bot.extend_pause if action == "extend_pause" else self.bot.pause
         return {"paused_until": pause(account, chat, seconds)}
+
+    def apply_persona(self, account, payload):
+        settings = self.accounts[account]
+        rules = dict(settings.get("personas", {}))
+        updates = {}
+        seen = set()
+        for target in payload["persona_targets"]:
+            aliases = payload["persona_aliases"].get(target)
+            ids = self.bot.dm_identities(account, *aliases) if aliases else {target}
+            previous = self.bot.contact_persona(account, ids, rules) if aliases else rules.get(target, {})
+            if aliases and previous.get("contact"):
+                ids.update(window_aliases(rules, {previous["contact"]}))
+            if conflicting_dm_contact(ids):
+                raise BridgeError("This contact has conflicting phone and LID mappings.", "invalid")
+            canonical = next((jid for jid in ids if jid.endswith("@s.whatsapp.net")), target)
+            if canonical in seen:
+                continue
+            seen.add(canonical)
+            text = payload.get("instructions", "")
+            mode = payload.get("persona_mode")
+            if target == "all":
+                if mode == "append" and settings.get("instructions"):
+                    text = settings["instructions"] + "\n\n" + text
+                updates["instructions"] = text
+                continue
+            if mode == "append" and previous:
+                text = previous["instructions"] + "\n\n" + text
+            rule = {"instructions": text}
+            if mode == "only" or (mode == "append" and previous.get("only")):
+                rule["only"] = True
+            if aliases:
+                rule["contact"] = canonical
+            for identifier in ids:
+                if text:
+                    rules[identifier] = rule
+                else:
+                    rules.pop(identifier, None)
+            updates["personas"] = rules
+        write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, **updates}})
+        settings.update(updates)
+        return {"persona_targets": sorted(seen)}
 
     def apply_schedule(self, account, payload):
         settings = self.accounts[account]

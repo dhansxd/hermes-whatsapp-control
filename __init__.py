@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import shutil
 
-from .settings import PLUGIN, JID, SCHEDULE_ACTIONS, control_configured, phone_number, read_json
+from .settings import PLUGIN, JID, PERSONA_ACTIONS, SCHEDULE_ACTIONS, control_configured, phone_number, read_json
 from .owner_request import OwnerTurns
 
 
@@ -15,9 +15,10 @@ OWNER_ACTIONS = {
     "send_text", "send_media", "forward_message", "post_status", "recent_messages",
     "group_create", "group_members", "group_metadata", "group_list", "group_settings", "contacts",
     "operation_status", "retry_operation", "set_dm_reply", "local_time", "scheduled_operations", "cancel_scheduled",
-} | SCHEDULE_ACTIONS
+    "get_persona",
+} | SCHEDULE_ACTIONS | PERSONA_ACTIONS
 READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata", "group_list", "contacts",
-                "operation_status", "local_time", "scheduled_operations"}
+                "operation_status", "local_time", "scheduled_operations", "get_persona"}
 SCHEMA = {
     "name": "whatsapp_control",
     "description": (
@@ -33,6 +34,11 @@ SCHEMA = {
         "asks to enable or disable automatic replies for that contact. For a timed permission pass the "
         "requested start delay and/or duration in seconds. Tomorrow means 86400 seconds after the "
         "owner's message. "
+        "Use set_persona with instructions to change chatbot style without enabling replies. "
+        "Target chat, chats (DMs and groups together allowed), or persona_scope. More specific rules take priority. "
+        "To copy a chat's effective persona once, pass source_chat instead of instructions. "
+        "Use clear_persona to revert the selected scope, get_persona to inspect effective instructions and sources "
+        "or get_persona without targets to list saved rules. "
         "Use set_reply_schedule to make chatbot replies active only during a window, or to pause replies during "
         "a window and resume their existing policy afterward. Pass schedule_mode active or pause, and either "
         "chats with the selected group IDs or contact phones/LIDs, or schedule_scope for all groups, all DMs, or both. "
@@ -63,6 +69,11 @@ SCHEMA = {
             "destination_scope": {"type": "string", "enum": ["groups", "all_chats"],
                                   "description": "For outbound chat sends or forwards. Select all groups or all synced contacts and groups."},
             "enabled": {"type": "boolean", "description": "For set_dm_reply, enable or disable automatic replies for the selected contact."},
+            "persona_scope": {"type": "string", "enum": ["dm", "group", "all"],
+                              "description": "All DMs, all groups, or the account, including future chats."},
+            "instructions": {"type": "string", "description": "Owner's free-form chatbot persona for set_persona."},
+            "persona_mode": {"type": "string", "enum": ["inherit", "only", "append"],
+                             "description": "By default replace the selected rule and inherit broader rules. Use only for standalone instructions, append to add to the existing rule."},
             "start_after_seconds": {"type": "integer",
                                     "description": "Relative start from the owner's original message. Set_reply_schedule accepts past starts as negative seconds."},
             "duration_seconds": {"type": "integer", "minimum": 1,

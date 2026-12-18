@@ -568,6 +568,15 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.downloaded[-1].exists())
         self.assertEqual(len(self.sent), 1)
 
+    async def test_persona_survives_image_fallback(self):
+        self.settings["shop"].update(image_enabled=True, personas={
+            "62811@s.whatsapp.net": {"instructions": "Pakai bahasa Jawa."},
+        })
+        self.model.reject_image = True
+        await self.bot.handle_event(self.event("image-persona", media={"type": "image"}))
+        self.assertEqual([call["system_prompt"] for call in self.model.calls], ["Pakai bahasa Jawa."] * 2)
+        self.assertIn("Do not infer", self.model.calls[-1]["instructions"])
+
     async def test_image_fallback_uses_the_same_chatbot_task(self):
         self.settings["shop"]["image_enabled"] = True
         self.model.reject_image = True

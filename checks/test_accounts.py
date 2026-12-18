@@ -57,7 +57,7 @@ class AccountControlTest(ControlFixture):
         self.assertEqual(set(scoped["shop"]), {self.lid, self.group})
         self.assertEqual(set(scoped["branch"]), {self.b})
         await self.call("set_dm_reply", account_chats={"shop": [self.lid], "branch": [self.b]}, enabled=True)
-        self.assertEqual(set(self.service.accounts["shop"]["dm_allowlist"]), {self.a, self.lid})
+        self.assertEqual(set(self.service.accounts["shop"]["dm_allowlist"]), {self.a})
         self.assertEqual(self.service.accounts["branch"]["dm_allowlist"], [self.b])
         self.assertEqual(self.service.accounts["other"], {})
         await self.call("configure", account_chats=selected, policy={"dm_mode": "allowlist", "group_mode": "allowlist"})

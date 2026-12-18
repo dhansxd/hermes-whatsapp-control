@@ -35,6 +35,7 @@ class Customers:
         self.inbox.forget(account)
         self.products.forget(account)
         self.ads.forget(account)
+        self.shop.orders.forget(account)
 
     def key(self, account, chat, sender=""):
         # A group participant's LID may have changed hands since the last DM.
@@ -154,7 +155,7 @@ class Customers:
         source = event.get("quote_id")
         product = self.ads.lookup(account, chat, source) if not author or author in own else None
         if not product:
-            return not rule.get("ad_only")
+            return not chat.endswith("@g.us") or not rule.get("ad_only")
         event["_ad"] = product
         if not self._excluded(account, chat, event=event):
             self.ads.record(account, chat, source, "reply", event["id"], _chat_key(event, sender=True))

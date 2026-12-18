@@ -31,6 +31,9 @@ SCHEMA = {
         "Run explicit WhatsApp owner commands without asking again. "
         "Use set_inbox to retain selected customer messages within history_limit, inbox for waiting times and topic hints, "
         "search_inbox for source messages and transcripts (omit query to interpret by meaning). "
+        "Use set_store with store to merge checkout settings, clear_store to stop and store to inspect. "
+        "Use orders with optional order_id, chat and order_state. record_payment takes order_id and receipt from the owner or merchant only. "
+        "process_order checks the payment or resumes a specific fulfillment. "
         "Use update_customer for state, notes, labels and product agreements. With draft_context write the draft only in this owner DM. "
         "Use link_catalog with catalog to share a named catalogue across chosen accounts, unlink_catalog to detach, "
         "catalogs to list links. To share old private items pass product_ids when linking their original account. Other accounts see Catalog/ID. set_pricing with pricing targets product_id, catalog "
@@ -120,6 +123,10 @@ SCHEMA = {
             "since": {"type":"number", "description":"Unix seconds, inclusive."},
             "before": {"type":"number", "description":"Unix seconds, exclusive."},
             "query": {"type":"string"},
+            "store": {"type":"object","description":"Store fields recipient, transfer, instructions, contact, qris image path, optional qris_tool, proof_tool, proof_ttl_seconds, payment_tool, auto_buy, supplier_tool. Use null to remove a field."},
+            "order_id":{"type":"string"},
+            "order_state":{"type":"string"},
+            "receipt":{"type":"object","description":"Merchant transaction with order_id, amount (integer IDR), currency, recipient, paid_at (zoned ISO), status paid and unique reference."},
             "product_id": {"type":"string"},
             "catalog": {"type":"string", "description":"Shared catalogue name. Use Catalog/ID for linked products."},
             "pricing": {"type":"object","description":"One unit rule: fixed rupiah, add rupiah or percent on cost plus fee. Empty object clears. link_catalog sets base price rule."},
@@ -391,6 +398,8 @@ def register(ctx):
             if action in READ_ACTIONS or action == "cancel_scheduled":
                 result = await worker(action, args)
             else:
+                if action == "set_store" and (args.get("store") or {}).get("qris"):
+                    args = {**args, "store": {**args["store"], "qris":attachment_path(args["store"]["qris"],root)}}
                 if action == "save_product" and args.get("product"):
                     args = {**args, "product": {k: attachment_path(v, root) if k in {"photo", "video"} and v else v
                                                 for k, v in args["product"].items()}}

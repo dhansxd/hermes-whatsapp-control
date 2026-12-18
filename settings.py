@@ -15,6 +15,8 @@ FLOW_ACTIONS = {"set_flow", "clear_flow"}
 REPORT_ACTIONS = {"set_report", "clear_report"}
 CUSTOMER_READ = {"inbox", "search_inbox", "draft_context", "products", "catalogs", "refresh_products"}
 CUSTOMER_WRITE = {"update_customer", "save_product", "delete_product", "link_catalog", "unlink_catalog", "set_pricing"}
+CUSTOMER_READ.update({'store','orders'})
+CUSTOMER_WRITE.update({'set_store','clear_store','record_payment','process_order'})
 CUSTOMER_READ.update({"audiences", "ad_stats"})
 CUSTOMER_WRITE.update({"set_audience", "delete_audience", "record_sale"})
 FLOW_TIMINGS = {"batch_ms", "presence_ms", "part_delay_ms"}

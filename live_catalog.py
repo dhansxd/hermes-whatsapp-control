@@ -10,9 +10,10 @@ from .catalog_sources import read_source
 
 
 class LiveCatalog:
-    def __init__(self, products, home, dispatch, active):
+    def __init__(self, products, home, dispatch, active, on_change=None):
         self.products, self.home = products, home
         self.dispatch, self.active = dispatch, active
+        self.on_change = on_change
         self.reader = read_source
         self.requests = {}
         self.menus = WeakValueDictionary()
@@ -55,8 +56,15 @@ class LiveCatalog:
         if not selected:
             return
         results = await asyncio.gather(*(self.lookup(spec) for spec in selected.values()))
-        if not self.active() or storage != self.products.storage(account,key) or self.products.get(account,key) != item:
+        if not self.active() or storage != self.products.storage(account,key):
             return
+        latest = self.products.get(account,key)
+        if not latest or sources != latest.get("sources"):
+            return
+        # Do not overwrite a later stock edit or newer completed request.
+        edited = {field for spec in selected.values() for field in spec["fields"]
+                  if latest.get("provenance",{}).get(field) != item.get("provenance",{}).get(field)}
+        item = latest
         statuses = dict(item.get("source_status",{}))
         failed = set(item.get("unverified_fields",[]))
         updates, origins = {}, {}
@@ -67,6 +75,8 @@ class LiveCatalog:
         for name, (values, status) in zip(selected, results):
             statuses[name] = {"status":status,"at":time.time()}
             for field in selected[name]["fields"]:
+                if field in edited:
+                    continue
                 preferred = item.get("primary_sources",{}).get(field)
                 if len(owners[field]) > 1 and preferred not in owners[field]:
                     failed.add(field)
@@ -82,6 +92,8 @@ class LiveCatalog:
                     origins[field] = name
         self.products.save(account,key,{**updates,"source_status":statuses,"unverified_fields":sorted(failed)},
                            source=origins)
+        if self.on_change:
+            await self.on_change(account,key)
 
     async def due(self, accounts):
         seen = set()

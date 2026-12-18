@@ -19,6 +19,8 @@ from weakref import WeakValueDictionary
 from .chatbot import Chatbot
 from .customers import Customers, customer_job
 from .live_catalog import LiveCatalog
+from .checkout import Shop
+from .orders import public as order_summary
 from .followups import Followups
 from .operations import DEFERRED_FOR_CONNECTION, OperationLedger
 from .reply_schedule import WALL_CLOCK, get_local_time, make_run_time, make_schedule
@@ -220,7 +222,9 @@ class Service:
                            profile_home=root.parent.parent, persona_directory=self.inbound_persona_aliases)
         self.customers = self.bot.customers = Customers(
             self.bot, self.db, lambda: (jid for label in self.accounts for jid in self.identities(label)))
-        self.customers.sources = LiveCatalog(self.customers.products, root.parent.parent, dispatch, self.is_active)
+        self.customers.sources = LiveCatalog(self.customers.products, root.parent.parent, dispatch, self.is_active,
+                                             self.cancel_sold_ads)
+        self.customers.shop = Shop(self)
         self.followups = Followups(self)
 
     def is_active(self):
@@ -590,6 +594,14 @@ class Service:
     async def account_read(self, account, action, args):
         if action == "report":
             return self.followups.report(account, time.time(), args.get("timezone"))
+        if action == "store":
+            return self.customers.shop.settings(account)
+        if action == "orders":
+            chat = whatsapp_id(args["chat"], groups=False) if args.get("chat") else None
+            if chat:
+                chat = self.bot._resolve_chat(account,chat)
+            return [order_summary(order) for order in self.customers.shop.orders.list(
+                account,chat=chat,state=args.get("order_state")) if not args.get("order_id") or order["id"]==args["order_id"]]
         if action == "refresh_products":
             keys = args.get("product_ids") or ["*"]
             if keys == ["*"]:
@@ -650,6 +662,15 @@ class Service:
             if not WALL_CLOCK.fullmatch(args.get("report_time", "")):
                 raise ValueError("Use a daily local report time in HH:MM.")
             return [{"time":args["report_time"],"timezone":zone}]
+        if action == "set_store":
+            patch = dict(args["store"])
+            if "qris" in patch:
+                patch["qris_digest"] = file_digest(patch["qris"]) if patch["qris"] else None
+            return [patch]
+        if action == "clear_store":
+            return [{}]
+        if action in {"record_payment","process_order"}:
+            return [{"order_id":args["order_id"], "receipt":args["receipt"] if action=="record_payment" else None}]
         if action in CUSTOMER_WRITE:
             return [customer_job(action, args, whatsapp_id)]
         if action in {"set_inbox", "clear_inbox"}:
@@ -1023,7 +1044,8 @@ class Service:
         settings = self.accounts.get(account, {})
         needs_phone = target.endswith("@lid") and not has_alternate
         if not (not has_alternate and settings.get("handoffs")) and not (
-                needs_phone and (settings.get("flows") or settings.get("sales") or settings.get("dm_mode") == "allowlist")) and not any(
+                needs_phone and (settings.get("flows") or settings.get("sales") or settings.get("dm_contact_replies")
+                                 or settings.get("dm_mode") == "allowlist")) and not any(
                 key.endswith("@lid") and rule.get("contact") == key or needs_phone and key.endswith("@s.whatsapp.net")
                    for name in ("personas", "handoffs", "styles", "flows", "sales") for key, rule in settings.get(name, {}).items()):
             return ()
@@ -1433,16 +1455,17 @@ class Service:
             self.save_accounts()
             self.schedule_changed.set()
             return {"daily_report":settings.get("daily_report")}
+        if action in {"set_store","clear_store"}:
+            return self.customers.shop.configure(account,payload if action=="set_store" else None)
+        if action in {"record_payment","process_order"}:
+            return await self.customers.shop.process(account,payload["order_id"],payload["receipt"])
         if action in CUSTOMER_WRITE:
             result = self.customers.apply(account, action, payload)
             if action == "save_product":
                 key = payload["product_id"]
-                products = self.customers.products
-                if products.get(account,key).get("availability") in {"sold","out_of_stock"}:
-                    cancelled = []
-                    for reader, local_key in products.readers(account, key):
-                        cancelled.extend(await self.cancel_product_ads(reader, local_key))
-                    result["cancelled"] = list(dict.fromkeys(cancelled))
+                cancelled = await self.cancel_sold_ads(account,key)
+                if cancelled is not None:
+                    result["cancelled"] = cancelled
             return result
         if action == "configure":
             return self.configure([account], payload["policy"], local=False)
@@ -1492,17 +1515,21 @@ class Service:
                 return {"chat": chat, "enabled": True, "starts_at": window["starts_at"], "ends_at": window["ends_at"]}
             overrides = {whatsapp_id(target, groups=False): choice
                          for target, choice in settings.get("dm_contact_replies", {}).items()}
-            overrides.update(dict.fromkeys(sorted(identities), enabled))
+            # LIDs can be reassigned. Keep the permanent choice on its known phone.
+            for jid in identities:
+                overrides.pop(jid,None)
+            contacts = sorted(jid for jid in identities if jid.endswith("@s.whatsapp.net")) or [chat]
+            overrides.update(dict.fromkeys(contacts, enabled))
             patch = {**schedule_patch, "dm_contact_replies": overrides}
             if current_windows:
                 patch["dm_reply_windows"] = windows
             mode = settings.get("dm_mode", "off")
             if enabled and mode == "off":
-                patch.update(dm_mode="allowlist", dm_allowlist=sorted(identities))
+                patch.update(dm_mode="allowlist", dm_allowlist=contacts)
             elif mode == "allowlist":
                 allowlist = [target for target in settings.get("dm_allowlist", []) if whatsapp_id(target) not in identities]
                 if enabled:
-                    allowlist.extend(sorted(identities))
+                    allowlist.extend(contacts)
                 patch["dm_allowlist"] = allowlist
             write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, **patch}})
             settings.update(patch)
@@ -1513,6 +1540,14 @@ class Service:
             return {"paused_until": None}
         pause = self.bot.extend_pause if action == "extend_pause" else self.bot.pause
         return {"paused_until": pause_status(pause(account, chat, seconds))}
+
+    async def cancel_sold_ads(self, account, key):
+        products = self.customers.products
+        if products.get(account,key).get("availability") in {"sold","out_of_stock"}:
+            cancelled = []
+            for reader, local_key in products.readers(account, key):
+                cancelled.extend(await self.cancel_product_ads(reader, local_key))
+            return list(dict.fromkeys(cancelled))
 
     async def cancel_product_ads(self, account, identifier):
         rows = self.db.execute("""SELECT id,plan FROM scheduled_operations JOIN plans USING(id)
@@ -1725,6 +1760,7 @@ class Service:
             background.append(asyncio.create_task(self.watch_schedules()))
             if reconnect:
                 background.append(asyncio.create_task(self.customers.sources.watch(self.accounts)))
+                background.append(asyncio.create_task(self.customers.shop.watch()))
             if started is not None:
                 started.set_result(self)
             await self.stop.wait()

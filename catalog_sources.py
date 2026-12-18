@@ -14,6 +14,8 @@ import posixpath
 import re
 import sqlite3
 import subprocess
+import time
+from datetime import datetime
 from urllib.parse import quote, urlencode
 import xml.etree.ElementTree as ET
 from zipfile import BadZipFile, ZipFile
@@ -269,13 +271,28 @@ def _hermes_rows(spec, dispatch):
         raise SourceIncomplete("Hermes catalog tool arguments are incomplete.")
     if dispatch is None:
         raise SourceUnavailable("Hermes catalog tool unavailable.")
+    started = int(time.time())
     try:
         data = dispatch(tool, args)
     except Exception:
         raise SourceUnavailable("Hermes catalog tool unavailable.") from None
     if data is None:
         raise SourceUnavailable("Hermes catalog tool unavailable.")
-    return _json_rows(data, spec)
+    if isinstance(data,(str,bytes)):
+        data = json.loads(data)
+    rows = _json_rows(data, spec)
+    for row in ([data] if isinstance(data,dict) else []) + rows:
+        if row.get("stale") or row.get("partial"):
+            raise SourceIncomplete("A fresh complete lookup was not returned.")
+        if (stamp := row.get("checked_at")) is not None:
+            if isinstance(stamp,str):
+                when = datetime.fromisoformat(stamp)
+                if when.tzinfo is None:
+                    raise SourceIncomplete("Missing timestamp offset.")
+                stamp = when.timestamp()
+            if not started - spec.get("max_age_seconds",0) <= stamp <= time.time():
+                raise SourceIncomplete("Catalog lookup is out of date.")
+    return rows
 
 
 def _telegram_rows(spec, home):

@@ -463,10 +463,12 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
     if (!supported) continue;
     const image = content.imageMessage;
     const audio = content.audioMessage;
+    const document = content.documentMessage;
+    const slip = document && !document.viewOnce && /^(application\/pdf|image\/(jpeg|png|webp))$/i.test(document.mimetype);
     let media = image ? { type: 'image', mime: image.mimetype || 'image/jpeg', view_once: false }
       : audio?.ptt ? { type: 'voice', mime: audio.mimetype || 'audio/ogg', view_once: false }
-        : null;
-    const text = content.conversation ?? content.extendedTextMessage?.text ?? image?.caption ?? '';
+        : slip ? {type:'document', mime:document.mimetype} : null;
+    const text = content.conversation ?? content.extendedTextMessage?.text ?? image?.caption ?? (slip && document.caption || '');
     const sender = normalized(isGroup ? key.participant : key.remoteJid);
     // For a fromMe DM, Baileys can put the linked account's own alias in remoteJidAlt.
     const alternate = isGroup ? key.participantAlt : key.fromMe ? undefined : key.remoteJidAlt;
@@ -482,7 +484,7 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
     const quoteId = typeof context?.stanzaId === 'string' && context.stanzaId !== key.id &&
       (!context.remoteJid || normalized(context.remoteJid) === chat) ? context.stanzaId : undefined;
     const timestamp = Number(message.messageTimestamp ?? 0);
-    let attachment = image ?? audio;
+    let attachment = image ?? audio ?? document;
     if (!media && context?.quotedMessage?.imageMessage && !context.quotedMessage.imageMessage.viewOnce) {
       // A quoted preview is sender-supplied data. Use only a previously received original.
       const reference = quoteId ? storedMessage(entry, chat, quoteId) : undefined;
@@ -892,7 +894,7 @@ async function download(entry, { chat, id }) {
   let total = 0;
   const macLength = 10;
   let tail = Buffer.alloc(0);
-  const { iv, cipherKey, macKey } = await getMediaKeys(attachment.mediaKey, media.type === 'voice' ? 'audio' : 'image');
+  const { iv, cipherKey, macKey } = await getMediaKeys(attachment.mediaKey, media.type === 'voice' ? 'audio' : media.type);
   const verifier = createHmac('sha256', macKey).update(iv);
   const cipher = createDecipheriv('aes-256-cbc', cipherKey, iv);
   const decrypt = new Transform({

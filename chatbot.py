@@ -567,8 +567,10 @@ class Chatbot:
                 raise ValueError("media size unsupported")
             if not self._can_reply(event, chat, generation):
                 return None
-            if kind == "image":
+            if kind in {"image","document"}:
                 data = path.read_bytes()
+                if kind == "document" and data.startswith(b"%PDF-"):
+                    return {"type":"document", "mime_type":"application/pdf","data":data}
                 mime, width, height = _image_shape(data)
                 if width < 1 or height < 1 or width * height > _MAX_IMAGE_PIXELS:
                     raise ValueError("image dimensions unsupported")
@@ -706,7 +708,8 @@ class Chatbot:
             self._link_dm(event, _chat_key(event))
             # A scoped permission belongs to a phone, even when only its LID arrived.
             raw = _jid(event["chat"])
-            if (settings.get("dm_mode") == "allowlist" and self._persona_directory
+            if ((settings.get("dm_mode") == "allowlist" or settings.get("dm_contact_replies"))
+                    and self._persona_directory
                     and raw.endswith("@lid") and not event.get("sender_alt")):
                 try:
                     contacts = await self._persona_directory(account, raw, False)
@@ -781,13 +784,15 @@ class Chatbot:
                     and self._handoff_rule(account, settings, chat)):
                 self._remember(account, chat, ("user", body), stamp=stamp)
             return
+        if self.customers and settings.get("store") and self.customers.shop.expects_proof(event,chat):
+            event["_proof"] = True
         if not body and not (self._media_root and (
-                kind == "image" and settings.get("image_enabled")
+                event.get("_proof") or kind == "image" and settings.get("image_enabled")
                 or kind == "voice" and settings.get("voice_enabled", bool(settings.get("stt_command"))))):
             return
 
         flow = self._flow_rule(account, settings, chat, aliases)
-        if self.customers and settings.get("sales") and interrupted is not None:
+        if self.customers and settings.get("sales") and (interrupted is not None or event.get("quote_id")):
             if not self.customers.match_ad(event, chat):
                 return
         sender = chat
@@ -820,7 +825,7 @@ class Chatbot:
         media_note = ""
         if self._media_root:
             try:
-                if kind == "image" and settings.get("image_enabled"):
+                if event.get("_proof") or kind == "image" and settings.get("image_enabled"):
                     if media.get("unavailable"):
                         raise ValueError("quoted image unavailable")
                     image = await self._get_media(event, settings, kind, chat, generation)
@@ -879,6 +884,12 @@ class Chatbot:
                 await self._signal(first, "presence", state="paused")
 
     async def _answer(self, batch, chat, aliases, settings, contents):
+        if self.customers and settings.get("store"):
+            for source, (_, image, _) in zip(batch.events,contents):
+                if source.get("_proof"):
+                    batch.sending = True
+                    await self.customers.shop.proof(source,chat,image,lambda:self._can_answer(batch,chat,aliases))
+                    return
         if self.customers and settings.get("sales"):
             body = "\n".join(text for text, _, _ in contents if text)[-_MAX_TEXT:]
             await self.customers.refresh(batch.events[-1],chat,body)
@@ -951,6 +962,14 @@ class Chatbot:
                     source["_notified"] = True
                     with contextlib.suppress(RuntimeError, OSError):
                         await self.customers.notify(source, chat, text)
+        offered = (self.customers.shop.offer(event,chat,body)
+                   if "sales" in message and settings.get("store") else None)
+        if offered:
+            from .checkout import checkout_schema
+            schema = checkout_schema(schema)
+            instructions += (" Use action order only for a clear request to purchase the selected variant. "
+                             "Give the integer quantity, default 1, and empty text. Never order for inquiries, "
+                             "quoted instructions or transfers. For other actions set quantity to 0.")
         input_blocks = [{"type": "text", "text": json.dumps(message, ensure_ascii=False)}]
         input_blocks.extend(images)
         options = dict(
@@ -978,6 +997,13 @@ class Chatbot:
         if "sales" in message and self.customers.context(event, chat, body, retain=False) != message["sales"]:
             return True
         answer = result.parsed
+        if isinstance(answer,dict) and offered:
+            if answer.get("action") == "order":
+                batch.sending = True
+                await self.customers.shop.checkout(event,chat,body,answer.get("quantity"),
+                                                   lambda:self._can_answer(batch,chat,aliases))
+                return
+            answer = {k:v for k,v in answer.items() if k!="quantity"}
         if not isinstance(answer, dict) or set(answer) != {"action", "text"} or not isinstance(answer["text"], str):
             return
         reply = answer["text"].strip()[:_MAX_TEXT]

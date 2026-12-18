@@ -46,8 +46,12 @@ def selling_price(item, rule):
 def _public(item):
     data = {k: item[k] for k in PUBLIC if isinstance(item.get(k), (str, int, float))}
     if isinstance(item.get("specs"), dict):
-        data["specs"] = {k:v for k,v in item["specs"].items() if isinstance(v, (str, int, float))}
+        data["specs"] = {k:v for k,v in item["specs"].items() if isinstance(v, (str, int, float))
+                         and k.casefold() not in {"private","cost","fee","supplier","margin","balance","minimum",
+                                                  "sources","pricing","password","token","api_key"}}
     missing = set(item.get("unverified_fields",()))
+    if item.get("applied_pricing"):
+        missing.discard("price")  # A computed price replaces a redundant raw price column.
     for field in missing:
         data.pop(field,None)
     if missing & {"stock","availability"}:
@@ -121,8 +125,9 @@ class Products:
                     self.db.execute(f"DELETE FROM {table} WHERE account=? AND instr({column},?)=1",
                                     (account, catalog + "/"))
             else:
-                if self.db.execute("SELECT 1 FROM products WHERE account=? AND instr(id,?)=1",
-                                   (account,catalog + "/")).fetchone():
+                if any(self.db.execute(f"SELECT 1 FROM {table} WHERE account=? AND instr(id,?)=1",
+                                       (account,catalog + "/")).fetchone()
+                       for table in ("products", "product_origins")):
                     raise ValueError("This prefix is already used by a private product.")
                 self.db.execute("INSERT OR IGNORE INTO catalog_links VALUES(?,?)", (account,catalog))
                 for key in share:
@@ -289,7 +294,7 @@ class Products:
         scores = {name: _score(value, words, body) for name, value in items.items()}
         best = max(scores.values())
         if not any(best):
-            if (not words and not retain_empty) or words - _FOLLOWUP - {w for w in words if w.isdecimal()}:
+            if (not words and not retain_empty) or (words and words <= {"kak","bang","ya","dong"}) or words - _FOLLOWUP - {w for w in words if w.isdecimal()}:
                 return {}
             previous, _ = self.interest(account, chat, sender)
             return {previous:items[previous]} if previous in items else items

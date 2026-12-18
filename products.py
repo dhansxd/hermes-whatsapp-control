@@ -249,6 +249,27 @@ class Products:
                             (store, identifier, json.dumps(data, ensure_ascii=False)))
         return data
 
+    def consume(self, order, remaining):
+        """Use the supplier result or move local stock once inside the order transaction."""
+        storage = tuple(order["storage"])
+        row = self.db.execute("SELECT data FROM products WHERE account=? AND id=?",storage).fetchone()
+        if not row:
+            return
+        item = json.loads(row[0])
+        for field in ("supplier","sku","variant"):
+            if order["item"].get(field)!=item.get(field):
+                return
+        if item.get("provenance",{}).get("stock") != order["stock_check"]:
+            return
+        if type(remaining) is int and remaining>=0:
+            item["stock"] = remaining
+        elif type(item.get("stock")) is int:
+            item["stock"] = max(0,item["stock"] - order["quantity"])
+        else:
+            return
+        item.setdefault("provenance",{})["stock"] = {"source":"purchase","at":time.time()}
+        self.db.execute("UPDATE products SET data=? WHERE account=? AND id=?",(json.dumps(item),*storage))
+
     def _forget_item(self, account, identifier):
         for table, column in (("interests","product"), ("agreements","product"),
                               ("price_rules","scope"), ("product_origins","id")):

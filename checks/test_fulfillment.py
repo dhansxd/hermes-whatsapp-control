@@ -1,0 +1,228 @@
+import asyncio
+import base64
+import json
+import time
+
+from test_checkout import CheckoutFixture
+from wa_contact_access_test.runtime import BridgeError
+
+
+class FulfillmentTest(CheckoutFixture):
+    async def transport(self,op,account,args=None):
+        if op=="send_result":
+            return {"message_id":args["message_id"],"status":"accepted"}
+        return await super().transport(op,account,args)
+
+    async def prepare(self):
+        await self.shop(auto_buy=True, supplier_tool="merchant")
+        self.order=await self.make()
+        self.sent.clear()
+        self.commands=[]
+        self.charged={}
+        self.quote={"stock":5,"balance":200000,"total":53000,"quote_id":"q"}
+        self.lost=False
+        self.service.customers.sources.dispatch=self.seller
+
+    def seller(self, name, args):
+        self.assertEqual(name,"merchant")
+        action=args["action"]
+        oid=args["order_id"]
+        self.commands.append((action,oid))
+        identity={key:args[key] for key in ("order_id","seller","sku","variant","quantity","currency","funding")}
+        self.assertEqual(identity["funding"],"prepaid")
+        self.assertEqual(identity["seller"],"S")
+        self.assertEqual(identity["sku"],"M1")
+        if action=="quote":
+            return {**identity,"status":"ready",**self.quote}
+        if action=="purchase":
+            self.assertEqual(args["quote_id"],"q")
+            self.assertEqual(args["total"],53000)
+            self.assertEqual(args["idempotency_key"],oid)
+            self.assertNotIn(oid,self.charged)
+            self.charged[oid]={**identity,"status":"purchased","total":53000,
+                               "reference":"ref-"+oid,"content":"SECRET-"+oid}
+            if self.lost:
+                raise TimeoutError("after debit")
+        return self.charged.get(oid,{"status":"unknown"})
+
+    async def pay(self, order=None, reference="T1"):
+        order=order or self.order
+        await self.call("record_payment",order_id=order["id"],receipt=self.receipt(order,reference))
+        return (await self.call("orders",order_id=order["id"]))[0]
+
+    async def resume_job(self):
+        self.start()
+        self.service.customers.sources.dispatch=self.seller
+        await self.service.customers.shop.due()
+        return (await self.call("orders"))[0]
+
+    async def test_receipt_replay_one_debit_one_exact_dm_no_public_secret(self):
+        await self.prepare()
+        state=await self.pay()
+        await self.pay()
+        await self.resume_job()
+        self.assertEqual(state["state"],"accepted")
+        self.assertIn("accepted_at",state)
+        self.assertNotIn("delivered_at",state)
+        self.assertEqual([cmd for cmd,_ in self.commands],["quote","purchase"])
+        self.assertEqual(len(self.sent),1)
+        self.assertEqual(self.sent[0][1],"shop")
+        self.assertEqual(self.sent[0][2]["chat"],self.a)
+        self.assertIn("SECRET-"+self.order["id"],self.sent[0][2]["text"])
+        self.assertEqual(self.sent[0][2]["message_id"],state["delivery_id"])
+        self.assertNotIn("SECRET",str(state)+str(self.model.await_args_list))
+        self.assertNotIn("SECRET",str(self.service.bot._history("shop",self.a,100)))
+        self.assertEqual((await self.call("products"))["mini"]["stock"],3)
+
+    async def test_lost_debit_response_then_restart_and_late_device_receipt(self):
+        await self.prepare()
+        self.lost=True
+        first=await self.pay()
+        self.assertEqual(first["state"],"debit_unknown")
+        result=await self.resume_job()
+        self.assertEqual([cmd for cmd,_ in self.commands],["quote","purchase","status"])
+        self.assertEqual(result["state"],"accepted")
+        self.assertEqual(len([row for row in self.sent if "SECRET" in str(row)]),1)
+        stamp=int(time.time())
+        async def delivered(op,account,args):
+            self.assertEqual(op,"send_result")
+            return {"message_id":args["message_id"],"status":"accepted","delivered_at":stamp}
+        self.service.bridge.call=delivered
+        await self.service.customers.shop.due()
+        self.assertEqual((await self.call("orders"))[0]["delivered_at"],stamp)
+        self.assertEqual((await self.call("orders"))[0]["state"],"delivered")
+
+    async def test_rejection_retries_only_delivery_after_inspecting_receipt(self):
+        await self.prepare()
+        calls=[]
+        async def reject(op,account,args=None):
+            if op=="send_text" and "SECRET" in args["text"]:
+                calls.append(op)
+                raise BridgeError("test","rejected")
+            return await self.transport(op,account,args)
+        self.service.bridge.call=reject
+        state=await self.pay()
+        self.assertEqual(state["state"],"delivery_pending")
+        self.start()
+        self.service.customers.sources.dispatch=self.seller
+        async def recover(op,account,args):
+            calls.append(op)
+            if op=="send_result":
+                return {"message_id":args["message_id"],"status":"rejected"}
+            return await self.transport(op,account,args)
+        self.service.bridge.call=recover
+        await self.service.customers.shop.due()
+        self.assertEqual(calls,["send_text","send_result","send_text"])
+        self.assertEqual([cmd for cmd,_ in self.commands],["quote","purchase"])
+        self.assertEqual((await self.call("orders"))[0]["state"],"accepted")
+
+    async def test_uncertain_send_never_replays_without_status(self):
+        await self.prepare()
+        async def fail(op,account,args):
+            if op=="send_result":
+                return {"message_id":args["message_id"],"status":"unknown"}
+            await self.transport(op,account,args)
+            raise TimeoutError()
+        self.service.bridge.call=fail
+        await self.pay()
+        await self.service.customers.shop.due()
+        self.assertEqual(len([row for row in self.sent if "SECRET" in str(row)]),1)
+        self.assertEqual((await self.call("orders"))[0]["state"],"delivery_pending")
+
+    async def test_funding_and_cost_change_do_not_charge(self):
+        await self.prepare()
+        self.quote["balance"]=50000
+        result=await self.pay()
+        self.assertEqual(result.get("issue"),"insufficient_balance")
+        self.assertTrue(result["paid"])
+        self.assertEqual({args["chat"] for _,_,args in self.sent},{self.a,self.owner+"@s.whatsapp.net"})
+        self.assertNotIn("saldo",next(args["text"] for _,_,args in self.sent if args["chat"]==self.a))
+        self.quote.update(balance=200000,total=55000)
+        await self.call("process_order",order_id=self.order["id"])
+        self.assertEqual((await self.call("orders"))[0]["issue"],"cost_changed")
+        self.assertEqual(len(self.charged),0)
+
+    async def test_last_stock_race_keeps_one_paid_order_for_owner(self):
+        await self.prepare()
+        await self.call("save_product",product_id="mini",product={"stock":2})
+        second=await self.make(self.b,"two")
+        await asyncio.gather(self.pay(),self.pay(second,"T2"))
+        states=await self.call("orders")
+        self.assertTrue(all(o["paid"] for o in states))
+        self.assertEqual(len(self.charged),1)
+        self.assertEqual((await self.call("products"))["mini"]["stock"],0)
+        self.assertEqual(len([o for o in states if o.get("issue")=="out_of_stock"]),1)
+        success=next(o for o in states if o["state"]=="accepted")
+        sent=[row for row in self.sent if "SECRET" in str(row)]
+        self.assertEqual([row[2]["chat"] for row in sent],[success["chat"]])
+
+    async def test_paused_at_quote_and_after_debit_preserves_digital_file(self):
+        await self.prepare()
+        shop=self.service.customers.shop
+        original=shop.tool
+        async def pause(name,args):
+            result=await original(name,args)
+            if args["action"] in {"quote","purchase"}:
+                self.service.bot.pause("shop",self.a,3600)
+            return result
+        shop.tool=pause
+        state=await self.pay()
+        self.assertEqual([cmd for cmd,_ in self.commands],["quote"])
+        self.assertTrue(state["paid"])
+        self.service.bot.resume("shop",self.a)
+        async def purchase(name,args):
+            result=await original(name,args)
+            if args["action"]=="purchase":
+                self.service.bot.pause("shop",self.a,3600)
+                result.pop("content")
+                result.update(file_base64=base64.b64encode(b"EXACT").decode(),filename="digital.txt")
+            return result
+        shop.tool=purchase
+        await self.call("process_order",order_id=self.order["id"])
+        self.assertEqual(len(self.charged),1)
+        self.assertEqual(self.sent,[])
+        self.service.bot.resume("shop",self.a)
+        files=[]
+        async def media(op,account,args):
+            if op=="send_media":
+                from pathlib import Path
+                files.append((args["filename"],Path(args["path"]).read_bytes()))
+            return await self.transport(op,account,args)
+        self.service.bridge.call=media
+        await shop.due()
+        self.assertEqual(files,[("digital.txt",b"EXACT")])
+        self.assertEqual(len(self.charged),1)
+
+    async def test_wrong_variant_unbound_and_insufficient_external_stock(self):
+        await self.prepare()
+        self.quote.update(variant="Different")
+        await self.pay()
+        self.assertFalse(self.charged)
+        self.quote.update(variant="Mini",stock=1)
+        await self.call("process_order",order_id=self.order["id"])
+        self.assertFalse(self.charged)
+        await self.call("set_store",store={"auto_buy":False})
+        self.quote.update(stock=5)
+        await self.call("process_order",order_id=self.order["id"])
+        self.assertFalse(self.charged)
+
+    async def test_ad_stat_and_supplier_truth_not_subtracted_twice(self):
+        await self.prepare()
+        await self.call("save_product",product_id="mini",product={"ad":"Voucher mini"})
+        await self.call("send_text",chat=self.b,product_id="mini")
+        source=self.sent[-1][2]["message_id"]
+        await self.receive("buyer","Beli dua",self.b,quote_id=source)
+        second=(await self.call("orders",chat=self.b))[0]
+        shop=self.service.customers.shop
+        original=shop.tool
+        async def purchase(name,args):
+            result=await original(name,args)
+            if args["action"]=="purchase":
+                self.service.customers.products.save("shop","mini",{"stock":3},source="seller")
+                result["remaining_stock"]=3
+            return result
+        shop.tool=purchase
+        await self.pay(second)
+        await self.pay(second)
+        self.assertEqual((await self.call("products"))["mini"]["stock"],3)
+        self.assertEqual((await self.call("ad_stats"))[0]["sales"],1)

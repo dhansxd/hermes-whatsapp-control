@@ -37,6 +37,8 @@ class Shop:
         self.service = service
         self.customers, self.bot = service.customers, service.bot
         self.orders = orders.Orders(service.db)
+        from .fulfillment import Fulfillment
+        self.fulfillment = Fulfillment(self)
 
     def settings(self, account):
         return self.service.accounts.get(account,{}).get("store",{})
@@ -211,12 +213,15 @@ class Shop:
                     order = self.orders.payment(account,oid,result)
             except (ValueError,RuntimeError):
                 order = self.orders.update(account,oid,issue="payment_not_verified")
+        if order["paid"] and order["store"].get("auto_buy"):
+            order = await self.fulfillment.run(order)
         return orders.public(order)
 
     async def due(self):
         pending = [self.process(account,o["id"]) for account in list(self.service.accounts)
                    if self.settings(account) for o in self.orders.list(account)
-                   if not o["paid"] and o["store"].get("payment_tool")]
+                   if (not o["paid"] and o["store"].get("payment_tool"))
+                   or (o["paid"] and o["store"].get("auto_buy") and o["state"]!="delivered")]
         if pending:
             await asyncio.gather(*pending,return_exceptions=True)
 

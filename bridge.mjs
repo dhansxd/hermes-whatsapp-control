@@ -89,6 +89,9 @@ db.exec(`
     rejection_status INTEGER,
     PRIMARY KEY (account, id)
   );
+  CREATE TABLE IF NOT EXISTS deliveries (
+    account TEXT NOT NULL, id TEXT NOT NULL, stamp INTEGER NOT NULL, PRIMARY KEY (account,id)
+  );
   CREATE TABLE IF NOT EXISTS scheduled_messages (
     account TEXT NOT NULL,
     schedule_id TEXT NOT NULL,
@@ -144,6 +147,8 @@ const dropContactAliases = db.prepare('DELETE FROM contact_aliases WHERE account
 const getOutgoing = db.prepare('SELECT status, rejection_status FROM outgoing WHERE account = ? AND id = ?');
 const startOutgoing = db.prepare("INSERT OR REPLACE INTO outgoing VALUES (?, ?, 'unknown', NULL)");
 const updateOutgoing = db.prepare('UPDATE outgoing SET status = ?, rejection_status = ? WHERE account = ? AND id = ?');
+const delivered = db.prepare('INSERT OR IGNORE INTO deliveries VALUES (?,?,?)');
+const deliveredAt = db.prepare('SELECT stamp FROM deliveries WHERE account=? AND id=?');
 const dropOutgoing = db.prepare('DELETE FROM outgoing WHERE account = ?');
 const readScheduled = db.prepare(`SELECT content, from_me, participant FROM scheduled_messages
   WHERE account = ? AND schedule_id = ? AND chat = ? AND id = ?`);
@@ -573,6 +578,16 @@ async function openSocket(entry) {
     const rejected = attrs.error !== undefined;
     updateOutgoing.run(rejected ? 'rejected' : 'accepted', rejected ? Number(attrs.error) || null : null, entry.account, attrs.id);
   });
+  socket.ev.on('messages.update', (updates) => {
+    if (!boundSocket(entry, socket) || entry.stagedAuth) return;
+    for (const {key,update} of updates) {
+      // Baileys WebMessageInfo.Status 3/4/5 = delivery ACK, read, played.
+      if (key?.fromMe && key.id && [3,4,5].includes(update?.status) && getOutgoing.get(entry.account,key.id)) {
+        delivered.run(entry.account,key.id,Math.floor(Date.now()/1000));
+        updateOutgoing.run('accepted',null,entry.account,key.id);
+      }
+    }
+  });
   socket.ev.on('creds.update', () => {
     if (!boundSocket(entry, socket)) return;
     saveKey(entry, 'creds', 'current', auth.creds);
@@ -778,7 +793,7 @@ async function sendFile(entry, chat, args, options) {
     await pipeline(handle.createReadStream(), measure, createWriteStream(snapshot, { flags: 'wx', mode: 0o600 }));
     if (hash.digest('hex') !== expected) throw new Error('The attachment changed after the owner selected it');
     if (voiceStatus) await checkStatusVoice(snapshot);
-    const content = await localMedia({ ...args, path: snapshot, filename: path.basename(args.path) });
+    const content = await localMedia({ ...args, path: snapshot, filename: path.basename(args.filename || args.path) });
     return await send(entry, chat, content, args.message_id, options);
   } finally {
     try {
@@ -961,7 +976,8 @@ function rejection(status) {
 
 function sendResult(account, id) {
   const receipt = getOutgoing.get(account, id);
-  return { message_id: id, status: receipt?.status ?? 'unknown',
+  const device = deliveredAt.get(account,id);
+  return { message_id: id, status: receipt?.status ?? 'unknown', ...(device ? {delivered_at:device.stamp} : {}),
     ...(receipt?.rejection_status == null ? {} : { rejection_status: receipt.rejection_status }) };
 }
 
@@ -1031,7 +1047,11 @@ async function execute({ op, account, args = {} }) {
     if (current) closeEntry(current, connectionError('WhatsApp connection replaced by pairing', 'offline'));
     return connect(account, true, expectedIds, saved?.phone || args.identity?.phone);
   }
-  if (op === 'send_result') return sendResult(account, wireId(args.message_id));
+  if (op === 'send_result') {
+    const id = wireId(args.message_id);
+    if (args.check_missing && !getOutgoing.get(account,id)) return {message_id:id,status:'missing'};
+    return sendResult(account,id);
+  }
   if (op === 'group_create_result') return groupCreationResult(account, wireId(args.request_id));
   if (op === 'stage_message') return stageMessage(account, args);
   if (op === 'release_scheduled_messages') {
@@ -1056,6 +1076,7 @@ async function execute({ op, account, args = {} }) {
       dropContacts.run(account);
       dropContactAliases.run(account);
       dropOutgoing.run(account);
+      db.prepare('DELETE FROM deliveries WHERE account=?').run(account);
       dropScheduled.run(account);
       dropCreations.run(account);
     });

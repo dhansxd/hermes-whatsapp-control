@@ -259,6 +259,9 @@ export default function makeSocket({auth, version}) {
         return sent;
       }
       ws.emit('CB:ack,class:message',{attrs});
+      if (content.text === 'check delivery') {
+        ev.emit('messages.update',[{key:{id,remoteJid:chat,fromMe:true},update:{status:3}}]);
+      }
       const sent = {key:{id,remoteJid:chat,fromMe:true},message:{conversation:content.text ?? 'synthetic forwarded'}};
       if (process.env.WA_FIXTURE_HANDOFF === '1') {
         ev.emit('messages.upsert', {type:'notify', messages:[sent]});
@@ -582,6 +585,11 @@ test('re-pair, forward, quoted image, receipts, and copied-profile guard', { tim
   assert.match(quote.error, /attachment location/);
   const wrongQuote = await live.request('download_media', 'shop', { chat: other, id: 'SPOOF_IMAGE_ID' });
   assert.match(wrongQuote.error, /not available/);
+  const delivery = { chat:target, text:'check delivery', message_id:'DELIVERY_A1' };
+  await live.request('send_text','shop',delivery);
+  const device = (await live.request('send_result','shop',delivery)).result;
+  assert.equal(device.status,'accepted');
+  assert.ok(device.delivered_at > 0);
   const forward = { chat: target, source_chat: group, source_id: 'TEXT_ID', message_id: 'FORWARD_A1' };
   assert.deepEqual((await live.request('forward_message', 'shop', forward)).result, { message_id: 'FORWARD_A1', status: 'accepted' });
   assert.equal((await live.request('forward_message', 'shop', { ...forward, source_chat: other })).code, 'invalid');

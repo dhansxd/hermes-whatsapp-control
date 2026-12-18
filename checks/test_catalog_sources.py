@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import sqlite3
+from contextlib import closing
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -67,7 +68,7 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_sqlite_reads_named_table_without_creating_missing_file(self):
         db_path = self.home / "catalog.db"
-        with sqlite3.connect(db_path) as db:
+        with closing(sqlite3.connect(db_path)) as db, db:
             db.execute('CREATE TABLE "daily stock" (sku TEXT, qty INTEGER)')
             db.execute('INSERT INTO "daily stock" VALUES (?, ?)', ("P1", 12))
         data_before = db_path.read_bytes()

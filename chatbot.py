@@ -641,8 +641,8 @@ class Chatbot:
             try:
                 aliases = await self._persona_directory(account, raw, bool(event.get("sender_alt")))
             except ValueError:
-                # Conflicting identities must not inherit a contact's private instructions.
-                aliases = None
+                # An ambiguous DM must not inherit a contact's history or instructions.
+                return
             if settings.get("handoffs") and aliases and raw.endswith("@lid"):
                 # Lock, claim and pause the same DM even if the bridge delivered just its LID.
                 phone = next((jid for jid in aliases if jid.endswith("@s.whatsapp.net")), None)
@@ -693,12 +693,10 @@ class Chatbot:
                 media_note = "The attachment could not be processed. Do not infer its contents. Ask for text or a resend if needed."
         if not body and image is None and not media_note:
             return
-        persona_target = "dm" if aliases is None else chat
-        persona_aliases = aliases or ()
         if not self._can_reply(event, chat, generation):
             return
 
-        handoff = self._handoff_rule(account, settings, persona_target, persona_aliases)
+        handoff = self._handoff_rule(account, settings, chat, aliases)
         allow_handoff = event.get("chat_type") == "dm" and (
             "seconds" in handoff or settings.get("handoff_seconds", 0) > 0
         )
@@ -733,7 +731,7 @@ class Chatbot:
             input_blocks.append(image)
         options = dict(
             json_schema=_REPLY_SCHEMA, timeout=45, max_tokens=550,
-            system_prompt=self.effective_persona(account, settings, persona_target, persona_aliases)["system_prompt"],
+            system_prompt=self.effective_persona(account, settings, chat, aliases)["system_prompt"],
             schema_name="whatsapp_chatbot_reply", purpose="whatsapp_control.chatbot", task=CHATBOT_LLM_TASK,
         )
         try:
@@ -753,7 +751,7 @@ class Chatbot:
         reply = answer["text"].strip()[:_MAX_TEXT]
         if answer["action"] == "handoff" and allow_handoff:
             latest = self._settings_for(account) or {}
-            if self._handoff_rule(account, latest, persona_target, persona_aliases) != handoff:
+            if self._handoff_rule(account, latest, chat, aliases) != handoff:
                 return
             if "seconds" in handoff:
                 await self._handoff(event, chat, generation, handoff, body, reply)
@@ -764,7 +762,7 @@ class Chatbot:
             return
 
         sent = await self._send(event, chat, generation, reply)
-        if sent:
+        if sent and self._pause_state(account, chat)[1] == generation:
             self._remember(account, chat, ("user", body or "[image]"), ("assistant", reply))
 
     async def _handoff(self, event, chat, generation, rule, body, closing):

@@ -10,6 +10,10 @@
 
 **Product rules** [README project direction](../../../README.md#project-direction).
 
+## Product planning
+
+[PRD — Persona chatbot per kontak dan grup](2026-12-18-chatbot-persona-prd.md) is a discussion draft. It covers instructions for individual chats, mixed selections, all DMs, all groups, and the whole account. How specific instructions interact with broader ones remains open.
+
 ## Recovery of a linked device
 
 On 4 December 2026 at 20.44 WIB, the owner tool reported the account offline while the worker was running. An ordinary Hermes gateway restart reconnected the same stored device without a QR. The original disconnect code was unavailable in `fdcd6b1`. Fixtures reproduced permanent disconnection after a socket creation error, generic Baileys code 500, and a startup deadline. The candidate retries from the saved session in the existing bridge loop, reports the connection code, and preserves the stop on explicit logout. A server QR challenge reports pairing required without starting a pairing flow.

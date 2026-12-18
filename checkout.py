@@ -81,7 +81,8 @@ class Shop:
             data = await asyncio.to_thread(dispatch, name, payload)
             if isinstance(data,str):
                 data = json.loads(data)
-            if isinstance(data,dict):
+            if (isinstance(data,dict) and not data.get("error") and data.get("success") is not False
+                    and not data.get("ambiguous")):
                 return data
         except Exception:
             pass
@@ -132,14 +133,16 @@ class Shop:
             media, image = None, None
             if store.get("qris_tool"):
                 result = await self.tool(store["qris_tool"],self.query(order))
-                if not all(result.get(k)==v for k,v in self.query(order).items()):
+                if (result.get("purpose","customer_payment")!="customer_payment"
+                        or not all(result.get(k)==v for k,v in self.query(order).items())):
                     raise ValueError("Mismatched payment code.")
                 image = base64.b64decode(result["image_base64"],validate=True)
                 if not image:
                     raise ValueError("Missing payment code.")
             elif qr:
                 media = {"type":"image","path":qr,"expected_sha256":store["qris_digest"]}
-            if not can_reply() or store != self.settings(account):
+            if (not can_reply() or store != self.settings(account)
+                    or not self.sales(account,chat) or not self.offer(event,chat,body)):
                 self.orders.update(account,oid, issue="invoice_paused")
                 return
             self.orders.update(account,oid,payment_message_id=identifier,payment_message_status="unknown")
@@ -163,12 +166,15 @@ class Shop:
         media = event.get("media") or {}
         return (media.get("type") in {"image","document"} and not media.get("quoted")
                 and self.sales(account,chat) and any(not o["paid"]
+                    or o["id"] in (event.get("text") or "")
+                    or event.get("quote_id") and event["quote_id"] == o.get("payment_message_id")
                     for o in self.orders.list(account,chat=chat)))
 
     async def proof(self,event,chat,image,can_reply):
         account = event["account"]
-        candidates = [o for o in self.orders.list(account,chat=chat) if not o["paid"]]
-        explicit = [o for o in candidates if o["id"] in (event.get("text") or "")
+        history = self.orders.list(account,chat=chat)
+        candidates = [o for o in history if not o["paid"]]
+        explicit = [o for o in history if o["id"] in (event.get("text") or "")
                     or event.get("quote_id") and event["quote_id"] == o.get("payment_message_id")]
         if len(explicit or candidates) != 1:
             if candidates and can_reply():
@@ -178,7 +184,7 @@ class Shop:
         data = (image or {}).get("data",b"")
         fields = {}
         try:
-            if data and (tool := order["store"].get("proof_tool")):
+            if data and (tool := self.settings(account).get("proof_tool")):
                 fields = await self.tool(tool,{"mime":image["mime_type"],
                                                "data_base64":base64.b64encode(data).decode()})
             elif data and image["type"] == "image":
@@ -206,13 +212,15 @@ class Shop:
             raise ValueError("No such order in this account.")
         if receipt is not None:
             order = self.orders.payment(account,oid,receipt)
-        elif not order["paid"] and (tool := order["store"].get("payment_tool")):
+        elif not order["paid"] and (tool := self.settings(account).get("payment_tool")):
             try:
                 result = await self.tool(tool,self.query(order))
-                if result.get("status") == "paid":
+                if self.settings(account).get("payment_tool")==tool and result.get("status") == "paid":
                     order = self.orders.payment(account,oid,result)
             except (ValueError,RuntimeError):
-                order = self.orders.update(account,oid,issue="payment_not_verified")
+                order = self.orders.get(account,oid)
+                if order and not order["paid"]:
+                    order = self.orders.update(account,oid,issue="payment_not_verified")
         if order["paid"] and order["store"].get("auto_buy"):
             order = await self.fulfillment.run(order)
         return orders.public(order)
@@ -220,7 +228,7 @@ class Shop:
     async def due(self):
         pending = [self.process(account,o["id"]) for account in list(self.service.accounts)
                    if self.settings(account) for o in self.orders.list(account)
-                   if (not o["paid"] and o["store"].get("payment_tool"))
+                   if (not o["paid"] and self.settings(account).get("payment_tool"))
                    or (o["paid"] and o["store"].get("auto_buy") and o["state"]!="delivered")]
         if pending:
             await asyncio.gather(*pending,return_exceptions=True)

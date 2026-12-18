@@ -154,7 +154,7 @@ export default function makeSocket({auth, version}) {
     }
     if (process.env.WA_FIXTURE_NO_MESSAGES !== '1') ev.emit('messages.upsert',{type:'notify',messages:[
       message(group,'IMAGE_ID',{imageMessage:image}),
-      message(other,'SLIP_ID',{documentMessage:{mimetype:'application/pdf',caption:'slip'}}),
+      message(other,'SLIP_ID',{documentMessage:{mimetype:'application/pdf',caption:'slip',contextInfo:{stanzaId:'INVOICE_A'}}}),
       message(group,'QUOTE_IMAGE_ID',{extendedTextMessage:{text:'what is this?', contextInfo:{stanzaId:'IMAGE_ID',quotedMessage:{imageMessage:image}}}}),
       message(other,'SPOOF_IMAGE_ID',{extendedTextMessage:{text:'wrong chat', contextInfo:{remoteJid:group,stanzaId:'IMAGE_ID',quotedMessage:{imageMessage:image}}}}),
       message(group,'PRIVATE_IMAGE_ID',{imageMessage:{...image,viewOnce:true}}),
@@ -581,6 +581,7 @@ test('re-pair, forward, quoted image, receipts, and copied-profile guard', { tim
   assert.equal(live.events.find(({ id }) => id === 'QUOTE_IMAGE_ID')?.media?.unavailable, false);
   assert.equal(live.events.find(({ id }) => id === 'SPOOF_IMAGE_ID')?.media?.unavailable, true);
   assert.equal(live.events.find(({id}) => id === 'SLIP_ID')?.media?.type,'document');
+  assert.equal(live.events.find(({id}) => id === 'SLIP_ID')?.quote_id,'INVOICE_A');
   const quote = await live.request('download_media', 'shop', { chat: group, id: 'QUOTE_IMAGE_ID' });
   assert.match(quote.error, /attachment location/);
   const wrongQuote = await live.request('download_media', 'shop', { chat: other, id: 'SPOOF_IMAGE_ID' });

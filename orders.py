@@ -70,6 +70,8 @@ def _check(order, fields, *, evidence=False):
         ttl = order["store"].get("proof_ttl_seconds")
         if evidence and ttl is not None and now - paid_at > ttl:
             issues.append("expired")
+    if fields.get("error") or fields.get("success") is False:
+        issues.append("failed")
     if fields.get("ambiguous"):
         issues.append("ambiguous")
     if not fields or fields.get("blurry") or fields.get("unreadable") or fields.get("readable") is False:
@@ -86,6 +88,12 @@ class Orders:
         db.execute("CREATE TABLE IF NOT EXISTS used_payments(digest BLOB PRIMARY KEY)")
         db.execute("""CREATE TABLE IF NOT EXISTS sales_proofs(
             account TEXT, digest BLOB, PRIMARY KEY(digest, account))""")
+
+    def bind_phone(self, account, lid, phone):
+        # Attach an unresolved order only on its first known phone mapping.
+        with self.db:
+            self.db.execute("""UPDATE OR IGNORE sales_orders SET chat=?,data=json_set(data,'$.chat',?)
+                               WHERE account=? AND chat=?""",(phone,phone,account,lid))
 
     def forget(self, account):
         # Unlink discards customer data, keeping only digests of consumed references.

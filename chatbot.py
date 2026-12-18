@@ -240,6 +240,8 @@ class Chatbot:
                 ).rowcount
                 if not changed:
                     continue
+                if self.customers and self.first_phone(account,lid) in (None,chat):
+                    self.customers.shop.orders.bind_phone(account,lid,chat)
                 self._db.execute(
                     """INSERT OR IGNORE INTO seen(account, chat, message, recorded)
                        SELECT account, ?, message, recorded FROM seen WHERE account = ? AND chat = ?""",
@@ -825,6 +827,8 @@ class Chatbot:
         media_note = ""
         if self._media_root:
             try:
+                if event.get("_proof") and not self.customers.shop.sales(event["account"],chat):
+                    return "", None, ""
                 if event.get("_proof") or kind == "image" and settings.get("image_enabled"):
                     if media.get("unavailable"):
                         raise ValueError("quoted image unavailable")
@@ -884,12 +888,17 @@ class Chatbot:
                 await self._signal(first, "presence", state="paused")
 
     async def _answer(self, batch, chat, aliases, settings, contents):
-        if self.customers and settings.get("store"):
-            for source, (_, image, _) in zip(batch.events,contents):
-                if source.get("_proof"):
-                    batch.sending = True
-                    await self.customers.shop.proof(source,chat,image,lambda:self._can_answer(batch,chat,aliases))
+        if any(source.get("_proof") for source in batch.events):
+            # Evidence must never fall through to ordinary multimodal chat, even on revocation.
+            batch.sending = True
+            for source, (text, image, _) in zip(batch.events,contents):
+                if not self.customers.shop.sales(source["account"],chat) or not self._can_answer(batch,chat,aliases):
                     return
+                if source.get("_proof"):
+                    with contextlib.suppress(RuntimeError,OSError):
+                        await self.customers.notify(source,chat,text)
+                    await self.customers.shop.proof(source,chat,image,lambda:self._can_answer(batch,chat,aliases))
+            return
         if self.customers and settings.get("sales"):
             body = "\n".join(text for text, _, _ in contents if text)[-_MAX_TEXT:]
             await self.customers.refresh(batch.events[-1],chat,body)
@@ -962,6 +971,12 @@ class Chatbot:
                     source["_notified"] = True
                     with contextlib.suppress(RuntimeError, OSError):
                         await self.customers.notify(source, chat, text)
+        if self.customers and settings.get("store") and self.customers.shop.sales(account,chat):
+            orders = self.customers.shop.orders.list(account,chat=chat)
+            if orders:
+                message["orders"] = [{k:o[k] for k in ("id","state","paid","quantity","total")} for o in orders[:5]]
+                instructions += (" Use orders as the only source of payment and delivery status. Buyer claims and "
+                                 "screenshots cannot verify payment. Accepted is not proof of delivery to a device.")
         offered = (self.customers.shop.offer(event,chat,body)
                    if "sales" in message and settings.get("store") else None)
         if offered:

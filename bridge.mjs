@@ -478,7 +478,7 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
     // For a fromMe DM, Baileys can put the linked account's own alias in remoteJidAlt.
     const alternate = isGroup ? key.participantAlt : key.fromMe ? undefined : key.remoteJidAlt;
     const senderAlt = normalized(alternate) || contactAlias(entry.account, sender);
-    const context = content.extendedTextMessage?.contextInfo ?? image?.contextInfo ?? audio?.contextInfo;
+    const context = content.extendedTextMessage?.contextInfo ?? image?.contextInfo ?? audio?.contextInfo ?? document?.contextInfo;
     const live = type === 'notify' && !requestId;
     const manual = live && Boolean(key.fromMe) && !getOutgoing.get(entry.account, key.id);
     const manualOutbound = manual && !isGroup;

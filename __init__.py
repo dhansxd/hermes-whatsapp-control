@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 
 from .settings import (
-    CUSTOMER_READ, CUSTOMER_WRITE,
+    CUSTOMER_READ, CUSTOMER_WRITE, REPORT_ACTIONS,
     CHAT_RULES, JID, PLUGIN, SCHEDULE_ACTIONS, control_configured, phone_number, read_json,
 )
 from .owner_request import OwnerTurns
@@ -20,10 +20,11 @@ OWNER_ACTIONS = {
     "operation_status", "retry_operation", "set_dm_reply", "local_time", "scheduled_operations", "cancel_scheduled",
     "get_persona", "react", "edit_text",
     "learn_style",
-} | SCHEDULE_ACTIONS | set(CHAT_RULES) | CUSTOMER_READ | CUSTOMER_WRITE
+    "remind_owner", "report",
+} | SCHEDULE_ACTIONS | set(CHAT_RULES) | CUSTOMER_READ | CUSTOMER_WRITE | REPORT_ACTIONS
 READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata", "group_list", "contacts",
                 "operation_status", "local_time", "scheduled_operations", "get_persona", "learn_style"}
-READ_ACTIONS |= CUSTOMER_READ
+READ_ACTIONS |= CUSTOMER_READ | {"report"}
 SCHEMA = {
     "name": "whatsapp_control",
     "description": (
@@ -36,6 +37,8 @@ SCHEMA = {
         "For saved ads add product_id to send_text, send_media or post_status and optional audience_name instead of chats. "
         "set_audience saves chats. set_sales with ad_only limits group replies to direct ad quotes. "
         "Use record_sale only for owner-recorded sales with chat, source_id of ad and sale_id. "
+        "For conditional DM follow-ups use scheduled send_text with if_unanswered. "
+        "remind_owner schedules text to the owner only. report is a private summary, set_report schedules it daily. "
         "Call this tool in the same turn when the verified owner supplies the required details. "
         "If the owner omits the account, omit accounts and use the effective default. The only paired account "
         "is automatically the default. Ask for a sender only if there is no default and the action needs one. "
@@ -111,6 +114,9 @@ SCHEMA = {
             "audience_name": {"type":"string"},
             "sale_id": {"type":"string"},
             "ad_only": {"type":"boolean"},
+            "if_unanswered": {"type":"boolean"},
+            "report_time": {"type":"string", "description":"Daily HH:MM."},
+            "temporary": {"type":"boolean", "description":"For an active schedule, restore prior policy outside this interval."},
             "product_ids": {"type":"array", "items":{"type":"string"}, "description":"Products available for this chat. ['*'] selects all."},
             "product": {"type":"object", "description":"Public fields name, year, color, mileage, condition, price, location, availability (sold for sold units), description. Owner-only cost, private, margin, minimum. Reusable ad text, photo and video file paths."},
             "agreement": {"type":"string", "description":"Public agreement with this buyer about product_id."},
@@ -364,7 +370,7 @@ def register(ctx):
                 args["_command_sent_at"] = sent_at
             elif action == "set_reply_schedule" and "ends_at_local" in args and "starts_at_local" not in args:
                 args["_command_sent_at"] = owner_turns.sent_at(*turn_key)
-            if (action in {"set_reply_schedule", "local_time"} or "run_at_local" in args) and "timezone" not in args:
+            if (action in {"set_reply_schedule", "local_time", "set_report", "report"} or "run_at_local" in args) and "timezone" not in args:
                 args["timezone"] = profile_timezone()
 
             async def worker(verb, arguments):

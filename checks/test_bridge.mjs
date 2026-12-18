@@ -148,6 +148,7 @@ export default function makeSocket({auth, version}) {
       }
     }
     if (process.env.WA_FIXTURE_FLOW) {
+      ev.emit('connection.update',{receivedPendingNotifications:true});
       ev.emit('presence.update',{ id:group, presences:{ [quoteParticipant]:{lastKnownPresence:'recording'} } });
     }
     if (process.env.WA_FIXTURE_NO_MESSAGES !== '1') ev.emit('messages.upsert',{type:'notify',messages:[
@@ -627,6 +628,7 @@ test('flow preserves sender presence and native keys for read, reaction and own 
   const live = bridge(temp, { ...process.env, WA_FIXTURE_TEXT_QUOTES:'1', WA_FIXTURE_FLOW:'1' });
   try {
     assert.equal((await live.request('pair')).ok, true);
+    assert.ok(live.events.some(e => e.event === 'sync_ready' && e.account === 'shop'));
     assert.ok(live.events.some(e => e.event === 'presence' && e.chat === group &&
       e.sender === '4065@lid' && e.state === 'recording' && e.account === 'shop'));
     const source = {chat:group, source_id:'GROUP_QUOTE_ID'};

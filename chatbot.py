@@ -423,6 +423,10 @@ class Chatbot:
             pause = rule.get("pause")
             if pause is not None and (is_scheduled(pause, stamp) or is_scheduled(pause, now)):
                 return False
+        for rule in (*specific, scope):
+            temp = rule.get("temporary")
+            if temp and is_scheduled(temp, stamp) and is_scheduled(temp, now):
+                return not contact_disabled
         active = [rule["active"] for rule in specific if "active" in rule]
         if not active and "active" in scope:
             if contact_disabled:

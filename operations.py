@@ -158,7 +158,7 @@ class OperationLedger:
         return None
 
     async def run(self, action, account, payload, operation_id, call, *, available=True, target=None,
-                  turn=None, effect_payload=None, retry_failures=True, defer_unavailable=False):
+                  turn=None, effect_payload=None, retry_failures=True, defer_unavailable=False, skip_reason=None):
         _check_id(operation_id)
         chat = payload.get("chat")
         # Keep existing hashes stable for records from the initial release.
@@ -196,7 +196,9 @@ class OperationLedger:
         prior_turn_effect = self.db.execute("""SELECT key,operation_id FROM operations
             WHERE turn=? AND effect=? AND key<>? AND state IN ('pending','done')
             ORDER BY rowid LIMIT 1""", (turn, effect, key)).fetchone() if effect else None
-        if prior_turn_effect:
+        if skip_reason:
+            state, result = "skipped", _failure("skipped", skip_reason)
+        elif prior_turn_effect:
             state = "duplicate"
             result = {**_failure(state), "original_operation": prior_turn_effect[1]}
         elif blocked_by := self._unresolved_duplicate(key, account, action, target, signature, group_check, effect):

@@ -52,6 +52,8 @@ class Inbox:
         key = (account, chat, sender)
         item = self._get(key)
         item.update({k: changes[k] for k in ("labels", "note", "state", "open_topics") if k in changes})
+        if "state" in changes:
+            item["closed"] = changes["state"] == "done"
         if item["state"] != "waiting_owner":
             item.update(waiting_since=None, open_topics=[])
         elif not item["waiting_since"]:
@@ -78,6 +80,7 @@ class Inbox:
             item.update(last_at=stamp, last_id=identifier, last_role=role)
             topics = [name for name, pattern in _TOPICS.items() if pattern.search(body)]
             if role == "guest":
+                item.setdefault("first_at", stamp)
                 if _CLOSE.fullmatch(body.strip()):
                     if item["state"] != "waiting_owner":
                         item["state"] = "done"

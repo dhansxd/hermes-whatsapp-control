@@ -602,8 +602,9 @@ async function openSocket(entry) {
       }
     }
   });
-  socket.ev.on('connection.update', ({ connection, qr, lastDisconnect }) => {
+  socket.ev.on('connection.update', ({ connection, qr, lastDisconnect, receivedPendingNotifications }) => {
     if (!boundSocket(entry, socket)) return;
+    if (receivedPendingNotifications) output({ event: 'sync_ready', account: entry.account });
     if (qr) {
       if (!entry.pairing) {
         publishStatus(entry, 'unpaired', 'pairing_required');

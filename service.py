@@ -17,12 +17,13 @@ from weakref import WeakValueDictionary
 
 from .chatbot import Chatbot
 from .customers import Customers, customer_job
+from .followups import Followups
 from .operations import DEFERRED_FOR_CONNECTION, OperationLedger
-from .reply_schedule import get_local_time, make_run_time, make_schedule
+from .reply_schedule import WALL_CLOCK, get_local_time, make_run_time, make_schedule
 from .runtime import Bridge, BridgeError, MAX_FRAME, encode_frame, socket_dir
 from .scheduled_media import remove_scheduled_attachment, stage_attachment
 from .settings import (
-    CUSTOMER_READ, CUSTOMER_WRITE,
+    CUSTOMER_READ, CUSTOMER_WRITE, REPORT_ACTIONS,
     CHAT_RULES, FLOW_ACTIONS, HANDOFF_ACTIONS, JID, PERSONA_ACTIONS, SCHEDULE_ACTIONS, STYLE_ACTIONS,
     account_id, control_configured, effective_default_account, flow_patch, handoff_patch,
     pause_duration, phone_number, policy_patch, private_dir, read_json, write_json,
@@ -35,7 +36,8 @@ MUTATIONS = SEND | CORRECTIONS | {"post_status", "group_create", "group_members"
 READS = {"group_metadata", "group_list", "contacts", "recent_messages", "pauses", "policy", "get_persona", "learn_style"}
 SETTINGS = ({"configure", "set_default", "pause", "extend_pause", "resume", "set_dm_reply"}
             | SCHEDULE_ACTIONS | set(CHAT_RULES) | CUSTOMER_WRITE)
-READS |= CUSTOMER_READ
+READS |= CUSTOMER_READ | {"report"}
+SETTINGS |= REPORT_ACTIONS
 logger = logging.getLogger(__name__)
 
 
@@ -142,7 +144,9 @@ def scoped_targets(args, field):
 
 def without_schedule(rules, mode):
     remaining = {key: value for key, value in rules.items() if key != mode}
-    return remaining if remaining.keys() & {"active", "pause"} else {}
+    if mode == "active":
+        remaining.pop("temporary", None)
+    return remaining if remaining.keys() & {"active", "pause", "temporary"} else {}
 
 
 def unique_recipients(recipients, aliases):
@@ -196,6 +200,7 @@ class Service:
                            self.is_active, managed_identities=self.identities, media_root=root / "bridge" / "media",
                            profile_home=root.parent.parent, persona_directory=self.inbound_persona_aliases)
         self.customers = self.bot.customers = Customers(self.bot, self.db)
+        self.followups = Followups(self)
 
     def is_active(self):
         return not self.stop.is_set() and not self.purging and self.active()
@@ -228,10 +233,16 @@ class Service:
 
     def on_event(self, event):
         account = event.get("account")
+        if event.get("event") == "sync_ready":
+            self.followups.synced.add(account)
+            self.schedule_changed.set()
+            return
         if event.get("event") == "connection":
             previous = self.ready.get(account, {})
             status, code = event.get("status"), event.get("code")
             self.ready[account] = event
+            if status != "connected":
+                self.followups.synced.discard(account)
             if (status, code) != (previous.get("status"), previous.get("code")):
                 logger.info("WhatsApp Control account %s is %s%s.", account, status,
                             f" (code {code})" if code is not None else "")
@@ -245,6 +256,8 @@ class Service:
             if event["event"] == "presence":
                 asyncio.get_running_loop().call_soon(self.bot.handle_presence, event)
                 return
+            if event.get("chat_type") == "dm":
+                self.followups.activity(account, (event.get("chat"),event.get("sender_alt")),event.get("timestamp"))
             if self.accounts[account].get("trackings"):
                 try:
                     self.customers.observe(event)
@@ -379,6 +392,8 @@ class Service:
         with self.db:
             self.ledger.forget_account(account)
             self.customers.forget(account)
+            self.followups.synced.discard(account)
+            self.db.execute("DELETE FROM followup_watch WHERE account=?", (account,))
             rows = self.db.execute("""SELECT id, authorized, plan FROM plans
                 WHERE EXISTS (SELECT 1 FROM json_each(plans.plan, '$.accounts') WHERE key=?)""", (account,)).fetchall()
             for operation_id, authorized, serialized in rows:
@@ -513,6 +528,8 @@ class Service:
         return {**args, **{key:aliases.get(jid, jid) for key,jid in selected.items()}}
 
     async def account_read(self, account, action, args):
+        if action == "report":
+            return self.followups.report(account, time.time(), args.get("timezone"))
         if action in CUSTOMER_READ:
             return self.customers.read(account, action, await self.customer_target(account, args), whatsapp_id)
         if action == "learn_style":
@@ -558,6 +575,14 @@ class Service:
         return await self.bridge.call(action, account, payload)
 
     def operation_jobs(self, action, args, targets):
+        if action in REPORT_ACTIONS:
+            if action == "clear_report":
+                return [{}]
+            zone = args.get("timezone")
+            get_local_time(zone)
+            if not WALL_CLOCK.fullmatch(args.get("report_time", "")):
+                raise ValueError("Use a daily local report time in HH:MM.")
+            return [{"time":args["report_time"],"timezone":zone}]
         if action in CUSTOMER_WRITE:
             return [customer_job(action, args, whatsapp_id)]
         if action in {"set_inbox", "clear_inbox"}:
@@ -605,6 +630,8 @@ class Service:
             job = {"schedule_targets": scoped_targets(args, "schedule_scope"), "schedule_mode": mode}
             if action == "set_reply_schedule":
                 job["window"] = make_schedule(args)
+                if mode == "active" and args.get("temporary"):
+                    job["schedule_mode"] = "temporary"
             return [job]
         if action == "set_dm_reply":
             enabled = args.get("enabled")
@@ -694,6 +721,15 @@ class Service:
 
     async def prepare_operation(self, turn, args):
         action = args.get("action")
+        reminder = action == "remind_owner"
+        if reminder:
+            owner = self.bot_settings(self.targets(args)[0]).get("_owner_dm")
+            if not owner:
+                raise ValueError("No WhatsApp owner is configured for reminders.")
+            args = {**{k:args[k] for k in ("accounts","text","run_at_local","run_after_seconds",
+                                           "_command_sent_at","timezone") if k in args}, "chat":owner, "action":"send_text"}
+            action = "send_text"
+        conditional = args.get("if_unanswered") is True
         if action not in SETTINGS | MUTATIONS:
             raise ValueError("Unknown WhatsApp action.")
         scope = args.get("accounts")
@@ -721,6 +757,10 @@ class Service:
         # Hash action-specific normalized inputs before resolving a wildcard or
         # default. Repeating a turn cannot rescope an already prepared send.
         signature = [turn, action, scope, jobs]
+        if conditional or reminder:
+            if run_at is None or action != "send_text" or destination_scope is not None:
+                raise ValueError("Select a time and DM destinations for the scheduled text.")
+            signature.append("followup" if conditional else "reminder")
         if run_at is not None:
             signature.append(run_at)
         if destination_scope is not None:
@@ -819,11 +859,18 @@ class Service:
                 operations[account] = [{**jobs[0], "aliases": sorted(identities - {chat})}]
                 continue
             selected = unique_recipients(recipients, aliases)
+            if conditional and any(jid.endswith("@g.us") for jid in selected):
+                raise ValueError("A conditional buyer follow-up needs the buyer's DM.")
             if action == "post_status":
                 operations[account] = [{**jobs[0], "audience": list(selected.values()), "_effect": sorted(selected)}]
             else:
                 operations[account] = [{**jobs[0], "chat": jid, "_effect": canonical}
                                        for canonical, jid in selected.items()]
+                for job in operations[account]:
+                    if conditional:
+                        job["_condition"] = self.followups.condition(account, job["chat"], aliases, args.get("product_id"))
+                    if reminder:
+                        job["_owner_reminder"] = True
         names = await self.target_names(operations, action, all_contacts, contact_lists)
         if "quote_id" in jobs[0]:
             account, = accounts
@@ -838,7 +885,7 @@ class Service:
                 "lookup": names}
         if run_at is not None:
             plan["run_at"] = run_at
-        if saved_content and args.get("product_id"):
+        if saved_content and args.get("product_id") and not conditional:
             plan["product_id"] = args["product_id"]
         if destination_scope is not None:
             plan["destination_scope"] = destination_scope
@@ -1041,6 +1088,8 @@ class Service:
         with self.db:
             changed = self.db.execute("""UPDATE scheduled_operations SET state='cancelled'
                 WHERE id=? AND state='queued'""", (operation_id,)).rowcount
+            if changed:
+                self.db.execute("DELETE FROM followup_watch WHERE operation=?", (operation_id,))
         if not changed:
             raise ValueError("This operation has no queued schedule to cancel.")
         self.schedule_changed.set()
@@ -1118,6 +1167,7 @@ class Service:
                                     (json.dumps(staged, ensure_ascii=False), operation_id))
                     self.db.execute("INSERT INTO scheduled_operations VALUES (?, ?, 'queued', NULL)",
                                     (operation_id, plan["run_at"]))
+                    self.followups.watch(operation_id, staged["accounts"])
             except (OSError, RuntimeError, ValueError):
                 await self.release_scheduled_inputs(operation_id, plan["accounts"])
                 raise
@@ -1153,7 +1203,7 @@ class Service:
             waiting = False
             for account, jobs in accounts.items():
                 for job in jobs:
-                    payload = {key: value for key, value in job.items() if key != "_effect"}
+                    payload = {key: value for key, value in job.items() if key not in {"_effect","_owner_reminder","_condition"}}
                     effect = job.get("_effect")
                     if effect is not None:
                         field = "audience" if action == "post_status" else "chat"
@@ -1168,7 +1218,12 @@ class Service:
                         available = account not in self.removing and (action in SETTINGS or
                                      connection == "connected")
                         recovering = connection in (None, "connecting", "reconnecting")
+                        if job.get("_condition") and account not in self.followups.synced and (recovering or available):
+                            waiting = True
+                            continue
+                        skip = self.followups.skip_reason(account, operation_id, job)
                         result = await self.ledger.run(action, account, payload, operation_id, call,
+                                                       skip_reason=skip,
                                                        available=available, target=target, turn=turn,
                                                        effect_payload=effect, retry_failures=not scheduled,
                                                        defer_unavailable=scheduled and (recovering or available))
@@ -1189,6 +1244,7 @@ class Service:
                     results = await self.reconcile(operation_id)
                 with self.db:
                     self.db.execute("UPDATE scheduled_operations SET state='dispatched' WHERE id=?", (operation_id,))
+                    self.db.execute("DELETE FROM followup_watch WHERE operation=?", (operation_id,))
             if schedule and not waiting and results and all(receipt["state"] == "done" for receipt in results):
                 await self.release_scheduled_inputs(operation_id, accounts)
             return {"operation_id": operation_id, "running": False, "results": results}
@@ -1204,6 +1260,7 @@ class Service:
 
     async def dispatch_scheduled(self, now, *, wait=True):
         tasks = []
+        await self.followups.daily(now)
         rows = self.db.execute("""SELECT scheduled_operations.id, plans.plan
             FROM scheduled_operations JOIN plans USING (id)
             WHERE scheduled_operations.state='queued' AND run_at<=? AND plans.authorized=1
@@ -1241,6 +1298,18 @@ class Service:
 
     async def apply_setting(self, action, account, payload):
         self.check_active()
+        if action in REPORT_ACTIONS:
+            settings = self.accounts[account]
+            if action == "clear_report":
+                settings.pop("daily_report", None)
+            else:
+                owner = self.bot_settings(account).get("_owner_dm")
+                if not owner:
+                    raise ValueError("No WhatsApp owner is configured for reports.")
+                settings["daily_report"] = {**payload, "owner":owner}
+            self.save_accounts()
+            self.schedule_changed.set()
+            return {"daily_report":settings.get("daily_report")}
         if action in CUSTOMER_WRITE:
             result = self.customers.apply(account, action, payload)
             if action == "save_product" and payload["product"].get("availability") == "sold":

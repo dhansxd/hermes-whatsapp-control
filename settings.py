@@ -12,6 +12,7 @@ PERSONA_ACTIONS = {"set_persona", "clear_persona"}
 HANDOFF_ACTIONS = {"set_handoff", "clear_handoff"}
 STYLE_ACTIONS = {"set_style", "clear_style"}
 FLOW_ACTIONS = {"set_flow", "clear_flow"}
+REPORT_ACTIONS = {"set_report", "clear_report"}
 CUSTOMER_READ = {"inbox", "search_inbox", "draft_context", "products"}
 CUSTOMER_WRITE = {"update_customer", "save_product", "delete_product"}
 CUSTOMER_READ.update({"audiences", "ad_stats"})

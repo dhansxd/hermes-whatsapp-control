@@ -89,7 +89,7 @@ class Customers:
     def observe(self, event, *, transcript=None):
         account = event["account"]
         settings = self.bot._settings_for(account)
-        if (not settings.get("trackings") or not _limit(settings) or not event.get("live")
+        if (not settings.get("trackings") or not _limit(settings) or not event.get("live") or not event.get("timestamp")
                 or not event.get("id") or not event.get("chat") or (event.get("media") or {}).get("view_once")):
             return
         manual = event.get("manual_outbound") or event.get("manual_group")

@@ -12,6 +12,7 @@ class ReplyBatch:
         self.sending = False
         self.interrupted = False
         self.changed = asyncio.Event()
+        self.resolving = 0
         self.interval = options.get("batch_ms", 0) / 1000
         self.quiet_at = time.monotonic() + self.interval
         self.deadline = self.quiet_at + 2 * self.interval
@@ -46,6 +47,10 @@ class ReplyBatch:
     async def wait(self, delay_ms=0):
         paced_at = time.monotonic() + delay_ms / 1000
         while not self.interrupted:
+            if self.resolving:
+                self.changed.clear()
+                await self.changed.wait()
+                continue
             delay = max(self.quiet_at, self.busy_until, paced_at) - time.monotonic()
             if delay <= 0:
                 return

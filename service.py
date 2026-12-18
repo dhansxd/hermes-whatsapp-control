@@ -503,9 +503,18 @@ class Service:
                 self.customers.inbox.trim(account, normalized["history_limit"])
         return {"accounts": accounts, "updated": sorted(normalized)}
 
+    async def customer_target(self, account, args):
+        selected = {key: whatsapp_id(args[key]) for key in ("chat", "sender") if args.get(key)}
+        lids = {jid for jid in selected.values() if jid.endswith("@lid")}
+        if not lids:
+            return args
+        directory = results_list(await self.bridge.call("contacts", account), "contacts")
+        aliases = recipient_aliases(directory, selected=lids)
+        return {**args, **{key:aliases.get(jid, jid) for key,jid in selected.items()}}
+
     async def account_read(self, account, action, args):
         if action in CUSTOMER_READ:
-            return self.customers.read(account, action, args, whatsapp_id)
+            return self.customers.read(account, action, await self.customer_target(account, args), whatsapp_id)
         if action == "learn_style":
             from .style import describe_style
             targets = scoped_targets(args, "source_scope")
@@ -739,6 +748,9 @@ class Service:
         all_contacts = targets == ["*"] and destination_scope != "groups"
         operations, contact_lists = {}, {}
         for account in accounts:
+            if action == "update_customer":
+                operations[account] = [await self.customer_target(account, jobs[0])]
+                continue
             if saved_content:
                 expanded = self.customers.ads.expand(self.customers.products, account, action, args)
                 targets = target_selection(action, expanded) if destination_scope is None else ["*"]
@@ -1162,6 +1174,11 @@ class Service:
                                                        defer_unavailable=scheduled and (recovering or available))
                         if result is DEFERRED_FOR_CONNECTION:
                             waiting = True
+                        elif action == "edit_text" and result.get("status") == "accepted":
+                            with self.db:
+                                self.db.execute("""UPDATE customer_messages SET role='edited', body=?
+                                    WHERE account=? AND chat=? AND id=? AND role!='guest'""",
+                                    (payload["text"], account, self.bot._resolve_chat(account,target), payload["source_id"]))
                         elif (action in {"send_text", "send_media"} and result.get("status") == "accepted"
                               and self.accounts.get(account, {}).get("trackings")):
                             self.customers.sent(account, target, (payload.get("quote_key") or {}).get("participant"),

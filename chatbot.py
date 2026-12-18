@@ -694,11 +694,21 @@ class Chatbot:
                 and (settings.get("personas") or settings.get("handoffs") or settings.get("styles")
                      or settings.get("flows") or settings.get("sales"))):
             raw = _jid(event["chat"])
+            pending_chat = self._resolve_chat(account, _chat_key(event))
+            pending = self._pending.get((account, pending_chat, pending_chat))
+            if pending:
+                pending.resolving += 1
             try:
                 aliases = await self._persona_directory(account, raw, bool(event.get("sender_alt")))
             except ValueError:
                 # An ambiguous DM must not inherit a contact's history or instructions.
+                if pending:
+                    pending.interrupt()
                 return
+            finally:
+                if pending:
+                    pending.resolving -= 1
+                    pending.changed.set()
             if (settings.get("handoffs") or settings.get("flows") or settings.get("sales")) and aliases and raw.endswith("@lid"):
                 # Lock, claim and pause the same DM even if the bridge delivered just its LID.
                 phone = next((jid for jid in aliases if jid.endswith("@s.whatsapp.net")), None)

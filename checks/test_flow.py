@@ -312,3 +312,20 @@ class ReplyFlowTest(ControlFixture):
         self.assertFalse(self.sent)
         await asyncio.gather(*self.service.jobs)
         self.assertEqual(len(self.sent),1)
+
+    async def test_flow_received_correction_waiting_on_directory_supersedes_original(self):
+        await self.call("configure",policy={"dm_mode":"all"})
+        await self.call("set_flow",chat=self.a,batch_ms=5)
+        async def slow(op, account, args=None):
+            if op == "contacts":
+                await asyncio.sleep(.03)
+            return await self.transport(op,account,args)
+        self.service.bridge.call = slow
+        async def model(**options):
+            if self.model.await_count == 1:
+                self.service.on_event(self.event("second","black",self.lid))
+                return SimpleNamespace(parsed={"action":"reply","text":"white"})
+            return SimpleNamespace(parsed={"action":"reply","text":"black"})
+        self.model.side_effect = model
+        await self.burst(self.event("first","white",self.lid,sender_alt=self.a))
+        self.assertEqual([row[2]["text"] for row in self.sent],["black"])

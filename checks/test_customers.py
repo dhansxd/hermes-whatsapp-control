@@ -94,3 +94,21 @@ class CustomerTest(ControlFixture):
         await self.receive("switch","Hitam",self.group,sender=self.lid,sender_alt=self.b)
         self.assertNotIn("A agreement", str(self.model.await_args))
         self.assertEqual((await self.call("inbox",state="waiting_customer"))[0]["sender"],self.b)
+
+    async def test_inbox_update_uses_current_directory_not_previous_lid_owner(self):
+        await self.call("configure", policy={"dm_mode":"all"})
+        await self.receive("one","first",self.lid,sender_alt=self.a)
+        async def moved(op, account, args=None):
+            if op=="contacts":
+                return [{"id":self.lid,"phone":self.b}]
+            return await self.transport(op,account,args)
+        self.service.bridge.call = moved
+        await self.call("update_customer",chat=self.lid,note="B")
+        self.assertFalse(await self.call("inbox",chat=self.a))
+        self.assertEqual((await self.call("inbox",chat=self.b))[0]["note"], "B")
+
+    async def test_inbox_manual_edit_not_a_style_sample(self):
+        await self.call("set_inbox",chat=self.a)
+        await self.receive("manual", "Nggih", from_me=True, manual_outbound=True)
+        await self.call("edit_text", chat=self.a,source_id="manual",text="changed")
+        self.assertEqual((await self.call("learn_style",chat=self.a))[self.a]["sample_count"],0)

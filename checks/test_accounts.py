@@ -1,0 +1,239 @@
+import asyncio
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from control_fixture import ControlFixture
+from test_contact_access import write_json
+from wa_contact_access_test import cli, runtime, service
+
+
+class AccountControlTest(ControlFixture):
+    async def test_account_personas_leave_permissions_owner_and_manual_pause_in_effect(self):
+        await self.call("set_persona", accounts=["shop"], persona_scope="all", instructions="Store A")
+        await self.receive("catalog-setup-permission", "Do you have it?")
+        self.model.assert_not_called()
+        await self.call("configure", accounts=["shop"], policy={"dm_mode": "all", "group_mode": "off"})
+        await self.call("pause", accounts=["shop"], chat="15550100103", until_resumed=True)
+        for chat in (self.a, self.b, self.group, self.owner + "@s.whatsapp.net", "15550100103@s.whatsapp.net"):
+            await self.receive("permission-" + chat, "Do you have it?", chat=chat)
+        self.assertEqual([args["chat"] for _, _, args in self.sent], [self.a, self.b])
+
+    async def test_three_restarted_accounts_handle_identical_messages_concurrently(self):
+        write_json(self.root / "accounts.json", {key: {} for key in ("shop", "other", "branch")})
+        self.start()
+        for name in ("shop", "other", "branch"):
+            await self.call("configure", accounts=[name], policy={"dm_mode": "all", "instructions": "Store " + name})
+        self.start()
+        prompts, all_started = [], asyncio.Event()
+
+        async def model(**kwargs):
+            prompts.append(str(kwargs))
+            if len(prompts) == 3:
+                all_started.set()
+            await all_started.wait()
+            return SimpleNamespace(parsed={"action": "reply", "text": "Ready."})
+
+        self.model.side_effect = model
+        for account in ("shop", "other", "branch"):
+            self.service.on_event(self.event("same-id", "Available?", account=account))
+        await asyncio.wait_for(asyncio.gather(*self.service.jobs), 2)
+        self.assertCountEqual([account for _, account, _ in self.sent], ["shop", "other", "branch"])
+        for name in ("shop", "other", "branch"):
+            self.assertEqual(sum("Store " + name in prompt for prompt in prompts), 1)
+
+    async def test_distinct_account_chat_lists_for_persona_and_reply_policy(self):
+        write_json(self.root / "accounts.json", {key: {} for key in ("shop", "other", "branch")})
+        self.start()
+        selected = {"shop": [self.lid, self.group], "branch": [self.b]}
+        await self.call("set_persona", account_chats=selected, instructions="Answer in Javanese")
+        self.assertEqual(set(self.service.accounts["shop"]["personas"]), {self.a, self.lid, self.group})
+        self.assertEqual(set(self.service.accounts["branch"]["personas"]), {self.b})
+        self.assertEqual(self.service.accounts["other"], {})
+        scoped = await self.service.owner("read", "get_persona", {"account_chats": selected})
+        self.assertEqual(set(scoped["shop"]), {self.lid, self.group})
+        self.assertEqual(set(scoped["branch"]), {self.b})
+        await self.call("set_dm_reply", account_chats={"shop": [self.lid], "branch": [self.b]}, enabled=True)
+        self.assertEqual(set(self.service.accounts["shop"]["dm_allowlist"]), {self.a, self.lid})
+        self.assertEqual(self.service.accounts["branch"]["dm_allowlist"], [self.b])
+        self.assertEqual(self.service.accounts["other"], {})
+        await self.call("configure", account_chats=selected, policy={"dm_mode": "allowlist", "group_mode": "allowlist"})
+        self.assertEqual(self.service.accounts["shop"]["dm_allowlist"], [self.lid])
+        self.assertEqual(self.service.accounts["shop"]["group_allowlist"], [self.group])
+        self.assertEqual(self.service.accounts["branch"]["dm_allowlist"], [self.b])
+        self.assertEqual(self.service.accounts["branch"]["group_allowlist"], [])
+        self.assertEqual(self.service.accounts["other"], {})
+        await self.call("set_persona", accounts=["shop", "branch"], chats=[self.group], instructions="Shared rule")
+        for account in ("shop", "branch"):
+            self.assertEqual(self.service.accounts[account]["personas"][self.group]["instructions"], "Shared rule")
+
+    async def test_owner_can_rename_legacy_label_and_keep_identity_history_and_default(self):
+        identity = {"id": "15550100199@s.whatsapp.net"}
+        write_json(self.root / "accounts.json", {"shop": {"_identity": identity}})
+        self.start()
+        await self.call("set_persona", accounts=["shop"], persona_scope="dm", instructions="Legacy persona")
+        await self.call("pause", accounts=["shop"], chat=self.a, until_resumed=True)
+        await self.call("rename_account", accounts=["shop"], name="Toko Utama 🛒")
+        self.start()
+        status = await self.service.status()
+        self.assertEqual(status["default_account"], "shop")
+        self.assertEqual(status["accounts"]["shop"]["name"], "Toko Utama 🛒")
+        self.assertEqual(status["accounts"]["shop"]["identity"], identity)
+        self.assertEqual(self.service.targets({"accounts": ["Toko Utama 🛒", "shop"]}), ["shop"])
+        persona = await self.service.owner("read", "get_persona", {"accounts": ["Toko Utama 🛒"]})
+        self.assertEqual(persona["shop"]["dm"]["instructions"], "Legacy persona")
+        self.assertGreater(self.service.bot.paused_until("shop", self.a), time.time())
+
+    async def test_slow_account_cannot_delay_other_sends_and_each_account_keeps_order(self):
+        write_json(self.root / "accounts.json", {key: {} for key in ("shop", "other", "branch")})
+        self.start()
+        waiting, sent_other, sent_branch = (asyncio.Event() for _ in range(3))
+        entered = []
+
+        async def transport(op, account, args=None):
+            if op == "send_text":
+                entered.append((account, args["chat"]))
+                if account == "shop":
+                    await waiting.wait()
+                    raise runtime.BridgeError("WhatsApp account disconnected", "offline")
+                if args["chat"] == self.b:
+                    (sent_other if account == "other" else sent_branch).set()
+            return await self.transport(op, account, args)
+
+        self.service.bridge.call = transport
+        payload = {"action": "send_text", "accounts": ["*"], "chats": [self.a, self.b], "text": "Hello"}
+        plan = await self.service.owner("send", "prepare", payload)
+        task = asyncio.create_task(self.service.owner("send", "execute", {"operation_id": plan["operation_id"]}))
+        try:
+            await asyncio.wait_for(asyncio.gather(sent_other.wait(), sent_branch.wait()), 1)
+            self.assertEqual([chat for account, chat in entered if account == "shop"], [self.a])
+        finally:
+            waiting.set()
+            result = await task
+        for account in ("shop", "other", "branch"):
+            self.assertEqual([chat for label, chat in entered if label == account], [self.a, self.b])
+        self.assertEqual({r["account"] for r in result["results"] if r["state"] == "done"}, {"other", "branch"})
+
+    async def test_worker_streams_three_named_qrs_at_once_and_removes_only_duplicate_session(self):
+        write_json(self.root / "accounts.json", {})
+        linked, release, ready = {}, asyncio.Event(), asyncio.Event()
+        names = ["Toko Utama", "Cabang", "Toko Lama"]
+        scanned = iter(("15550100111", "15550100122", "15550100111"))
+        directory = self.root.parent / "worker"
+
+        class PairingBridge:
+            def __init__(self, root, on_event):
+                self.on_event = on_event
+
+            async def start(self):
+                self.reader = asyncio.create_task(asyncio.Event().wait())
+
+            async def close(self):
+                self.reader.cancel()
+                await asyncio.gather(self.reader, return_exceptions=True)
+
+            async def call(self, op, account, args=None):
+                if op == "ping":
+                    return {}
+                if op == "pair":
+                    identifier = next(scanned)
+                    self.on_event({"event": "qr", "account": account, "terminal": f"QR-{identifier}"})
+                    await release.wait()
+                    linked[account] = identifier
+                    return {"identity": {"id": identifier + "@s.whatsapp.net"}, "status": "connected"}
+                if op == "logout":
+                    return {"unlink_requested": True}
+                if op == "disconnect":
+                    return {}
+                if op == "remove_account":
+                    linked.pop(account, None)
+                    return {"removed": True}
+                raise AssertionError(op)
+
+        received = {}
+
+        def callback(name, event):
+            received[name] = event
+            if len(received) == 3:
+                ready.set()
+
+        with patch.object(service, "Bridge", PairingBridge), patch.object(service, "socket_dir", return_value=directory), \
+                patch.object(runtime, "socket_dir", return_value=directory):
+            _, stop = await service.start_worker(self.root, None, lambda: True, reconnect=False)
+            tasks = []
+            try:
+                for name in names:
+                    task = asyncio.create_task(runtime.request_worker(
+                        self.root, "pair", {"account": name}, lambda event, label=name: callback(label, event)))
+                    tasks.append(task)
+                    await asyncio.sleep(0)
+                await asyncio.wait_for(ready.wait(), 1)
+                self.assertEqual({name: event["name"] for name, event in received.items()}, dict(zip(names, names)))
+                self.assertCountEqual([event["terminal"] for event in received.values()],
+                                      ["QR-15550100111", "QR-15550100122", "QR-15550100111"])
+                release.set()
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                winners = [item for item in results if isinstance(item, dict)]
+                self.assertEqual(len(winners), 2)
+                self.assertEqual({item["account"] for item in winners}, set(linked))
+                self.assertEqual(len([item for item in results if isinstance(item, RuntimeError)]), 1)
+                removed = await runtime.request_worker(self.root, "unlink", {"account": winners[0]["name"]})
+                self.assertTrue(removed["local_removed"])
+                self.assertEqual(set(linked), {winners[1]["account"]})
+                purged = await runtime.request_worker(self.root, "purge")
+                self.assertEqual([item["account"] for item in purged], [winners[1]["account"]])
+                self.assertEqual(linked, {})
+            finally:
+                release.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await stop()
+
+    async def test_cold_cli_worker_stays_up_until_the_other_concurrent_scan_finishes(self):
+        directory = self.root.parent / "worker"
+        issued = {"first": asyncio.Event(), "second": asyncio.Event()}
+        scanned = {"first": asyncio.Event(), "second": asyncio.Event()}
+
+        class PairingBridge:
+            def __init__(self, root, on_event):
+                self.on_event = on_event
+
+            async def start(self):
+                self.reader = asyncio.create_task(asyncio.Event().wait())
+
+            async def close(self):
+                self.reader.cancel()
+                await asyncio.gather(self.reader, return_exceptions=True)
+
+            async def call(self, op, account, args=None):
+                if op == "ping":
+                    return {}
+                if op == "pair":
+                    self.on_event({"event": "qr", "account": account, "terminal": "Synthetic"})
+                    issued[account].set()
+                    await scanned[account].wait()
+                    phone = "15550100111" if account == "first" else "15550100122"
+                    return {"identity": {"id": phone + "@s.whatsapp.net"}, "status": "connected"}
+                if op in {"logout", "disconnect", "remove_account"}:
+                    return {}
+                raise AssertionError(op)
+
+        entry = str(Path(cli.__file__).with_name("__init__.py"))
+        ctx = SimpleNamespace(llm=None, plugin_id="hermes-whatsapp-control")
+        with patch.object(service, "Bridge", PairingBridge), patch.object(service, "socket_dir", return_value=directory), \
+                patch.object(runtime, "socket_dir", return_value=directory), patch.object(cli, "prepare"), \
+                patch.object(cli, "active_install", return_value=True), patch("builtins.print"):
+            first = asyncio.create_task(cli.pair_in_terminal(ctx, entry, self.root, "pair", "first"))
+            await asyncio.wait_for(issued["first"].wait(), 1)
+            second = asyncio.create_task(cli.pair_in_terminal(ctx, entry, self.root, "pair", "second"))
+            await asyncio.wait_for(issued["second"].wait(), 1)
+            scanned["first"].set()
+            try:
+                done, _ = await asyncio.wait([second], timeout=0.05)
+                self.assertEqual(done, set())
+                self.assertTrue((directory / "rpc").exists())
+            finally:
+                scanned["second"].set()
+                results = await asyncio.gather(first, second, return_exceptions=True)
+        self.assertEqual([result.get("account") if isinstance(result, dict) else str(result) for result in results],
+                         ["first", "second"])

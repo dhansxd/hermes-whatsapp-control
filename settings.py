@@ -22,6 +22,7 @@ FLOW_FLAGS = {"mark_read", "typing", "multipart", "allow_silent"}
 CHAT_RULES = {action: rule for rule, actions in (("persona", PERSONA_ACTIONS), ("handoff", HANDOFF_ACTIONS),
                                                  ("style", STYLE_ACTIONS), ("flow", FLOW_ACTIONS)) for action in actions}
 CHAT_RULES.update({"set_inbox": "tracking", "clear_inbox": "tracking", "set_sales": "sale", "clear_sales": "sale"})
+ACCOUNT_CHAT_ACTIONS = set(CHAT_RULES) | SCHEDULE_ACTIONS | {"configure", "get_persona", "set_dm_reply"}
 ACCOUNT = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 PHONE = re.compile(r"[1-9][0-9]{5,14}\Z")
 JID = re.compile(r"[0-9]+(?:-[0-9]+)?@(?:s\.whatsapp\.net|lid|g\.us)\Z")
@@ -46,6 +47,14 @@ def account_id(value):
     if not isinstance(value, str) or not ACCOUNT.fullmatch(value):
         raise ValueError("Use a lowercase account label containing letters, digits, hyphens, or underscores.")
     return value
+
+
+def account_name(value):
+    if not isinstance(value, str) or not value.strip() or value.strip() == "*":
+        raise ValueError("Enter a WhatsApp account name.")
+    if any(ord(character) < 32 or 127 <= ord(character) < 160 for character in value):
+        raise ValueError("Use an account name without control characters.")
+    return value.strip()
 
 
 def linked_data_root(root):

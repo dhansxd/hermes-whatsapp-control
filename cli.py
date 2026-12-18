@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .runtime import ServiceStopped, active_install, request_worker, runtime_path, socket_dir
 from .settings import (
-    JID, account_id, control_configured, effective_default_account, linked_data_root, phone_number,
+    JID, account_name, control_configured, effective_default_account, linked_data_root, phone_number,
     private_dir, read_json, write_json,
 )
 
@@ -25,7 +25,7 @@ def add_arguments(parser):
     setup = commands.add_parser("setup", help="Prepare WhatsApp Control and optionally link an account")
     setup.add_argument("--owner", help="Authorize this owner's WhatsApp DM to issue Control commands")
     setup.add_argument("--owner-chat", help="Optional exact owner DM ID")
-    setup.add_argument("--account", help="Label for the account to link by QR")
+    setup.add_argument("--account", help="Name for the account to link by QR")
     commands.add_parser("serve", help="Start the service in this terminal")
     pair = commands.add_parser("pair", help="Pair one WhatsApp account using a local QR")
     pair.add_argument("account")
@@ -70,6 +70,7 @@ async def pair_in_terminal(ctx, entry, root, action, account):
     args = {"account": account}
 
     def show_qr(event):
+        print(f"QR for {event['name']}", flush=True)
         print(event["terminal"], flush=True)
 
     try:
@@ -83,17 +84,28 @@ async def pair_in_terminal(ctx, entry, root, action, account):
         _, shutdown = await start_worker(root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation),
                                         reconnect=False)
     except WorkerBusy:
-        return await request_worker(root, action, args, show_qr)
+        deadline = asyncio.get_running_loop().time() + 3
+        while True:
+            try:
+                return await request_worker(root, action, args, show_qr)
+            except ServiceStopped:
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise
+                await asyncio.sleep(0.05)
+    finish_pairing = True
     try:
         return await request_worker(root, action, args, show_qr)
+    except asyncio.CancelledError:
+        finish_pairing = False
+        raise
     finally:
-        await shutdown()
+        await shutdown(finish_pairing=finish_pairing)
 
 
-def pairing_label(account):
+def pairing_name(account):
     if not sys.stdout.isatty():
         raise RuntimeError("Pairing requires a local interactive terminal for the QR.")
-    return account_id(account)
+    return account_name(account)
 
 
 def cleanup(root, purge):
@@ -146,7 +158,7 @@ def run(ctx, entry, args):
         if linked_data_root(root):
             raise ValueError("WhatsApp Control requires its own plugin data directory in this profile.")
         if args.action == "setup":
-            account = pairing_label(args.account) if args.account is not None else None
+            account = pairing_name(args.account) if args.account is not None else None
             prepare(entry)
             private_dir(root)
             setup_file = root / "setup.json"
@@ -181,15 +193,15 @@ def run(ctx, entry, args):
 
             run_service(root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation))
         elif args.action in {"pair", "repair"}:
-            account = pairing_label(args.account)
+            account = pairing_name(args.account)
             show(asyncio.run(pair_in_terminal(ctx, entry, root, args.action, account)))
         elif args.action == "unlink":
-            show(invoke(root, "unlink", {"account": account_id(args.account)}))
+            show(invoke(root, "unlink", {"account": account_name(args.account)}))
         elif args.action == "configure":
             raw = args.policy
             if raw.startswith("@"):
                 raw = Path(raw[1:]).read_text(encoding="utf-8")
-            show(invoke(root, "configure", {"accounts": [account_id(args.account)], "policy": json.loads(raw)}))
+            show(invoke(root, "configure", {"accounts": [account_name(args.account)], "policy": json.loads(raw)}))
         elif args.action == "cleanup":
             cleanup(root, args.purge)
         elif args.action == "status":
@@ -199,7 +211,10 @@ def run(ctx, entry, args):
                 accounts = read_json(root / "accounts.json")
                 default = read_json(root / "setup.json").get("default_account")
                 status = {"running": False, "default_account": effective_default_account(accounts, default),
-                          "accounts": {account: {"status": "offline"} for account in accounts}}
+                          "accounts": {account: {"status": "offline",
+                                                 **({"name": settings["_name"]} if "_name" in settings else {}),
+                                                 **({"identity": settings["_identity"]} if "_identity" in settings else {})}
+                                       for account, settings in accounts.items()}}
             show(status)
         else:
             show(invoke(root, args.action))

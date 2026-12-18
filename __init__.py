@@ -14,7 +14,7 @@ from .owner_request import OwnerTurns
 
 
 OWNER_ACTIONS = {
-    "status", "configure", "set_default", "policy", "pause", "extend_pause", "resume", "pauses",
+    "status", "configure", "set_default", "rename_account", "policy", "pause", "extend_pause", "resume", "pauses",
     "send_text", "send_media", "forward_message", "post_status", "recent_messages",
     "group_create", "group_members", "group_metadata", "group_list", "group_settings", "contacts",
     "operation_status", "retry_operation", "set_dm_reply", "local_time", "scheduled_operations", "cancel_scheduled",
@@ -42,7 +42,8 @@ SCHEMA = {
         "Call this tool in the same turn when the verified owner supplies the required details. "
         "If the owner omits the account, omit accounts and use the effective default. The only paired account "
         "is automatically the default. Ask for a sender only if there is no default and the action needs one. "
-        "Look up paired accounts with status and WhatsApp IDs with contacts or group_list. "
+        "Use status to look up account names and stable IDs. Use rename_account with a new name to keep "
+        "the same linked device, policies and history. Look up WhatsApp chat IDs with contacts or group_list. "
         "Status reports each account separately from the running service. Reconnecting means the saved "
         "device is retrying automatically. Suggest a QR repair only for an unpaired account or logout code 401. "
         "Select '*' only when the owner requests all accounts. "
@@ -55,6 +56,9 @@ SCHEMA = {
         "using the same targets as set_persona. Manual persona takes priority. "
         "Use set_persona with instructions to change chatbot style without enabling replies. "
         "Target chat, chats (DMs and groups together allowed), or persona_scope. More specific rules take priority. "
+        "When selected chats differ per account, use account_chats for persona, DM reply, schedule, flow "
+        "or handoff actions. With configure, use account_chats with dm_mode or group_mode set to allowlist "
+        "for each selected chat type. Use accounts and chats together when the owner explicitly wants the same chat list. "
         "To copy a chat's effective persona once, pass source_chat instead of instructions. "
         "Use clear_persona to revert the selected scope, get_persona to inspect effective instructions and sources "
         "or get_persona without targets to list saved rules. "
@@ -90,7 +94,11 @@ SCHEMA = {
         "properties": {
             "action": {"type": "string", "enum": sorted(OWNER_ACTIONS)},
             "accounts": {"type": "array", "items": {"type": "string"},
-                         "description": "Omit when the owner did not choose a sender. Uses the effective default."},
+                         "description": "Account names or stable IDs. Omit to use the effective default."},
+            "name": {"type": "string", "description": "New display name for rename_account."},
+            "account_chats": {"type": "object",
+                              "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                              "description": "Account names or IDs mapped to their own chat ID or phone lists. Replaces accounts and other chat selectors."},
             "chat": {"type": "string", "description": "WhatsApp chat ID, or phone number for a DM."},
             "chats": {"type": "array", "items": {"type": "string"},
                       "description": "Selected chat IDs or contact phones. For sends, ['*'] means all synced contacts."},

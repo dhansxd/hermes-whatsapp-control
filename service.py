@@ -13,6 +13,7 @@ import stat
 import sys
 import time
 from pathlib import Path
+from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from .chatbot import Chatbot
@@ -23,9 +24,9 @@ from .reply_schedule import WALL_CLOCK, get_local_time, make_run_time, make_sche
 from .runtime import Bridge, BridgeError, MAX_FRAME, encode_frame, socket_dir
 from .scheduled_media import remove_scheduled_attachment, stage_attachment
 from .settings import (
-    CUSTOMER_READ, CUSTOMER_WRITE, REPORT_ACTIONS,
+    ACCOUNT, ACCOUNT_CHAT_ACTIONS, CUSTOMER_READ, CUSTOMER_WRITE, REPORT_ACTIONS,
     CHAT_RULES, FLOW_ACTIONS, HANDOFF_ACTIONS, JID, PERSONA_ACTIONS, SCHEDULE_ACTIONS, STYLE_ACTIONS,
-    account_id, control_configured, effective_default_account, flow_patch, handoff_patch,
+    account_id, account_name, control_configured, effective_default_account, flow_patch, handoff_patch,
     pause_duration, phone_number, policy_patch, private_dir, read_json, write_json,
 )
 
@@ -34,7 +35,7 @@ SEND = {"send_text", "send_media", "forward_message"}
 CORRECTIONS = {"react", "edit_text"}
 MUTATIONS = SEND | CORRECTIONS | {"post_status", "group_create", "group_members", "group_settings"}
 READS = {"group_metadata", "group_list", "contacts", "recent_messages", "pauses", "policy", "get_persona", "learn_style"}
-SETTINGS = ({"configure", "set_default", "pause", "extend_pause", "resume", "set_dm_reply"}
+SETTINGS = ({"configure", "set_default", "rename_account", "pause", "extend_pause", "resume", "set_dm_reply"}
             | SCHEDULE_ACTIONS | set(CHAT_RULES) | CUSTOMER_WRITE)
 READS |= CUSTOMER_READ | {"report"}
 SETTINGS |= REPORT_ACTIONS
@@ -128,6 +129,22 @@ def conflicting_dm_contact(identities):
 def window_aliases(windows, identities):
     contacts = {windows[jid].get("contact", jid) for jid in identities if jid in windows}
     return identities | {jid for jid, window in windows.items() if window.get("contact", jid) in contacts}
+
+
+def account_chat_selection(action, args):
+    if "account_chats" not in args:
+        return {}
+    raw = args["account_chats"]
+    if (action not in ACCOUNT_CHAT_ACTIONS or args.keys() & {"accounts", "chat", "chats",
+            "persona_scope", "handoff_scope", "flow_scope", "schedule_scope", "inbox_scope", "sales_scope"}
+            or not isinstance(raw, dict) or not raw):
+        raise ValueError("Use account_chats by itself for chat targets on a supported action.")
+    result = {}
+    for name, chats in raw.items():
+        if not isinstance(chats, list) or not chats:
+            raise ValueError("Select one or more chats for each account.")
+        result[name] = sorted({whatsapp_id(chat, groups=action != "set_dm_reply") for chat in chats})
+    return result
 
 
 def scoped_targets(args, field):
@@ -252,9 +269,10 @@ class Service:
                             f" (code {code})" if code is not None else "")
             self.schedule_changed.set()
         elif event.get("event") == "qr" and account in self.qr_writer:
-            writer = self.qr_writer[account]
+            name, writer, _ = self.qr_writer[account]
             if not writer.is_closing() and event.get("terminal"):
-                writer.write(encode_frame({"event": "qr", "terminal": event["terminal"]}))
+                writer.write(encode_frame({"event": "qr", "account": account, "name": name,
+                                           "terminal": event["terminal"]}))
         elif (event.get("event") in {"message", "presence"} and self.is_active()
               and account in self.accounts and account not in self.removing):
             if event["event"] == "presence":
@@ -296,7 +314,8 @@ class Service:
         accounts = {}
         for account, settings in self.accounts.items():
             current = self.ready.get(account, {})
-            accounts[account] = {"status": current.get("status", "offline"),
+            accounts[account] = {"name": settings.get("_name", account),
+                                 "status": current.get("status", "offline"),
                                  "identity": current.get("identity") or settings.get("_identity")}
             if current.get("code") is not None:
                 accounts[account]["code"] = current["code"]
@@ -320,29 +339,40 @@ class Service:
         except (RuntimeError, OSError):
             self.ready.setdefault(account, {"status": "offline"})
 
-    async def pair(self, account, writer):
+    def check_account_name(self, name, *, except_account=None):
+        if any(name.casefold() in (account.casefold(), settings.get("_name", account).casefold())
+               for account, settings in self.accounts.items() if account != except_account) or any(
+                   name.casefold() in (account.casefold(), pending.casefold())
+                   for account, (pending, _, _) in self.qr_writer.items() if account != except_account):
+            raise ValueError("This WhatsApp account name is already in use.")
+
+    async def pair(self, name, writer):
         self.check_active()
-        if account in self.accounts or account in self.qr_writer:
-            raise ValueError("This account label is already in use.")
-        self.qr_writer[account] = writer
+        name = account_name(name)
+        self.check_account_name(name)
+        # Existing CLI labels remain valid IDs. Free-form names get their own transport ID.
+        account = name if ACCOUNT.fullmatch(name) else "wa-" + uuid4().hex
+        self.qr_writer[account] = (name, writer, asyncio.current_task())
         try:
             result = await self.bridge.call("pair", account)
             self.check_active()
             identity = result.get("identity") or {}
             known = {value for key, value in identity.items() if key in {"id", "phone", "lid"} and value}
             if not known or any(known.intersection(self.identities(other)) for other in self.accounts):
-                await self.unlink(account)
                 raise ValueError("This WhatsApp identity is already paired or could not be identified.")
-            self.accounts[account] = {"_identity": identity}
+            settings = {"_name": name, "_identity": identity}
+            write_json(self.root / "accounts.json", {**self.accounts, account: settings})
+            self.accounts[account] = settings
             self.ready[account] = result
-            self.save_accounts()
-            return {"account": account, **result}
-        except (RuntimeError, OSError):
-            if account not in self.accounts:
-                with contextlib.suppress(RuntimeError, OSError):
-                    await self.bridge.call("disconnect", account)
-                    await self.bridge.call("remove_account", account)
-                self.ready.pop(account, None)
+            return {"account": account, "name": name, **result}
+        except (RuntimeError, ValueError, OSError, asyncio.CancelledError):
+            with contextlib.suppress(RuntimeError, OSError):
+                await self.bridge.call("logout", account)
+            with contextlib.suppress(RuntimeError, OSError):
+                await self.bridge.call("disconnect", account)
+                await self.bridge.call("remove_account", account)
+            self.ready.pop(account, None)
+            self.followups.synced.discard(account)
             raise
         finally:
             self.qr_writer.pop(account, None)
@@ -350,26 +380,31 @@ class Service:
     async def repair(self, account, writer):
         self.check_active()
         if account not in self.accounts:
-            raise ValueError("Account label is not paired.")
+            raise ValueError("This WhatsApp account is not paired.")
+        if account in self.removing or account in self.qr_writer:
+            raise ValueError("This account is already being repaired or removed.")
         if self.ready.get(account, {}).get("status") == "connected":
             raise ValueError("This account already has a working connection.")
         if any(account in accounts for accounts in self.active_plans.values()):
             raise ValueError("Wait for this account's active WhatsApp operations before repairing it.")
         identity = self.accounts[account].get("_identity")
-        self.qr_writer[account] = writer
+        name = self.accounts[account].get("_name", account)
+        self.qr_writer[account] = (name, writer, asyncio.current_task())
         self.removing.add(account)
         try:
             result = await self.bridge.call("repair", account, {"identity": identity})
             self.accounts[account]["_identity"] = result["identity"]
             self.ready[account] = result
             self.save_accounts()
-            return {"account": account, **result}
+            return {"account": account, "name": name, **result}
         finally:
             self.qr_writer.pop(account, None)
             self.removing.discard(account)
 
     async def unlink(self, account):
         account_id(account)
+        if account in self.removing:
+            raise ValueError("This account is already being repaired or removed.")
         if any(account in accounts for accounts in self.active_plans.values()):
             raise ValueError("Wait for this account's active WhatsApp operations before unlinking it.")
         self.removing.add(account)
@@ -418,21 +453,27 @@ class Service:
                 "unlink_requested": bool(logout.get("unlink_requested")),
                 "remote_unlinked": bool(logout.get("remote_unlink_confirmed"))}
 
+    def resolve_account(self, name):
+        name = account_name(name)
+        if name in self.accounts:
+            return name
+        for account, settings in self.accounts.items():
+            if name.casefold() == settings.get("_name", account).casefold():
+                return account
+        raise ValueError("Unknown account: " + name)
+
     def targets(self, args):
         accounts = args.get("accounts")
         if accounts is None:
             if default := self.default_account():
                 return [default]
         if not isinstance(accounts, list) or not accounts:
-            raise ValueError("Select the account by label.")
+            raise ValueError("Select the account by label or name.")
         if accounts == ["*"]:
             if not self.accounts:
                 raise ValueError("No WhatsApp accounts are paired.")
             return list(self.accounts)
-        names = list(dict.fromkeys(account_id(account) for account in accounts))
-        if unknown := [name for name in names if name not in self.accounts]:
-            raise ValueError("Unknown account: " + ", ".join(unknown))
-        return names
+        return list(dict.fromkeys(self.resolve_account(name) for name in accounts))
 
     def synced_recipients(self, contacts):
         normalized = []
@@ -469,9 +510,12 @@ class Service:
             return await self.execute_operation(turn, args["operation_id"], retry=args.get("retry") is True)
         if action in READS:
             output = {}
-            for account in self.targets(args):
+            scoped = account_chat_selection(action, args)
+            selections = ([(self.resolve_account(name), {**args, "chats": chats}) for name, chats in scoped.items()]
+                          if scoped else [(account, args) for account in self.targets(args)])
+            for account, selection in selections:
                 try:
-                    output[account] = await self.account_read(account, action, args)
+                    output[account] = await self.account_read(account, action, selection)
                 except (RuntimeError, ValueError, OSError) as error:
                     output[account] = {"error": str(error)}
             return output
@@ -604,6 +648,8 @@ class Service:
             return [{"policy": policy_patch(args.get("policy"))}]
         if action == "set_default":
             return [{}]
+        if action == "rename_account":
+            return [{"name": account_name(args.get("name"))}]
         if action in FLOW_ACTIONS:
             return [{"flow_targets": scoped_targets(args, "flow_scope"),
                      "flow": flow_patch(args) if action == "set_flow" else {}}]
@@ -739,20 +785,39 @@ class Service:
         scope = args.get("accounts")
         if scope is not None:
             if not isinstance(scope, list) or not scope:
-                raise ValueError("Select the account by label.")
+                raise ValueError("Select the account by label or name.")
             if scope != ["*"]:
-                scope = sorted({account_id(account) for account in scope})
+                scope = sorted({account_name(account) for account in scope})
+        scoped = account_chat_selection(action, args)
         destination_scope = args.get("destination_scope")
         saved_content = action in {"send_text", "send_media", "post_status"} and (
             args.get("product_id") or args.get("audience_name"))
         if destination_scope is None:
-            targets = None if saved_content and args.get("audience_name") else target_selection(action, args)
+            targets = None if scoped or (saved_content and args.get("audience_name")) else target_selection(action, args)
         else:
             if (action not in SEND or destination_scope not in ("groups", "all_chats")
                     or args.keys() & {"chat", "chats", "audience_name"}):
                 raise ValueError("Select either specific chat destinations or one overall destination scope.")
             targets = ["*"]
-        jobs = [args] if saved_content else self.operation_jobs(action, args, targets)
+        jobs = [] if scoped else [args] if saved_content else self.operation_jobs(action, args, targets)
+        scoped_jobs = {}
+        for name, chats in scoped.items():
+            if action == "set_dm_reply":
+                scoped_jobs[name] = [self.operation_jobs(action, args, [chat])[0] for chat in chats]
+            elif action == "configure":
+                policy = policy_patch(args.get("policy"))
+                allowlists = {kind + "_allowlist": [] for kind in ("dm", "group")
+                              if policy.get(kind + "_mode") == "allowlist"}
+                if policy.keys() & {"dm_allowlist", "group_allowlist"}:
+                    raise ValueError("Use account_chats as the allowlist targets for configure.")
+                for chat in chats:
+                    field = "group_allowlist" if chat.endswith("@g.us") else "dm_allowlist"
+                    if field not in allowlists:
+                        raise ValueError("Set the reply mode to allowlist for each selected chat type.")
+                    allowlists[field].append(chat)
+                scoped_jobs[name] = [{"policy": {**policy, **allowlists}}]
+            else:
+                scoped_jobs[name] = self.operation_jobs(action, {**args, "chats": chats}, None)
         run_at = None
         if args.keys() & {"run_at_local", "run_after_seconds"}:
             if action not in MUTATIONS or action in CORRECTIONS:
@@ -760,7 +825,7 @@ class Service:
             run_at = make_run_time(args)
         # Hash action-specific normalized inputs before resolving a wildcard or
         # default. Repeating a turn cannot rescope an already prepared send.
-        signature = [turn, action, scope, jobs]
+        signature = [turn, action, scope, scoped_jobs or jobs]
         if conditional or reminder:
             if run_at is None or action != "send_text" or destination_scope is not None:
                 raise ValueError("Select a time and DM destinations for the scheduled text.")
@@ -777,21 +842,28 @@ class Service:
             return self.preview(operation_id, saved)
         if run_at is not None and run_at < int(time.time()):
             raise ValueError("The scheduled time has already passed.")
-        accounts = self.targets({"accounts": scope})
+        account_jobs = {self.resolve_account(name): jobs for name, jobs in scoped_jobs.items()}
+        if len(account_jobs) != len(scoped_jobs):
+            raise ValueError("Select each WhatsApp account once.")
+        accounts = list(account_jobs) if scoped else self.targets({"accounts": scope})
         default_account = self.default_account()
-        if "quote_id" in jobs[0] and (len(accounts) != 1 or scope == ["*"]):
+        if jobs and "quote_id" in jobs[0] and (len(accounts) != 1 or scope == ["*"]):
             raise ValueError("Select one account for a quoted reply.")
         pairings = {account: self.accounts[account] for account in accounts}
-        if action == "set_default" and (len(accounts) != 1 or scope in (None, ["*"])):
-            raise ValueError("Select exactly one account label to use by default.")
+        if action in {"set_default", "rename_account"} and (len(accounts) != 1 or scope == ["*"]):
+            raise ValueError("Select one WhatsApp account.")
+        if action == "set_default" and scope is None:
+            raise ValueError("Select the WhatsApp account to use by default.")
         if any(account in self.removing for account in accounts):
             raise ValueError("The account is being removed or repaired.")
-        if not saved_content and (path := jobs[0].get("path")):
+        if jobs and not saved_content and (path := jobs[0].get("path")):
             digest = await asyncio.to_thread(file_digest, path)
             jobs = [{**job, "expected_sha256": digest} for job in jobs]
         all_contacts = targets == ["*"] and destination_scope != "groups"
         operations, contact_lists = {}, {}
         for account in accounts:
+            if scoped:
+                jobs = account_jobs[account]
             if action == "update_customer":
                 operations[account] = [await self.customer_target(account, jobs[0])]
                 continue
@@ -821,6 +893,8 @@ class Service:
                         job.update(instructions=snapshot["system_prompt"], persona_mode="only")
                 operations[account] = [job]
                 continue
+            if scoped and action == "set_dm_reply":
+                targets = [job["chat"] for job in jobs]
             groups = set()
             if destination_scope is not None:
                 for group in await self.bridge.call("group_list", account):
@@ -852,17 +926,19 @@ class Service:
                 raise ValueError("No synced contacts are available for this account.")
             aliases = recipient_aliases(records)
             if action == "set_dm_reply":
-                chat = jobs[0]["chat"]
-                identities = self.bot.dm_identities(account, chat, aliases.get(chat))
-                identities.update(lid for lid, phone in aliases.items() if phone in identities)
-                identities = self.bot.dm_identities(account, *identities)
-                directory_phones = {aliases[lid] for lid in identities if lid in aliases}
-                if conflicting_dm_contact(identities | directory_phones):
-                    raise ValueError("This contact has conflicting phone and LID mappings.")
-                owner_exclusions = self.bot_settings(account).get("_owner_exclusions", ())
-                if identities & self.bot.dm_identities(account, *owner_exclusions):
-                    raise ValueError("The owner command conversation does not use automatic DM replies.")
-                operations[account] = [{**jobs[0], "aliases": sorted(identities - {chat})}]
+                operations[account] = []
+                for job in jobs:
+                    chat = job["chat"]
+                    identities = self.bot.dm_identities(account, chat, aliases.get(chat))
+                    identities.update(lid for lid, phone in aliases.items() if phone in identities)
+                    identities = self.bot.dm_identities(account, *identities)
+                    directory_phones = {aliases[lid] for lid in identities if lid in aliases}
+                    if conflicting_dm_contact(identities | directory_phones):
+                        raise ValueError("This contact has conflicting phone and LID mappings.")
+                    owner_exclusions = self.bot_settings(account).get("_owner_exclusions", ())
+                    if identities & self.bot.dm_identities(account, *owner_exclusions):
+                        raise ValueError("The owner command conversation does not use automatic DM replies.")
+                    operations[account].append({**job, "aliases": sorted(identities - {chat})})
                 continue
             if saved_content or conditional:
                 for target in recipients:
@@ -882,12 +958,12 @@ class Service:
                     if reminder:
                         job["_owner_reminder"] = True
         names = await self.target_names(operations, action, all_contacts, contact_lists)
-        if "quote_id" in jobs[0]:
+        if jobs and "quote_id" in jobs[0]:
             account, = accounts
             quote = names[account]["quote"]
             operations[account][0]["quote_key"] = {"from_me": quote["from_me"], "participant": quote.get("participant")}
         plan = {"action": action, "accounts": operations,
-                "uses_default": scope is None,
+                "uses_default": scope is None and not scoped,
                 "default_account": default_account,
                 "all_accounts": scope == ["*"],
                 "all_contacts": all_contacts,
@@ -1019,7 +1095,7 @@ class Service:
                 details["source"] = next((message for message in cached if message.get("id") == source["source_id"]), None)
                 if details["source"] is None:
                     raise ValueError("The selected source message is unavailable in this account's recent messages.")
-            if "quote_id" in jobs[0]:
+            if jobs and "quote_id" in jobs[0]:
                 chat, quote_id = jobs[0]["chat"], jobs[0]["quote_id"]
                 cached = await self.bridge.call("recent_messages", account, {"chat": chat, "message_id": quote_id})
                 quote = next((message for message in cached if message.get("id") == quote_id), None)
@@ -1211,8 +1287,8 @@ class Service:
     async def run_plan(self, turn, operation_id, action, accounts, *, scheduled=False):
         try:
             schedule = self.schedule_status(operation_id)
-            waiting = False
-            for account, jobs in accounts.items():
+            async def run_account(account, jobs):
+                waiting = False
                 for job in jobs:
                     payload = {key: value for key, value in job.items() if key not in {"_effect","_owner_reminder","_condition"}}
                     effect = job.get("_effect")
@@ -1251,6 +1327,14 @@ class Service:
                                 peer = (payload.get("quote_key") or {}).get("participant") if target.endswith("@g.us") else target
                                 self.customers.sent(account, job.get("_effect") or target, peer, result["message_id"],
                                                     payload.get("text") or payload.get("caption"), "owner")
+                return waiting
+
+            completed = await asyncio.gather(*(run_account(account, jobs) for account, jobs in accounts.items()),
+                                             return_exceptions=True)
+            for result in completed:
+                if isinstance(result, BaseException):
+                    raise result
+            waiting = any(completed)
             results = self.ledger.status(operation_id)
             if scheduled and not waiting:
                 if any(receipt["state"] in {"unconfirmed", "partial"} for receipt in results):
@@ -1330,6 +1414,13 @@ class Service:
             return result
         if action == "configure":
             return self.configure([account], payload["policy"], local=False)
+        if action == "rename_account":
+            name = payload["name"]
+            self.check_account_name(name, except_account=account)
+            settings = self.accounts[account]
+            write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, "_name": name}})
+            settings["_name"] = name
+            return {"account": account, "name": name}
         if action == "set_default":
             setup = read_json(self.root / "setup.json")
             write_json(self.root / "setup.json", {**setup, "default_account": account})
@@ -1506,16 +1597,14 @@ class Service:
                 finished = True
             else:
                 self.check_active()
-                if action in {"pair", "repair"}:
-                    async with self.account_changes:
-                        method = self.pair if action == "pair" else self.repair
-                        result = await method(account_id(args["account"]), writer)
+                if action == "pair":
+                    result = await self.pair(args["account"], writer)
+                elif action == "repair":
+                    result = await self.repair(self.resolve_account(args["account"]), writer)
                 elif action == "unlink":
                     async with self.account_changes:
-                        account = account_id(args["account"])
-                        if account not in self.accounts:
-                            raise ValueError("Account label is not paired.")
-                        result = await self.unlink(account)
+                        self.check_active()
+                        result = await self.unlink(self.resolve_account(args["account"]))
                 elif action == "purge":
                     async with self.account_changes:
                         self.purging = True
@@ -1524,6 +1613,10 @@ class Service:
                             job.cancel()
                         await asyncio.gather(*pending_jobs, return_exceptions=True)
                         try:
+                            pending = list(self.qr_writer.items())
+                            for account, _ in pending:
+                                await self.bridge.call("disconnect", account)
+                            await asyncio.gather(*(task for _, (_, _, task) in pending))
                             result = [await self.unlink(account) for account in list(self.accounts)]
                             finished = True
                         finally:
@@ -1580,7 +1673,7 @@ class Service:
                 background += [asyncio.create_task(self.connect(account)) for account in self.accounts]
             background.append(asyncio.create_task(self.watch_schedules()))
             if started is not None:
-                started.set_result(None)
+                started.set_result(self)
             await self.stop.wait()
         finally:
             self.stop.set()
@@ -1648,7 +1741,11 @@ async def start_worker(root, llm, active, *, reconnect=True):
         await asyncio.gather(worker, return_exceptions=True)
         raise
 
-    async def shutdown():
+    async def shutdown(*, finish_pairing=False):
+        service = started.result()
+        if finish_pairing:
+            while service.qr_writer and not stop.is_set():
+                await asyncio.gather(*(task for _, _, task in service.qr_writer.values()))
         stop.set()
         await asyncio.shield(worker)
 

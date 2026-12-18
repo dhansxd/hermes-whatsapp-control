@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import shutil
 
-from .settings import PLUGIN, JID, PERSONA_ACTIONS, SCHEDULE_ACTIONS, control_configured, phone_number, read_json
+from .settings import (
+    HANDOFF_ACTIONS, JID, PERSONA_ACTIONS, PLUGIN, SCHEDULE_ACTIONS, control_configured, phone_number, read_json,
+)
 from .owner_request import OwnerTurns
 
 
@@ -16,7 +18,7 @@ OWNER_ACTIONS = {
     "group_create", "group_members", "group_metadata", "group_list", "group_settings", "contacts",
     "operation_status", "retry_operation", "set_dm_reply", "local_time", "scheduled_operations", "cancel_scheduled",
     "get_persona",
-} | SCHEDULE_ACTIONS | PERSONA_ACTIONS
+} | SCHEDULE_ACTIONS | PERSONA_ACTIONS | HANDOFF_ACTIONS
 READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata", "group_list", "contacts",
                 "operation_status", "local_time", "scheduled_operations", "get_persona"}
 SCHEMA = {
@@ -39,6 +41,9 @@ SCHEMA = {
         "To copy a chat's effective persona once, pass source_chat instead of instructions. "
         "Use clear_persona to revert the selected scope, get_persona to inspect effective instructions and sources "
         "or get_persona without targets to list saved rules. "
+        "Use set_handoff for chat, chats or handoff_scope dm. Pass seconds or until_resumed to send one "
+        "persona closing and pause when a guest asks for a human. Set manual_pause_seconds or manual_until_resumed "
+        "for direct human replies. Use clear_handoff to restore broader defaults and policy to inspect rules. "
         "Use set_reply_schedule to make chatbot replies active only during a window, or to pause replies during "
         "a window and resume their existing policy afterward. Pass schedule_mode active or pause, and either "
         "chats with the selected group IDs or contact phones/LIDs, or schedule_scope for all groups, all DMs, or both. "
@@ -109,6 +114,11 @@ SCHEMA = {
             "participants": {"type": "array", "items": {"type": "string"}},
             "member_action": {"type": "string", "enum": ["add", "remove", "promote", "demote"]},
             "seconds": {"type": "integer", "minimum": 1},
+            "until_resumed": {"type": "boolean", "description": "Hold until resume instead of seconds for pause, extend_pause or set_handoff."},
+            "handoff_scope": {"type": "string", "enum": ["dm"], "description": "All DMs, including future contacts."},
+            "manual_pause_seconds": {"type": "integer", "minimum": 1},
+            "manual_until_resumed": {"type": "boolean"},
+            "notify_owner": {"type": "boolean", "description": "Send handoff alerts to the configured owner DM only when requested."},
             "policy": {
                 "type": "object",
                 "description": "Chatbot settings, e.g. dm_mode all, group_mode off, instructions, history_limit, handoff_seconds, image_enabled, or voice_enabled for voice-note transcription.",

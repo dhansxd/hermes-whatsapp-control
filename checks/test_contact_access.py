@@ -88,6 +88,83 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         result = await self.service.owner(turn, "execute", {"operation_id": plan["operation_id"]})
         self.assertEqual(result["results"][0]["state"], "done", result)
 
+    async def test_handoff_settings_follow_dm_alias_and_do_not_enable_replies(self):
+        self.assertTrue({"set_handoff", "clear_handoff"} <= PLUGIN.OWNER_ACTIONS)
+        self.service.bot._now = lambda: 1000
+        self.service.accounts["shop"].update(dm_mode="off", handoff_seconds=0)
+        await self.apply_schedule("all", {"action": "set_handoff", "handoff_scope": "dm", "seconds": 60})
+        await self.apply_schedule("pair", {"action": "set_handoff", "chats": [self.a_lid, self.b],
+                                          "until_resumed": True, "manual_until_resumed": True})
+        await self.apply_schedule("remove", {"action": "clear_handoff", "chat": self.b})
+        policy = (await self.service.owner("read", "policy", {}))["shop"]
+        self.assertEqual(set(policy["handoffs"]), {"dm", self.a, self.a_lid})
+        self.assertEqual(policy["handoff_seconds"], 0)
+        self.assertEqual(policy["dm_mode"], "off")
+        self.assertNotIn("handoffs", self.service.accounts["personal"])
+        await self.message("off", self.a)
+        self.assertFalse(self.sends)
+        self.service.accounts["shop"].update(dm_mode="all", group_mode="all", require_mention=False)
+        self.llm.acomplete_structured = AsyncMock(return_value=SimpleNamespace(
+            parsed={"action": "handoff", "text": "Saya jeda dulu."}))
+        await self.message("one", self.a, alternative=self.a_lid)
+        await self.message("two", self.b)
+        await self.message("group", self.a, group=self.group)
+        self.assertEqual([chat for _, chat, _ in self.sends], [self.a, self.b])
+        pauses = (await self.service.owner("view", "pauses", {}))["shop"]
+        self.assertEqual(pauses, {self.a: "until_resumed", self.b: 1060})
+        await self.apply_schedule("resume", {"action": "resume", "chat": self.a_lid})
+        self.assertFalse(self.service.bot.paused_until("shop", self.a))
+        self.service.on_event({"event": "message", "account": "shop", "chat": self.a_lid,
+                               "id": "manual", "manual_outbound": True, "from_me": True,
+                               "sender": self.a_lid, "chat_type": "dm", "live": True, "timestamp": 1000})
+        pause = await self.service.owner("check", "pauses", {"chat": self.a})
+        self.assertEqual(pause["shop"]["paused_until"], "until_resumed")
+        await self.apply_schedule("clear", {"action": "clear_handoff", "chat": self.a})
+        self.assertEqual(set(read_json(self.root / "accounts.json")["shop"]["handoffs"]), {"dm"})
+
+    async def test_handoff_directory_only_alias_cannot_receive_a_second_closing(self):
+        self.service.accounts["shop"]["dm_mode"] = "all"
+        self.llm.acomplete_structured = AsyncMock(return_value=SimpleNamespace(
+            parsed={"action": "handoff", "text": "Saya jeda."}))
+        await self.apply_schedule("handoff", {"action": "set_handoff", "chat": self.a, "until_resumed": True})
+        await self.message("request", self.a_lid)
+        await self.message("follow-up", self.a)
+        self.assertEqual(self.sends, [("shop", self.a_lid, "Saya jeda.")])
+        self.contact_records[:] = [{"id": self.a_lid, "phone": self.b}]
+        await self.message("new-contact", self.a_lid, alternative=self.b)
+        self.assertEqual(len(self.sends), 1)
+        self.assertTrue(self.service.bot.paused_until("shop", self.a))
+        self.assertFalse(self.service.bot.paused_until("shop", self.b))
+
+    async def test_handoff_until_resumed_extends_existing_pause(self):
+        self.service.bot._now = lambda: 1000
+        await self.apply_schedule("pause", {"action": "pause", "chat": self.a, "seconds": 60})
+        await self.apply_schedule("hold", {"action": "extend_pause", "chat": self.a, "until_resumed": True})
+        await self.apply_schedule("hold-b", {"action": "pause", "chat": self.b, "until_resumed": True})
+        self.service.bot._now = lambda: 9000
+        await self.apply_schedule("resume", {"action": "resume", "chat": self.a})
+        self.assertEqual((await self.service.owner("view", "pauses", {}))["shop"], {self.b: "until_resumed"})
+
+    async def test_handoff_one_persona_closing_alerts_only_the_setup_owner(self):
+        self.service.accounts["shop"]["dm_mode"] = "all"
+        await self.persona("persona", "Jawa ngoko.", chat=self.a)
+        await self.apply_schedule("all", {"action": "set_handoff", "handoff_scope": "dm", "seconds": 90,
+                                         "notify_owner": True})
+        self.llm.acomplete_structured = AsyncMock(return_value=SimpleNamespace(
+            parsed={"action": "handoff", "text": "Tak mandheg dhisik."}))
+        await self.message("handoff", self.a_lid, alternative=self.a)
+        await self.message("handoff", self.a)
+        self.assertEqual(self.llm.acomplete_structured.await_count, 1)
+        self.assertEqual(self.llm.acomplete_structured.await_args.kwargs["system_prompt"], "Jawa ngoko.")
+        self.assertEqual(self.sends[0], ("shop", self.a_lid, "Tak mandheg dhisik."))
+        self.assertEqual([chat for _, chat, _ in self.sends], [self.a_lid, self.owner])
+        self.assertIn(self.a, self.sends[1][2])
+        self.assertIn("Fixture", self.sends[1][2])
+        self.assertIn("90", self.sends[1][2])
+        write_json(self.root / "setup.json", {"owner_chat": self.a_lid})
+        await self.message("unverified", self.b)
+        self.assertEqual([chat for _, chat, _ in self.sends], [self.a_lid, self.owner, self.b])
+
     async def test_persona_scopes_apply_to_the_actual_model_call(self):
         self.service.accounts["shop"].update(dm_mode="all", group_mode="all", require_mention=False)
         self.llm.acomplete_structured = AsyncMock(side_effect=self.chat_reply)

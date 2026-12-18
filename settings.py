@@ -9,6 +9,7 @@ from pathlib import Path
 PLUGIN = "hermes-whatsapp-control"
 SCHEDULE_ACTIONS = {"set_reply_schedule", "clear_reply_schedule"}
 PERSONA_ACTIONS = {"set_persona", "clear_persona"}
+HANDOFF_ACTIONS = {"set_handoff", "clear_handoff"}
 ACCOUNT = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 PHONE = re.compile(r"[1-9][0-9]{5,14}\Z")
 JID = re.compile(r"[0-9]+(?:-[0-9]+)?@(?:s\.whatsapp\.net|lid|g\.us)\Z")
@@ -79,6 +80,30 @@ def write_json(path, data):
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def pause_duration(args, key="seconds", hold="until_resumed"):
+    if args.get(hold) is True and key not in args:
+        return "until_resumed"
+    seconds = args.get(key)
+    if type(seconds) is not int or seconds < 1 or args.get(hold):
+        raise ValueError(f"Specify a positive {key} duration or {hold}.")
+    return seconds
+
+
+def handoff_patch(args):
+    rule = {}
+    if args.keys() & {"seconds", "until_resumed"}:
+        rule["seconds"] = pause_duration(args)
+    if args.keys() & {"manual_pause_seconds", "manual_until_resumed"}:
+        rule["manual_pause_seconds"] = pause_duration(args, "manual_pause_seconds", "manual_until_resumed")
+    if "notify_owner" in args:
+        if type(args["notify_owner"]) is not bool:
+            raise ValueError("Use true or false for notify_owner.")
+        rule["notify_owner"] = args["notify_owner"]
+    if not rule:
+        raise ValueError("Select the DM handoff or manual pause settings.")
+    return rule
 
 
 def policy_patch(patch, *, local=False):

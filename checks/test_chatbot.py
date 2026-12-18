@@ -418,6 +418,80 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         await self.bot.handle_event(self.event("fresh"))
         self.assertEqual([content for _, _, _, content in self.sent], ["Halo lagi."])
 
+    async def test_handoff_resumes_with_the_latest_agreement_and_no_replay(self):
+        self.settings["shop"].update(dm_mode="all", handoffs={"dm": {"seconds": "until_resumed"}})
+        self.model.reply = "Rp15 juta."
+        await self.bot.handle_event(self.event("quote", text="Berapa?"))
+        self.model.action, self.model.reply = "handoff", "Saya berhenti dulu, Kak."
+        request = self.event("request", text="Bisa bicara dengan admin?")
+        await asyncio.gather(self.bot.handle_event(request), self.bot.handle_event(request))
+        self.assertEqual([text for *_, text in self.sent], ["Rp15 juta.", "Saya berhenti dulu, Kak."])
+        self.now += 1
+        offer = self.event("offer", text="Bisa kurang?")
+        await self.bot.handle_event(offer)
+        self.now += 1
+        agreement = self.event("deal", from_me=True, manual_outbound=True, text="Deal Rp14,5 juta.")
+        self.bot.handle_manual_reply(agreement)
+        self.bot.handle_manual_reply(agreement)
+        self.bot.close()
+        self.bot = self.create_bot()
+        self.model.action, self.model.reply = "reply", "Ya."
+        self.now += 86400
+        await self.bot.handle_event(request)
+        await self.bot.handle_event(self.event("still-paused", text="", media={"view_once": True}))
+        self.assertGreater(self.bot.paused_until("shop", "+62811"), self.now)
+        await self.bot.handle_event(self.event("other", chat="62812@s.whatsapp.net",
+                                              sender="62812@s.whatsapp.net", sender_alt=None))
+        self.assertEqual(self.input_text()["prior_turns"], [])
+        self.bot.resume("shop", "+62811")
+        await self.bot.handle_event(offer)
+        await self.bot.handle_event(self.event("delayed", timestamp=self.now - 1))
+        self.now += 1
+        await self.bot.handle_event(self.event("fresh", text="Jadi segitu ya?"))
+        self.assertEqual(len(self.model.calls), 4)
+        self.assertEqual(self.input_text(), {"current_message": "Jadi segitu ya?", "prior_turns": [
+            {"role": "user", "text": "Bisa kurang?"}, {"role": "human", "text": "Deal Rp14,5 juta."},
+        ]})
+
+    async def test_handoff_manual_interrupt_keeps_zero_history_and_manual_duration(self):
+        self.settings["shop"].update(history_limit=0, handoffs={"dm": {"seconds": 30, "manual_pause_seconds": 75}})
+        self.model.action, self.model.reply = "handoff", "Closing"
+        self.model.started, self.model.finish = asyncio.Event(), asyncio.Event()
+        pending = asyncio.create_task(self.bot.handle_event(self.event("request")))
+        await self.model.started.wait()
+        self.bot.handle_manual_reply(self.event("owner", from_me=True, manual_outbound=True))
+        self.model.finish.set()
+        await pending
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.bot.paused_until("shop", "+62811"), 1075)
+        await self.bot.handle_event(self.event("paused"))
+        self.now = 1075
+        self.settings["shop"]["history_limit"] = 5
+        self.model.action = "reply"
+        await self.bot.handle_event(self.event("new"))
+        self.assertEqual(self.input_text()["prior_turns"], [])
+
+    async def test_handoff_failed_closing_persists_pause_before_delivery(self):
+        self.settings["shop"]["handoffs"] = {"dm": {"seconds": 90}}
+        self.model.action, self.model.reply = "handoff", "Saya jeda dulu."
+
+        async def offline(op, account, args):
+            self.assertEqual(self.bot.paused_until(account, args["chat"]), 1090)
+            raise RuntimeError("offline")
+
+        self.bot._transport = offline
+        request = self.event("request", text="Admin asli, dong")
+        with self.assertRaisesRegex(RuntimeError, "offline"):
+            await self.bot.handle_event(request)
+        self.bot.close()
+        self.bot = self.create_bot()
+        self.now = 1100
+        await self.bot.handle_event(request)
+        self.model.action = "reply"
+        await self.bot.handle_event(self.event("fresh"))
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.input_text()["prior_turns"], [{"role": "user", "text": "Admin asli, dong"}])
+
     async def test_owner_pause_or_disable_during_model_cancels_reply(self):
         self.model.started, self.model.finish = asyncio.Event(), asyncio.Event()
         pending = asyncio.create_task(self.bot.handle_event(self.event("pause")))

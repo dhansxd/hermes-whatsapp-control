@@ -21,8 +21,8 @@ from .reply_schedule import get_local_time, make_run_time, make_schedule
 from .runtime import Bridge, BridgeError, MAX_FRAME, encode_frame, socket_dir
 from .scheduled_media import remove_scheduled_attachment, stage_attachment
 from .settings import (
-    JID, PERSONA_ACTIONS, SCHEDULE_ACTIONS, account_id, control_configured, effective_default_account,
-    phone_number, policy_patch, private_dir, read_json, write_json,
+    HANDOFF_ACTIONS, JID, PERSONA_ACTIONS, SCHEDULE_ACTIONS, account_id, control_configured, effective_default_account,
+    handoff_patch, pause_duration, phone_number, policy_patch, private_dir, read_json, write_json,
 )
 
 
@@ -30,7 +30,7 @@ SEND = {"send_text", "send_media", "forward_message"}
 MUTATIONS = SEND | {"post_status", "group_create", "group_members", "group_settings"}
 READS = {"group_metadata", "group_list", "contacts", "recent_messages", "pauses", "policy", "get_persona"}
 SETTINGS = ({"configure", "set_default", "pause", "extend_pause", "resume", "set_dm_reply"}
-            | SCHEDULE_ACTIONS | PERSONA_ACTIONS)
+            | SCHEDULE_ACTIONS | PERSONA_ACTIONS | HANDOFF_ACTIONS)
 logger = logging.getLogger(__name__)
 
 
@@ -40,6 +40,10 @@ def whatsapp_id(raw, *, groups=True):
     if not isinstance(raw, str) or not JID.fullmatch(raw) or (not groups and raw.endswith("@g.us")):
         raise ValueError("Use a WhatsApp chat ID or an international phone number.")
     return raw
+
+
+def pause_status(until):
+    return "until_resumed" if until == float("inf") else until or None
 
 
 def file_digest(path):
@@ -201,7 +205,9 @@ class Service:
         setup = read_json(self.root / "setup.json")
         settings = self.accounts.get(account, {})
         owner_exclusions = [setup[key] for key in ("owner", "owner_chat") if setup.get(key)]
-        return {**settings, "_owner_exclusions": owner_exclusions}
+        owner = phone_number(setup.get("owner"))
+        return {**settings, "_owner_exclusions": owner_exclusions,
+                "_owner_dm": owner + "@s.whatsapp.net" if owner else None}
 
     async def bot_transport(self, op, account, args):
         self.check_active()
@@ -493,8 +499,8 @@ class Service:
                     for target in targets}
         if action == "pauses":
             if args.get("chat"):
-                return {"paused_until": self.bot.paused_until(account, whatsapp_id(args["chat"])) or None}
-            return self.bot.active_pauses(account)
+                return {"paused_until": pause_status(self.bot.paused_until(account, whatsapp_id(args["chat"])))}
+            return {chat: pause_status(until) for chat, until in self.bot.active_pauses(account).items()}
         if action == "policy":
             return {key: value for key, value in self.accounts[account].items()
                     if not key.startswith("_") and key not in {"stt_command", "tts_command", "reply_mode"}}
@@ -508,6 +514,11 @@ class Service:
             return [{"policy": policy_patch(args.get("policy"))}]
         if action == "set_default":
             return [{}]
+        if action in HANDOFF_ACTIONS:
+            selected = scoped_targets(args, "handoff_scope")
+            if any(target != "dm" and not target.endswith(("@lid", "@s.whatsapp.net")) for target in selected):
+                raise ValueError("Handoff settings apply to DMs only.")
+            return [{"handoff_targets": selected, "handoff": handoff_patch(args) if action == "set_handoff" else {}}]
         if action in PERSONA_ACTIONS:
             job = {"persona_targets": scoped_targets(args, "persona_scope")}
             if action == "set_persona":
@@ -547,10 +558,7 @@ class Service:
             return [job]
         if action in {"pause", "extend_pause", "resume"}:
             chat = whatsapp_id(args.get("chat"))
-            seconds = args.get("seconds")
-            if action != "resume" and (type(seconds) is not int or seconds < 1):
-                raise ValueError("Specify a positive pause duration in seconds.")
-            return [{"chat": chat} if action == "resume" else {"chat": chat, "seconds": seconds}]
+            return [{"chat": chat} if action == "resume" else {"chat": chat, "seconds": pause_duration(args)}]
         payload = {}
         if action == "send_text":
             if not isinstance(args.get("text"), str) or not args["text"].strip():
@@ -669,7 +677,7 @@ class Service:
         all_contacts = targets == ["*"] and destination_scope != "groups"
         operations, contact_lists = {}, {}
         for account in accounts:
-            if action in SCHEDULE_ACTIONS | PERSONA_ACTIONS:
+            if action in SCHEDULE_ACTIONS | PERSONA_ACTIONS | HANDOFF_ACTIONS:
                 job = dict(jobs[0])
                 if action in SCHEDULE_ACTIONS:
                     aliases = await self.resolve_dm_targets(account, job["schedule_targets"], contact_lists,
@@ -677,10 +685,11 @@ class Service:
                     if aliases:
                         job["schedule_aliases"] = aliases
                 else:
+                    name = "handoff" if action in HANDOFF_ACTIONS else "persona"
                     source = job.get("source_chat")
-                    selected = job["persona_targets"] + ([source] if source else [])
+                    selected = job[name + "_targets"] + ([source] if source else [])
                     aliases = await self.resolve_persona_targets(account, selected, contact_lists)
-                    job["persona_aliases"] = aliases
+                    job[name + "_aliases"] = aliases
                     if source:
                         snapshot = self.bot.effective_persona(account, self.accounts[account], source,
                                                               aliases.get(source, ()))
@@ -767,10 +776,11 @@ class Service:
         return self.preview(operation_id, saved)
 
     async def inbound_persona_aliases(self, account, target, has_alternate):
-        rules = self.accounts.get(account, {}).get("personas", {})
+        settings = self.accounts.get(account, {})
         needs_phone = target.endswith("@lid") and not has_alternate
-        if not any(key.endswith("@lid") and rule.get("contact") == key
-                   or needs_phone and key.endswith("@s.whatsapp.net") for key, rule in rules.items()):
+        if not (needs_phone and settings.get("handoffs")) and not any(
+                key.endswith("@lid") and rule.get("contact") == key or needs_phone and key.endswith("@s.whatsapp.net")
+                for name in ("personas", "handoffs") for key, rule in settings.get(name, {}).items()):
             return ()
         # The bridge can receive a single ID before it has a reverse contact record.
         targets = [] if has_alternate else [target]
@@ -780,20 +790,25 @@ class Service:
     async def resolve_persona_targets(self, account, targets, contact_lists):
         settings = self.accounts[account]
         aliases = await self.resolve_dm_targets(account, targets, contact_lists)
-        rules = settings.get("personas", {})
-        pending = [key for key, rule in rules.items() if key.endswith("@lid") and rule.get("contact") == key]
-        if pending and self.accounts.get(account) is settings and account not in self.removing:
-            # Bind an initially LID-only rule once. A future owner of the LID
-            # must neither inherit nor overwrite the original phone's persona.
-            directory = recipient_aliases(contact_lists.get(account, ()))
+        if self.accounts.get(account) is not settings or account in self.removing:
+            return aliases
+        # Bind initially LID-only rules once, before a future owner of the LID can inherit them.
+        directory = recipient_aliases(contact_lists.get(account, ()))
+        updates = {}
+        for name in ("personas", "handoffs"):
+            rules = settings.get(name, {})
             bound = dict(rules)
-            for lid in pending:
+            for lid, rule in rules.items():
+                if not lid.endswith("@lid") or rule.get("contact") != lid:
+                    continue
                 phone = self.bot.first_phone(account, lid) or directory.get(lid)
                 if phone:
-                    bound[lid] = bound.setdefault(phone, {**rules[lid], "contact": phone})
+                    bound[lid] = bound.setdefault(phone, {**rule, "contact": phone})
             if bound != rules:
-                write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, "personas": bound}})
-                settings["personas"] = bound
+                updates[name] = bound
+        if updates:
+            write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, **updates}})
+            settings.update(updates)
         return aliases
 
     async def resolve_dm_targets(self, account, targets, contact_lists, schedules=None):
@@ -829,6 +844,8 @@ class Service:
                 targets.update(chat for chat in jobs[0]["schedule_targets"] if "@" in chat)
             if action in PERSONA_ACTIONS:
                 targets.update(chat for chat in jobs[0]["persona_targets"] if "@" in chat)
+            if action in HANDOFF_ACTIONS:
+                targets.update(chat for chat in jobs[0]["handoff_targets"] if "@" in chat)
             if all_contacts:
                 targets = {job["source_chat"] for job in jobs if "source_chat" in job}
             if action == "configure":
@@ -1141,8 +1158,8 @@ class Service:
             return {"default_account": account}
         if action in SCHEDULE_ACTIONS:
             return self.apply_schedule(account, payload)
-        if action in PERSONA_ACTIONS:
-            return self.apply_persona(account, payload)
+        if action in PERSONA_ACTIONS | HANDOFF_ACTIONS:
+            return self.apply_chat_rules(account, payload, "handoff" if action in HANDOFF_ACTIONS else "persona")
         if action == "set_dm_reply":
             settings = self.accounts[account]
             enabled, chat = payload["enabled"], payload["chat"]
@@ -1191,15 +1208,15 @@ class Service:
             self.bot.resume(account, chat)
             return {"paused_until": None}
         pause = self.bot.extend_pause if action == "extend_pause" else self.bot.pause
-        return {"paused_until": pause(account, chat, seconds)}
+        return {"paused_until": pause_status(pause(account, chat, seconds))}
 
-    def apply_persona(self, account, payload):
+    def apply_chat_rules(self, account, payload, name):
         settings = self.accounts[account]
-        rules = dict(settings.get("personas", {}))
+        rules = dict(settings.get(name + "s", {}))
         updates = {}
         seen = set()
-        for target in payload["persona_targets"]:
-            aliases = payload["persona_aliases"].get(target)
+        for target in payload[name + "_targets"]:
+            aliases = payload[name + "_aliases"].get(target)
             ids = self.bot.dm_identities(account, *aliases) if aliases else {target}
             previous = self.bot.contact_persona(account, ids, rules) if aliases else rules.get(target, {})
             if aliases and previous.get("contact"):
@@ -1217,22 +1234,26 @@ class Service:
                     text = settings["instructions"] + "\n\n" + text
                 updates["instructions"] = text
                 continue
-            if mode == "append" and previous:
-                text = previous["instructions"] + "\n\n" + text
-            rule = {"instructions": text}
-            if mode == "only" or (mode == "append" and previous.get("only")):
-                rule["only"] = True
-            if aliases:
+            rule = {}
+            if name == "handoff" and payload["handoff"]:
+                rule = {**previous, **payload["handoff"]}
+            elif text:
+                if mode == "append" and previous:
+                    text = previous["instructions"] + "\n\n" + text
+                rule = {"instructions": text}
+                if mode == "only" or (mode == "append" and previous.get("only")):
+                    rule["only"] = True
+            if rule and aliases:
                 rule["contact"] = canonical
             for identifier in ids:
-                if text:
+                if rule:
                     rules[identifier] = rule
                 else:
                     rules.pop(identifier, None)
-            updates["personas"] = rules
+            updates[name + "s"] = rules
         write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, **updates}})
         settings.update(updates)
-        return {"persona_targets": sorted(seen)}
+        return {name + "_targets": sorted(seen)}
 
     def apply_schedule(self, account, payload):
         settings = self.accounts[account]

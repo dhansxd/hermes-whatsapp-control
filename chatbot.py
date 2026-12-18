@@ -67,6 +67,10 @@ def _limit(settings):
     return max(0, min(_MAX_HISTORY, int(settings.get("history_limit", 20))))
 
 
+def _deadline(start, seconds):
+    return math.inf if seconds == "until_resumed" else start + max(0, float(seconds))
+
+
 def _image_shape(data):
     """Read dimensions from ordinary PNG or JPEG headers before model upload."""
     if len(data) >= 33 and data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"):
@@ -262,22 +266,23 @@ class Chatbot:
         ))
 
     def pause(self, account, chat, seconds):
-        return self._set_pause(account, chat, self._now() + max(0, float(seconds)))
+        return self._set_pause(account, chat, _deadline(self._now(), seconds))
 
     def extend_pause(self, account, chat, seconds):
-        return self._set_pause(account, chat, max(self._now(), self.paused_until(account, chat)) + seconds)
+        start = max(self._now(), self.paused_until(account, chat))
+        return self._set_pause(account, chat, _deadline(start, seconds))
 
     def _set_pause(self, account, chat, until, *, manual_event=None, resumed=False):
         chat = self._resolve_chat(account, chat)
         changed_at = self._now()
         with self._db:
             if manual_event is not None:
-                message_id, stamp = manual_event
-                current, _, resumed_at, _ = self._pause_state(account, chat)
-                if (not self._claim(account, chat, message_id)
-                        or stamp < math.floor(resumed_at) or until <= current):
+                message_id, stamp, text = manual_event
+                current, _, resumed_at, changed = self._pause_state(account, chat)
+                if not self._claim(account, chat, message_id) or stamp < math.floor(resumed_at):
                     return current
-                changed_at = min(stamp, changed_at)
+                until = max(current, until)
+                changed_at = max(changed, min(stamp, changed_at))
             self._db.execute(
                 """INSERT INTO pauses(account, chat, until, generation, resumed_at, changed_at)
                    VALUES (?, ?, ?, 1, ?, ?)
@@ -286,6 +291,8 @@ class Chatbot:
                    changed_at = excluded.changed_at""",
                 (account, chat, until, until if resumed else 0, changed_at),
             )
+            if manual_event is not None and text:
+                self._remember(account, chat, ("human", text))
         return until
 
     def resume(self, account, chat):
@@ -341,6 +348,13 @@ class Chatbot:
         # Prefer the verified phone if two previously separate identities just merged.
         phone = next((jid for jid in ids if jid.endswith("@s.whatsapp.net")), None)
         return rules.get(phone) or min(matches, key=lambda rule: rule.get("contact", ""))
+
+    def _handoff_rule(self, account, settings, target, aliases=()):
+        rules = settings.get("handoffs", {})
+        if not rules or target.endswith("@g.us"):
+            return {}
+        ids = self.dm_identities(account, target, *aliases)
+        return {**rules.get("dm", {}), **self.contact_persona(account, ids, rules)}
 
     def effective_persona(self, account, settings, target, aliases=()):
         rules = settings.get("personas", {})
@@ -483,14 +497,14 @@ class Chatbot:
         ).fetchall()
         return [{"role": role, "text": message} for role, message in reversed(rows)]
 
-    def _remember(self, account, chat, inbound, reply):
+    def _remember(self, account, chat, *turns):
         limit = _limit(self._settings_for(account) or {})
         if not limit:
             return
         with self._db:
             self._db.executemany(
                 "INSERT INTO history(account, chat, role, text) VALUES (?, ?, ?, ?)",
-                ((account, chat, "user", inbound), (account, chat, "assistant", reply)),
+                [(account, chat, role, text) for role, text in turns],
             )
             self._trim_chat(account, chat, limit)
 
@@ -535,14 +549,16 @@ class Chatbot:
     async def _send(self, event, chat, generation, reply):
         if not self._can_reply(event, chat, generation):
             return False
+        await self._deliver_text(event["account"], event["chat"], reply)
+        return True
+
+    async def _deliver_text(self, account, destination, text):
         identifier = ("3EB0" + uuid.uuid4().hex[:18]).upper()
         with self._db:
             self._db.execute("INSERT INTO replies_sent VALUES (?, ?)", (identifier, self._now()))
         await self._transport(
-            "send_text", event["account"],
-            {"chat": event["chat"], "text": reply, "message_id": identifier},
+            "send_text", account, {"chat": destination, "text": text, "message_id": identifier},
         )
-        return True
 
     async def _complete_reply(self, **options):
         try:
@@ -586,11 +602,16 @@ class Chatbot:
         if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp <= 0:
             return
         now = self._now()
-        until = min(stamp, now) + _MANUAL_PAUSE_SECONDS
+        rule = self._handoff_rule(account, settings, chat, peer)
+        until = _deadline(min(stamp, now), rule.get("manual_pause_seconds", _MANUAL_PAUSE_SECONDS))
         if until <= now:
             return
         self._link_dm(event, chat)
-        self._set_pause(account, chat, until, manual_event=(event["id"], stamp))
+        text = ""
+        if (rule and not (event.get("media") or {}).get("view_once")
+                and self._eligible({**event, "from_me": False}, settings)):
+            text = (event.get("text") or "").strip()[:_MAX_TEXT]
+        self._set_pause(account, chat, until, manual_event=(event["id"], stamp, text))
 
     async def handle_event(self, event):
         if not all(isinstance(event.get(key), str) and event[key] for key in ("account", "chat", "id")):
@@ -605,25 +626,38 @@ class Chatbot:
             self._link_dm(event, _chat_key(event))
         if not self._eligible(event, settings):
             return
-        chat = self._resolve_chat(account, _chat_key(event))
         stamp = event.get("timestamp") or self._now()
+        aliases = ()
+        if (self._persona_directory and event.get("chat_type") == "dm"
+                and (settings.get("personas") or settings.get("handoffs"))):
+            raw = _jid(event["chat"])
+            try:
+                aliases = await self._persona_directory(account, raw, bool(event.get("sender_alt")))
+            except ValueError:
+                # Conflicting identities must not inherit a contact's private instructions.
+                aliases = None
+            if settings.get("handoffs") and aliases and raw.endswith("@lid"):
+                # Lock, claim and pause the same DM even if the bridge delivered just its LID.
+                phone = next((jid for jid in aliases if jid.endswith("@s.whatsapp.net")), None)
+                if phone:
+                    self._link_dm(event, phone)
+        chat = self._resolve_chat(account, _chat_key(event))
         lock = self._chat_locks.setdefault((account, chat), asyncio.Lock())
         async with lock:
-            await self._handle_event(event, chat, stamp)
+            await self._handle_event(event, chat, stamp, aliases)
 
-    async def _handle_event(self, event, chat, stamp):
+    async def _handle_event(self, event, chat, stamp, aliases):
         account = event["account"]
         settings = self._settings_for(account)
         if not self._eligible(event, settings):
             return
         if self._resolve_chat(account, chat) != chat:
             return
-        until, generation, _, _ = self._pause_state(account, chat)
+        until, generation, _, changed = self._pause_state(account, chat)
         with self._db:
             if not self._claim(account, chat, event["id"]):
                 return
-        if (not isinstance(stamp, (int, float)) or not math.isfinite(stamp)
-                or until > self._now() or stamp < until):
+        if not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
             return
 
         body = (event.get("text") or "").strip()[:_MAX_TEXT]
@@ -632,6 +666,11 @@ class Chatbot:
         image = None
         media_note = ""
         if media.get("view_once"):
+            return
+        if until > self._now() or stamp < until:
+            if (until > self._now() and stamp >= math.floor(changed) and body
+                    and self._handoff_rule(account, settings, chat)):
+                self._remember(account, chat, ("user", body))
             return
         if self._media_root:
             try:
@@ -647,20 +686,15 @@ class Chatbot:
                 media_note = "The attachment could not be processed. Do not infer its contents. Ask for text or a resend if needed."
         if not body and image is None and not media_note:
             return
-        persona_target = chat
-        persona_aliases = ()
-        if self._persona_directory and settings.get("personas") and event.get("chat_type") == "dm":
-            raw = _jid(event["chat"])
-            try:
-                persona_aliases = await self._persona_directory(account, raw, bool(event.get("sender_alt")))
-            except ValueError:
-                # A conflicting identity must not inherit either contact's private instructions.
-                persona_target = "dm"
-            settings = self._settings_for(account) or {}
+        persona_target = "dm" if aliases is None else chat
+        persona_aliases = aliases or ()
         if not self._can_reply(event, chat, generation):
             return
 
-        allow_handoff = event.get("chat_type") == "dm" and settings.get("handoff_seconds", 0) > 0
+        handoff = self._handoff_rule(account, settings, persona_target, persona_aliases)
+        allow_handoff = event.get("chat_type") == "dm" and (
+            "seconds" in handoff or settings.get("handoff_seconds", 0) > 0
+        )
         instructions = (
             "Follow the account owner's instructions. Later, more specific directions take priority on conflicts. "
             "Reply naturally in the sender's language unless the owner specifies a language. "
@@ -669,10 +703,19 @@ class Chatbot:
         )
         if allow_handoff:
             instructions += (
-                " Use action handoff with empty text if the sender is asking to speak directly to a human, "
-                "owner, or seller. Infer intent regardless of wording or language. Mere discussion, quotation, "
-                "or a request to remain with the chatbot does not qualify."
+                " Use action handoff only if the sender asks to speak directly to a human, owner or seller. "
+                "Infer intent in any language. Asking if you are a bot, discussing AI, quoting someone "
+                "or asking to stay with the chatbot does not qualify."
             )
+            if "seconds" in handoff:
+                instructions += (
+                    " For handoff provide one short closing in the current persona saying you will pause for the human. "
+                    "Never promise or claim that someone was notified or will respond."
+                )
+            else:
+                instructions += " For handoff leave text empty."
+        if handoff:
+            instructions += " Human turns are the seller's direct replies. Respect the latest agreement in this chat."
         if media_note:
             instructions += " " + media_note
         history = self._history(account, chat, _limit(settings))
@@ -700,15 +743,39 @@ class Chatbot:
             return
         if not self._can_reply(event, chat, generation):
             return
-        if answer["action"] == "handoff" and allow_handoff:
-            duration = (self._settings_for(account) or {}).get("handoff_seconds", 0)
-            if duration > 0:
-                self.pause(account, chat, duration)
-            return
         reply = answer["text"].strip()[:_MAX_TEXT]
+        if answer["action"] == "handoff" and allow_handoff:
+            latest = self._settings_for(account) or {}
+            if self._handoff_rule(account, latest, persona_target, persona_aliases) != handoff:
+                return
+            if "seconds" in handoff:
+                await self._handoff(event, chat, generation, handoff, body, reply)
+            elif latest.get("handoff_seconds", 0) > 0:
+                self.pause(account, chat, latest["handoff_seconds"])
+            return
         if answer["action"] != "reply" or not reply:
             return
 
         sent = await self._send(event, chat, generation, reply)
         if sent:
-            self._remember(account, chat, body or "[image]", reply)
+            self._remember(account, chat, ("user", body or "[image]"), ("assistant", reply))
+
+    async def _handoff(self, event, chat, generation, rule, body, closing):
+        account = event["account"]
+        duration = rule["seconds"]
+        # The claim and pause must survive a transport error or crash during the one closing send.
+        self.pause(account, chat, duration)
+        self._remember(account, chat, ("user", body or "[image]"))
+        try:
+            if closing:
+                await self._deliver_text(account, event["chat"], closing)
+                self._remember(account, chat, ("assistant", closing))
+        finally:
+            settings = self._settings_for(account) or {}
+            owner = settings.get("_owner_dm")
+            if (rule.get("notify_owner") and owner and self._eligible(event, settings)
+                    and self._pause_state(account, chat)[1] == generation + 1
+                    and self._handoff_rule(account, settings, chat).get("notify_owner")):
+                period = "sampai dilanjutkan" if duration == "until_resumed" else f"{duration} detik"
+                notice = f"{account} · {chat} meminta admin. Balasan dijeda {period}.\n“{body[:300]}”"
+                await self._deliver_text(account, owner, notice)

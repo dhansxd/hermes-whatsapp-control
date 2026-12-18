@@ -35,7 +35,7 @@ Dokumen ini mencatat hasil riset dan usulan. Belum ada keputusan untuk memasang 
 
 **Contoh penerimaan.** “Pakai bahasa Jawa ngoko di DM Rina dan Dika. Di grup Toko, jawab sebagai admin.” Saat Rina menulis di grup Toko, chatbot memakai persona grup. Pengaturan DM dan grup lain tidak berubah.
 
-**Untuk dibahas.** Apakah instruksi khusus melengkapi instruksi umum, menggantikannya, atau mengikuti pilihan pemilik? Bagaimana hasilnya ditampilkan saat pemilik menanyakan persona yang berlaku?
+**Implementasi tahap pertama.** Instruksi bertingkat berlaku secara bawaan. Pemilik bisa memilih “pakai persona ini saja” dan meminta instruksi yang berlaku beserta asalnya. Lihat [cara instruksi digabungkan](2026-12-18-chatbot-persona-prd.md#cara-instruksi-digabungkan). Tujuh topik berikutnya masih berupa usulan.
 
 ## 2. Pengambilalihan dan kelanjutan percakapan
 

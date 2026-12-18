@@ -62,6 +62,19 @@ DM and group replies start disabled. Set each account's instructions for a perso
 
 When you reply directly from the linked WhatsApp account in a DM, Control pauses that account and chat for 30 minutes from the latest manual reply. The chatbot also recognizes a DM sender asking to speak to a human and pauses it for the duration configured in `handoff_seconds`. You can ask Hermes to show active pauses, pause or extend one, or resume early. New eligible messages can receive replies after the pause ends. [Hermes Plugin LLM API](https://hermes-agent.nousresearch.com/docs/developer-guide/plugin-llm-access)
 
+### Persona chatbot
+
+Atur gaya balasan lewat DM pemilik di Hermes. Pilih satu atau beberapa kontak, satu atau beberapa grup, atau gabungkan keduanya dalam satu perintah. Pengaturan seluruh DM, seluruh grup, dan seluruh akun juga berlaku untuk chat baru.
+
+- “Untuk semua chat, jawab singkat tanpa emoji. Di DM Rina, pakai bahasa Jawa ngoko.”
+- “Kalau di grup Toko dan Gudang, jawab sebagai admin yang profesional.”
+- “Untuk Dika dan grup Pembeli, pakai persona ini saja. Jawab santai dalam bahasa Indonesia.”
+- “Tambahkan ke persona Rina agar selalu menyapa dengan Mbak.”
+- “Samakan persona Dika dengan Rina.” Hermes menyalin instruksi yang berlaku saat itu. Perubahan berikutnya pada Rina tidak ikut mengubah Dika.
+- “Persona apa yang berlaku untuk Rina?” atau “Hapus persona khusus Rina.”
+
+Chatbot membaca instruksi akun, lalu jenis chat, lalu chat tertentu. Arahan yang lebih khusus diutamakan jika bertentangan. Di grup Toko, Rina mendapat gaya balasan grup Toko. Menghapus aturan khusus mengembalikan aturan yang lebih umum. Mengatur persona tetap mempertahankan izin balas, jadwal, syarat mention, dan jeda manual.
+
 ### Jadwal WhatsApp
 
 Kirim perintah jadwal dari DM pemilik. Zona waktu mengikuti pengaturan Hermes atau jam sistem Mac jika profil memakai waktu lokal. Waktu relatif dihitung dari saat pesan WhatsApp dikirim.

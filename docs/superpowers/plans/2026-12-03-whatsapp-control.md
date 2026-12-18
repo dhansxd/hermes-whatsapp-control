@@ -12,9 +12,23 @@
 
 ## Product planning
 
-[PRD — Persona chatbot per kontak dan grup](2026-12-18-chatbot-persona-prd.md) is a discussion draft. It covers instructions for individual chats, mixed selections, all DMs, all groups, and the whole account. How specific instructions interact with broader ones remains open.
+[PRD — Persona chatbot per kontak dan grup](2026-12-18-chatbot-persona-prd.md) covers manual instructions for individual chats, mixed selections, all DMs, all groups, and the whole account.
 
 [PRD — DM harian, layanan pelanggan, dan iklan grup](2026-12-18-whatsapp-control-wacrew-prd.md) groups the WACrew research into eight topics for individual discussion. Each topic separates current Control behavior, reusable source references, proposed features, and open decisions. The proposed order does not authorize implementation.
+
+## Manual chatbot personas
+
+The 18 December 2026 audit found a single account-wide `instructions` field. The guest model also received a directive to follow the sender's language. The first feature now uses the account's existing instructions, then the DM or group rule, then the chat rule. The model is asked to prefer the later instruction on conflicts and use the sender's language only when the owner has no language preference. The owner can also specify a standalone persona. The other seven topics remain proposals.
+
+- [x] Keep owner actions in the existing authenticated tool. Apply the selected settings without a second LLM or an extra owner turn. Preserve the sole-account default, pairing, access rules, schedules, mention requirements, manual pauses and guest model routing.
+- [x] Inspect the prompt captured by the model fixture for DMs, groups, mixed targets, new conversations, separate accounts and image fallback. Compare the effective prompt with the owner tool's result. Cover edits, additions, snapshot copies, selective removal, restart and loading older settings.
+- [x] Reproduce changes to phone and LID mappings. Bind an initially LID-only persona to its first verified phone. Use the same contact information for owner inspection and incoming DMs that lack a second identifier.
+
+**Comparison on macOS arm64.** The installed [`0543bae`](https://github.com/dhansxd/hermes-whatsapp-control/commit/0543bae8b1bf2c3893f773388bf5b6f652f64dcf) and the planning head `3336918` differ only in documentation. The installed revision passed 145 Python tests on each of Python 3.12.15 and 3.14.9 and 20 Node tests on Node 22.23.5. All ten new persona cases exposed missing behavior on that revision. Three identity cases failed on the first implementation `2cd85c1`, including a stale persona on a reassigned LID.
+
+The archive of [`6fb580b`](https://github.com/dhansxd/hermes-whatsapp-control/commit/6fb580bf836f8f76fa0a6bcea49b467a4944637a) passed 155 Python tests on each interpreter, all 20 Node tests, the bridge syntax check, the pinned Hermes API import check and Hermes 1.0.6 plugin validation. Comparing test names confirmed that all previous cases ran. To reproduce, run `python -m unittest discover -s checks -v`, `npm ci`, `npm run check` and `node --test checks/test_bridge.mjs` in each archive. For the feature comparison, copy the candidate's `checks/test_contact_access.py` and `checks/test_chatbot.py` into a disposable baseline archive and run `python -m unittest discover -s checks -k persona -v`.
+
+These checks use synthetic owners, guest messages, directories and model responses. They verify what the plugin passes to the provider. Style compliance by a particular model and delivery to real contacts remain untested.
 
 ## Recovery of a linked device
 

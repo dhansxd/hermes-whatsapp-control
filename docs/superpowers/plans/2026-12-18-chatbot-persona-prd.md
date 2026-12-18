@@ -1,8 +1,8 @@
 # PRD — Persona chatbot per kontak dan grup
 
-**Draf diskusi · 18 Desember 2026 · WhatsApp Control**
+**Persona manual · 18 Desember 2026 · WhatsApp Control**
 
-Fitur ini belum diimplementasikan. [Kembali ke rencana WhatsApp Control](2026-12-03-whatsapp-control.md).
+Status implementasi dan hasil pengujian ada di [rencana WhatsApp Control](2026-12-03-whatsapp-control.md#manual-chatbot-personas).
 
 Lihat juga [usulan mempelajari gaya tulis dari balasan manual](2026-12-18-whatsapp-control-wacrew-prd.md#4-gaya-tulis-dari-pesan-pemilik). Hubungannya dengan instruksi yang ditulis pemilik masih terbuka.
 
@@ -37,9 +37,9 @@ Setiap contoh merupakan perintah tersendiri. Pemilik bisa memilih beberapa tujua
 - Riwayat tetap terpisah per akun dan chat. Model hanya menerima instruksi yang berlaku untuk percakapan itu. Chatbot tetap memakai model yang dipilih di Hermes tanpa akses ke alat atau memori pemilik.
 - Fitur ini tidak mengubah percakapan pemilik dengan Hermes, kode inti Hermes, pairing, maupun WhatsApp Live.
 
-## Usulan pengelolaan lewat Hermes
+## Pengelolaan lewat Hermes
 
-| Kebutuhan | Contoh perintah | Hasil yang diusulkan |
+| Kebutuhan | Contoh perintah | Hasil |
 | --- | --- | --- |
 | Atur atau ubah | “Mulai sekarang, jawab Rina dengan bahasa Jawa krama.” | Ubah instruksi DM Rina saja. |
 | Tambahkan arahan | “Untuk Rina, tambahkan juga agar tidak memakai emoji.” | Pertahankan arahan bahasa yang sudah ada untuk Rina. |
@@ -47,23 +47,26 @@ Setiap contoh merupakan perintah tersendiri. Pemilik bisa memilih beberapa tujua
 | Samakan | “Samakan persona Dika dengan Rina.” | Salin instruksi sekali. Perubahan berikutnya pada persona Rina tidak ikut mengubah persona Dika. |
 | Hapus | “Hapus persona khusus Rina.” | DM Rina kembali mengikuti pengaturan yang lebih umum. Pengaturan Dika tetap utuh. |
 
-## Keputusan untuk diskusi berikutnya
+## Cara instruksi digabungkan
 
-**Bagaimana jika beberapa instruksi berlaku sekaligus?** Misalnya, pemilik mengatur seluruh akun agar menjawab singkat tanpa emoji, semua DM memakai bahasa Indonesia, dan DM Rina memakai bahasa Jawa ngoko.
+Secara bawaan, instruksi dibaca berurutan dari akun, jenis chat, lalu chat tertentu. Model diminta mengutamakan arahan yang lebih khusus jika terjadi pertentangan. Misalnya, akun diminta menjawab singkat tanpa emoji, semua DM memakai bahasa Indonesia, dan DM Rina memakai bahasa Jawa ngoko.
 
 | Pilihan | Hasil di DM Rina |
 | --- | --- |
-| Bertingkat | Jawab singkat dalam bahasa Jawa ngoko tanpa emoji. Arahan yang lebih khusus mengesampingkan bagian yang bertentangan. |
-| Terpisah | Gunakan hanya arahan bahasa Jawa ngoko dari persona Rina. Aturan panjang jawaban dan emoji dari akun tidak ikut. |
-| Keduanya | Pemilik bisa meminta “tambahkan ke aturan umum” atau “pakai persona ini saja”. Perilaku bawaan saat pemilik tidak menyebut pilihan masih perlu disepakati. |
+| Bertingkat (bawaan) | Jawab singkat dalam bahasa Jawa ngoko tanpa emoji. |
+| “Pakai persona ini saja” | Gunakan hanya arahan bahasa Jawa ngoko dari persona Rina. Aturan panjang jawaban dan emoji dari akun tidak ikut. |
 
-Usulan urutan dari yang paling spesifik adalah chat tertentu, jenis chat (DM atau grup), seluruh akun, lalu persona bawaan. Pilihan di atas masih terbuka. Apa pun pilihannya, menghapus instruksi khusus harus mengembalikan pengaturan yang berlaku di tingkat berikutnya.
+Hermes memilih aksi tool dari perintah pemilik. Ketiga aksi dapat memakai `chat`, `chats` atau `persona_scope` (`dm`, `group`, `all`). Pengaturan tersimpan di `accounts.json` masing-masing profil. Instruksi seluruh akun tetap memakai kolom lama `instructions`.
 
-## Skenario penerimaan untuk implementasi nanti
+- `set_persona` menerima `instructions`. Mode bawaan `inherit` mengganti instruksi pada sasaran itu sambil mempertahankan aturan umum. `only` mengabaikan aturan yang lebih umum. `append` menambahkan teks pada aturan tersebut, dengan tetap mempertahankan pilihan pewarisan. Untuk menyalin sekali, kirim `source_chat` sebagai pengganti teks.
+- `get_persona` menampilkan instruksi efektif dan asalnya. Tanpa sasaran, aksi ini menampilkan daftar pengaturan yang tersimpan.
+- `clear_persona` menghapus aturan sasaran. Chat kembali mengikuti aturan yang lebih umum, atau bawaan chatbot jika tidak ada instruksi yang berlaku.
+
+## Skenario penerimaan
 
 1. Uji kedelapan cakupan pada tabel dengan data sintetis. Periksa instruksi yang benar-benar dikirim ke model untuk tujuan terpilih, tujuan lain, dan chat baru. Untuk pilihan gabungan, mengubah satu tujuan kemudian tidak mengubah tujuan lainnya.
 2. Kirim pesan simulasi dari Rina lewat DM dan grup Toko. Ulangi DM dengan nomor dan ID WhatsApp (LID) yang terverifikasi milik Rina. Pastikan hasil konsisten di DM dan tetap terpisah dari grup serta akun lain.
 3. Periksa bahwa instruksi bahasa yang eksplisit berlaku walaupun bahasa pesan masuk berbeda. Periksa juga jalur balasan teks saat gambar tidak dapat diproses.
-4. Terapkan contoh tumpang tindih setelah keputusan pewarisan disepakati. Cocokkan persona yang ditampilkan Hermes dengan instruksi yang diterima model, lalu hapus pengaturan khusus dan periksa hasilnya kembali.
+4. Terapkan contoh tumpang tindih pada mode bertingkat dan terpisah. Cocokkan persona yang ditampilkan Hermes dengan instruksi yang diterima model, lalu hapus pengaturan khusus dan periksa hasilnya kembali.
 5. Atur persona saat balasan mati, di luar jadwal, saat grup mewajibkan mention, dan selama jeda manual. Pastikan chatbot tetap diam jika pesan tidak memenuhi aturan yang berlaku.
 6. Bandingkan konfigurasi lama dengan versi kandidat pada skenario yang sama. Uji penyimpanan setelah restart dan pembaruan. Catat commit, lingkungan, hasil pengujian lama dan baru, serta batas pengujian di [rencana utama](2026-12-03-whatsapp-control.md).

@@ -117,9 +117,15 @@ class AccountControlTest(ControlFixture):
 
     async def test_worker_streams_three_named_qrs_at_once_and_removes_only_duplicate_session(self):
         write_json(self.root / "accounts.json", {})
-        linked, release, ready = {}, asyncio.Event(), asyncio.Event()
-        names = ["Toko Utama", "Cabang", "Toko Lama"]
-        scanned = iter(("15550100111", "15550100122", "15550100111"))
+        linked, release = {}, asyncio.Event()
+        expected = {
+            "shop": ("QR-1", "15550100111"),
+            "branch": ("QR-2", "15550100122"),
+            "archive": ("QR-3", "15550100133"),
+            "Toko Utama": ("QR-4", "15550100144"),
+            "Toko Lama": ("QR-5", "15550100144"),
+        }
+        scanned = iter(expected.values())
         directory = self.root.parent / "worker"
 
         class PairingBridge:
@@ -137,8 +143,8 @@ class AccountControlTest(ControlFixture):
                 if op == "ping":
                     return {}
                 if op == "pair":
-                    identifier = next(scanned)
-                    self.on_event({"event": "qr", "account": account, "terminal": f"QR-{identifier}"})
+                    terminal, identifier = next(scanned)
+                    self.on_event({"event": "qr", "account": account, "terminal": terminal})
                     await release.wait()
                     linked[account] = identifier
                     return {"identity": {"id": identifier + "@s.whatsapp.net"}, "status": "connected"}
@@ -151,38 +157,40 @@ class AccountControlTest(ControlFixture):
                     return {"removed": True}
                 raise AssertionError(op)
 
-        received = {}
-
-        def callback(name, event):
-            received[name] = event
-            if len(received) == 3:
-                ready.set()
+        async def start_pair(name, tasks):
+            qr = asyncio.get_running_loop().create_future()
+            task = asyncio.create_task(runtime.request_worker(self.root, "pair", {"account": name}, qr.set_result))
+            tasks.append(task)
+            event = await asyncio.wait_for(qr, 1)
+            self.assertEqual((event["name"], event["terminal"]), (name, expected[name][0]))
+            self.assertFalse(task.done())
+            return task
 
         with patch.object(service, "Bridge", PairingBridge), patch.object(service, "socket_dir", return_value=directory), \
                 patch.object(runtime, "socket_dir", return_value=directory):
             _, stop = await service.start_worker(self.root, None, lambda: True, reconnect=False)
             tasks = []
             try:
-                for name in names:
-                    task = asyncio.create_task(runtime.request_worker(
-                        self.root, "pair", {"account": name}, lambda event, label=name: callback(label, event)))
-                    tasks.append(task)
-                    await asyncio.sleep(0)
-                await asyncio.wait_for(ready.wait(), 1)
-                self.assertEqual({name: event["name"] for name, event in received.items()}, dict(zip(names, names)))
-                self.assertCountEqual([event["terminal"] for event in received.values()],
-                                      ["QR-15550100111", "QR-15550100122", "QR-15550100111"])
+                first = [await start_pair(name, tasks) for name in ("shop", "branch", "archive")]
                 release.set()
-                results = await asyncio.gather(*tasks, return_exceptions=True)
+                paired = await asyncio.gather(*first)
+                self.assertEqual({item["name"]: linked[item["account"]] for item in paired},
+                                 {name: expected[name][1] for name in ("shop", "branch", "archive")})
+                self.assertEqual(set(linked), {"shop", "branch", "archive"})
+
+                release.clear()
+                duplicate = [await start_pair(name, tasks) for name in ("Toko Utama", "Toko Lama")]
+                release.set()
+                results = await asyncio.gather(*duplicate, return_exceptions=True)
                 winners = [item for item in results if isinstance(item, dict)]
-                self.assertEqual(len(winners), 2)
-                self.assertEqual({item["account"] for item in winners}, set(linked))
+                self.assertEqual(len(winners), 1)
                 self.assertEqual(len([item for item in results if isinstance(item, RuntimeError)]), 1)
+                self.assertEqual(set(linked), {"shop", "branch", "archive", winners[0]["account"]})
                 removed = await runtime.request_worker(self.root, "unlink", {"account": winners[0]["name"]})
                 self.assertTrue(removed["local_removed"])
-                self.assertEqual(set(linked), {winners[1]["account"]})
+                self.assertEqual(set(linked), {"shop", "branch", "archive"})
                 purged = await runtime.request_worker(self.root, "purge")
-                self.assertEqual([item["account"] for item in purged], [winners[1]["account"]])
+                self.assertCountEqual([item["account"] for item in purged], ["shop", "branch", "archive"])
                 self.assertEqual(linked, {})
             finally:
                 release.set()

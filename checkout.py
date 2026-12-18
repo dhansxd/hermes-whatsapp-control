@@ -81,8 +81,7 @@ class Shop:
             data = await asyncio.to_thread(dispatch, name, payload)
             if isinstance(data,str):
                 data = json.loads(data)
-            if (isinstance(data,dict) and not data.get("error") and data.get("success") is not False
-                    and not data.get("ambiguous")):
+            if isinstance(data,dict) and not orders.response_issues(data):
                 return data
         except Exception:
             pass

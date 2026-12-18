@@ -111,6 +111,8 @@ class Fulfillment:
             return await self.issue(order,"supplier_not_configured")
         if order["state"] == "debit_unknown":
             # Never repeat a debit on timeout, plugin restart or a duplicate payment.
+            if tool != self.shop.settings(account).get("supplier_tool"):
+                return order
             try:
                 result = await self.shop.tool(tool,{**requested,"action":"status","idempotency_key":oid})
             except RuntimeError:
@@ -127,8 +129,7 @@ class Fulfillment:
                 if isinstance(checked,str):
                     stamp = datetime.fromisoformat(checked)
                     checked = stamp.timestamp() if stamp.tzinfo else None
-                if (quote.get("partial") or quote.get("stale") or type(checked) not in (int,float)
-                        or not requested_at<=checked<=time.time()):
+                if type(checked) not in (int,float) or not requested_at<=checked<=time.time():
                     return await self.issue(order,"quote_unavailable")
             except (RuntimeError,ValueError,OverflowError):
                 return await self.issue(order,"quote_unavailable")

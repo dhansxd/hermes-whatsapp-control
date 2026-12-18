@@ -86,7 +86,8 @@ class OrderTest(unittest.TestCase):
                         {"recipient": "Shop B"}, {"reference": " "}, {"reference": ["TX-123", "TX-456"]},
                         {"paid_at": "2026-12-19T08:30:00"}, {"paid_at": "?"}, {"paid_at": float("nan")},
                         {"paid_at": order["created"] - 1}, {"paid_at": order["created"] + 3600},
-                        {"status": "pending"}, {"account": "b"}, {"chat": "two"}, {"ambiguous": True}):
+                        {"status": "pending"}, {"account": "b"}, {"chat": "two"}, {"ambiguous": True},
+                        {"partial": True}, {"stale": True}, {"failed": True}, {"success": False}, {"error": "offline"}):
             with self.subTest(**changes), self.assertRaises(ValueError):
                 self.orders.payment(*key, {**receipt, **changes})
         self.assertEqual(self.orders.get(*key), order)

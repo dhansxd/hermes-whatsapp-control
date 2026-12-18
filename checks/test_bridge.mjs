@@ -259,8 +259,17 @@ export default function makeSocket({auth, version}) {
         return sent;
       }
       ws.emit('CB:ack,class:message',{attrs});
-      if (content.text === 'check delivery') {
-        ev.emit('messages.update',[{key:{id,remoteJid:chat,fromMe:true},update:{status:3}}]);
+      const deliveryChat = {
+        'check delivery':chat, 'wrong delivery':second, 'verified alias':'4027@lid',
+        'conflicting alias':'4025@lid', 'historical alias':savedLid,
+      }[content.text];
+      if (deliveryChat) {
+        ev.emit('messages.update',[{key:{id,remoteJid:deliveryChat,fromMe:true},update:{status:3}}]);
+      }
+      if (content.text === 'late delivery') {
+        for (const id of ['LEGACY_ID','PENDING_ID']) {
+          ev.emit('messages.update',[{key:{id,remoteJid:chat,fromMe:true},update:{status:3}}]);
+        }
       }
       const sent = {key:{id,remoteJid:chat,fromMe:true},message:{conversation:content.text ?? 'synthetic forwarded'}};
       if (process.env.WA_FIXTURE_HANDOFF === '1') {
@@ -558,6 +567,51 @@ test('saved contact query keeps original addresses and only unambiguous confirme
   } finally {
     await live.close();
   }
+});
+
+test('device receipts require the destination or its verified account alias', async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-delivery-test-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const live = bridge(temp, { ...process.env, WA_FIXTURE_SAVED_ALIASES: '1' });
+  t.after(live.close);
+  assert.equal((await live.request('pair')).ok,true);
+  for (const [id,chat,text,delivered] of [
+    ['WRONG_CHAT',target,'wrong delivery',false],
+    ['MAPPED_PN','15550100111@s.whatsapp.net','verified alias',true],
+    ['CONFLICTED','15550100110@s.whatsapp.net','conflicting alias',false],
+    ['HISTORICAL','15550100104@s.whatsapp.net','historical alias',false],
+  ]) {
+    const args = {chat,text,message_id:id};
+    assert.equal((await live.request('send_text','shop',args)).result.status,'accepted');
+    const receipt = (await live.request('send_result','shop',args)).result;
+    assert.equal(Boolean(receipt.delivered_at),delivered,text);
+  }
+});
+
+test('previous send destinations persist across restart and old outgoing rows stay readable', async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-delivery-restart-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const file = path.join(temp,'transport.sqlite3');
+  const legacy = new DatabaseSync(file);
+  legacy.exec(`CREATE TABLE outgoing (account TEXT, id TEXT, status TEXT, rejection_status INTEGER, PRIMARY KEY (account,id));
+               INSERT INTO outgoing VALUES ('shop','LEGACY_ID','accepted',NULL)`);
+  legacy.close();
+  const live = bridge(temp);
+  t.after(live.close);
+  await live.request('pair');
+  await live.request('send_text','shop',{chat:target,text:'pending',message_id:'PENDING_ID'});
+  await live.close();
+  const rollback = new DatabaseSync(file);
+  rollback.exec("INSERT INTO outgoing VALUES ('shop','ROLLBACK_ID','accepted',NULL)");
+  rollback.close();
+  const restarted = bridge(temp);
+  t.after(restarted.close);
+  await restarted.request('connect');
+  await restarted.request('send_text','shop',{chat:target,text:'late delivery',message_id:'TRIGGER_ID'});
+  for (const message_id of ['LEGACY_ID','ROLLBACK_ID']) {
+    assert.deepEqual((await restarted.request('send_result','shop',{message_id})).result,{message_id,status:'accepted'});
+  }
+  assert.ok((await restarted.request('send_result','shop',{message_id:'PENDING_ID'})).result.delivered_at > 0);
 });
 
 // The fake socket drives real bridge framing, cache and SQLite; no QR or message leaves the test.

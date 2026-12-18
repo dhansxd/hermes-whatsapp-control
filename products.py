@@ -134,13 +134,19 @@ class Products:
                     if self.db.execute("SELECT 1 FROM product_origins WHERE account=? AND id=? AND catalog=?",
                                        (account,key,catalog)).fetchone():
                         continue
-                    if self.db.execute("SELECT 1 FROM products WHERE account=? AND id=?",
-                                       (":"+catalog,catalog+"/"+key)).fetchone():
+                    destination = ":"+catalog, catalog+"/"+key
+                    if self.db.execute("SELECT 1 FROM products WHERE account=? AND id=?",destination).fetchone():
                         raise ValueError("A product with this ID already exists in the selected catalogue.")
                     moved = self.db.execute("UPDATE products SET account=?, id=? WHERE account=? AND id=?",
-                                            (":"+catalog,catalog+"/"+key,account,key))
+                                            (*destination,account,key))
                     if not moved.rowcount:
                         raise ValueError("Select private products on their original account.")
+                    # Move the hold with the row, leaving the buyer's original product ID intact.
+                    if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='sales_orders'").fetchone():
+                        self.db.execute("""UPDATE sales_orders SET data=json_set(data,'$.storage',json_array(?,?))
+                            WHERE account=? AND json_extract(data,'$.state')='debit_unknown'
+                            AND json_extract(data,'$.storage[0]')=? AND json_extract(data,'$.storage[1]')=?""",
+                            (*destination,account,account,key))
                     self.db.execute("INSERT INTO product_origins VALUES(?,?,?)",(account,key,catalog))
                 if pricing is not None:
                     self._rule(":"+catalog, "", pricing)
@@ -259,15 +265,21 @@ class Products:
         for field in ("supplier","sku","variant"):
             if order["item"].get(field)!=item.get(field):
                 return
-        if item.get("provenance",{}).get("stock") != order["stock_check"]:
+        current = item.get("provenance",{}).get("stock")
+        checked = order["stock_check"]
+        # Local deductions share the same absolute count. A newer stock reading supersedes it.
+        base = (current or {}).get("base",current)
+        if base != (checked or {}).get("base",checked):
             return
-        if type(remaining) is int and remaining>=0:
+        movement = {"source":"purchase","at":time.time()}
+        if current == checked and type(remaining) is int and remaining>=0:
             item["stock"] = remaining
         elif type(item.get("stock")) is int:
             item["stock"] = max(0,item["stock"] - order["quantity"])
+            movement["base"] = base
         else:
             return
-        item.setdefault("provenance",{})["stock"] = {"source":"purchase","at":time.time()}
+        item.setdefault("provenance",{})["stock"] = movement
         self.db.execute("UPDATE products SET data=? WHERE account=? AND id=?",(json.dumps(item),*storage))
 
     def _forget_item(self, account, identifier):

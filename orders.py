@@ -35,11 +35,18 @@ def _digest(reference):
     return hashlib.sha256(reference.encode()).digest()
 
 
+def response_issues(fields):
+    issues = [flag for flag in ("partial", "stale", "ambiguous") if fields.get(flag)]
+    if fields.get("failed") or fields.get("error") or fields.get("success") is False:
+        issues.append("failed")
+    return issues
+
+
 def _check(order, fields, *, evidence=False):
     """Compare only transaction facts. A customer claim cannot reserve a payment."""
     if not isinstance(fields, dict):
         fields = {}
-    issues = []
+    issues = response_issues(fields)
     expected = {"amount": order["total"], "currency": order["currency"],
                 "recipient": order["store"].get("recipient"), "status": "paid"}
     if not evidence or "order_id" in fields:
@@ -70,10 +77,6 @@ def _check(order, fields, *, evidence=False):
         ttl = order["store"].get("proof_ttl_seconds")
         if evidence and ttl is not None and now - paid_at > ttl:
             issues.append("expired")
-    if fields.get("error") or fields.get("success") is False:
-        issues.append("failed")
-    if fields.get("ambiguous"):
-        issues.append("ambiguous")
     if not fields or fields.get("blurry") or fields.get("unreadable") or fields.get("readable") is False:
         issues.append("unreadable")
     return facts, issues

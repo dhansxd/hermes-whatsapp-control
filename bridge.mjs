@@ -89,6 +89,9 @@ db.exec(`
     rejection_status INTEGER,
     PRIMARY KEY (account, id)
   );
+  CREATE TABLE IF NOT EXISTS outgoing_chats (
+    account TEXT NOT NULL, id TEXT NOT NULL, chat TEXT NOT NULL, PRIMARY KEY (account,id)
+  );
   CREATE TABLE IF NOT EXISTS deliveries (
     account TEXT NOT NULL, id TEXT NOT NULL, stamp INTEGER NOT NULL, PRIMARY KEY (account,id)
   );
@@ -146,6 +149,8 @@ const listContactAliases = db.prepare(`
 const dropContactAliases = db.prepare('DELETE FROM contact_aliases WHERE account = ?');
 const getOutgoing = db.prepare('SELECT status, rejection_status FROM outgoing WHERE account = ? AND id = ?');
 const startOutgoing = db.prepare("INSERT OR REPLACE INTO outgoing VALUES (?, ?, 'unknown', NULL)");
+const saveOutgoingChat = db.prepare('INSERT OR REPLACE INTO outgoing_chats VALUES (?,?,?)');
+const getOutgoingChat = db.prepare('SELECT chat FROM outgoing_chats JOIN outgoing USING (account,id) WHERE account=? AND id=?');
 const updateOutgoing = db.prepare('UPDATE outgoing SET status = ?, rejection_status = ? WHERE account = ? AND id = ?');
 const delivered = db.prepare('INSERT OR IGNORE INTO deliveries VALUES (?,?,?)');
 const deliveredAt = db.prepare('SELECT stamp FROM deliveries WHERE account=? AND id=?');
@@ -450,6 +455,15 @@ function contactAlias(account, sender) {
   return sender.endsWith('@lid') ? contact?.phone || '' : contact?.lid || '';
 }
 
+function matchesDestination(account, key) {
+  const chat = getOutgoingChat.get(account, key.id)?.chat;
+  const remote = normalized(key.remoteJid);
+  if (!chat || !remote) return false;
+  if (chat === remote) return true;
+  return listContactAliases.all(account).some(({lid,phone}) =>
+    (chat === lid && remote === phone) || (chat === phone && remote === lid));
+}
+
 function rememberMessage(entry, chat, id, message) {
   const key = messageKey(chat, id);
   entry.recentMessages.delete(key);
@@ -582,7 +596,7 @@ async function openSocket(entry) {
     if (!boundSocket(entry, socket) || entry.stagedAuth) return;
     for (const {key,update} of updates) {
       // Baileys WebMessageInfo.Status 3/4/5 = delivery ACK, read, played.
-      if (key?.fromMe && key.id && [3,4,5].includes(update?.status) && getOutgoing.get(entry.account,key.id)) {
+      if (key?.fromMe && key.id && [3,4,5].includes(update?.status) && matchesDestination(entry.account,key)) {
         delivered.run(entry.account,key.id,Math.floor(Date.now()/1000));
         updateOutgoing.run('accepted',null,entry.account,key.id);
       }
@@ -999,7 +1013,11 @@ async function send(entry, chat, content, messageId, { quoteId, quoteKey, schedu
       message: structuredClone(cached.message),
     };
   }
-  startOutgoing.run(entry.account, id);
+  // Keep the old outgoing layout readable and writable during a rollback.
+  transaction(() => {
+    startOutgoing.run(entry.account, id);
+    saveOutgoingChat.run(entry.account, id, chat);
+  });
   let notified;
   const ack = new Promise((resolve) => { notified = resolve; });
   const onAck = ({ attrs }) => { if (attrs?.id === id) notified(); };
@@ -1076,6 +1094,7 @@ async function execute({ op, account, args = {} }) {
       dropContacts.run(account);
       dropContactAliases.run(account);
       dropOutgoing.run(account);
+      db.prepare('DELETE FROM outgoing_chats WHERE account=?').run(account);
       db.prepare('DELETE FROM deliveries WHERE account=?').run(account);
       dropScheduled.run(account);
       dropCreations.run(account);

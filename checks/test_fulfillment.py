@@ -56,6 +56,61 @@ class FulfillmentTest(CheckoutFixture):
         await self.service.customers.shop.due()
         return (await self.call("orders"))[0]
 
+    async def test_inconclusive_incoming_payment_never_authorizes_purchase(self):
+        await self.prepare()
+        await self.call("set_store",store={"payment_tool":"incoming"})
+        def dispatch(name,args):
+            if name=="incoming":
+                return {**self.receipt(self.order),flag:True}
+            return self.seller(name,args)
+        self.service.customers.sources.dispatch=dispatch
+        for flag in ("partial","stale","ambiguous","failed"):
+            await self.service.customers.shop.due()
+            self.assertFalse((await self.call("orders"))[0]["paid"],flag)
+            self.assertFalse(self.commands)
+
+    async def test_inconclusive_purchase_holds_goods_until_confirmed(self):
+        await self.prepare()
+        def dispatch(name,args):
+            result=self.seller(name,args)
+            return {**result,"partial":True} if args["action"]=="purchase" else result
+        self.service.customers.sources.dispatch=dispatch
+        self.assertEqual((await self.pay())["state"],"debit_unknown")
+        self.assertFalse(self.sent)
+        self.assertEqual((await self.resume_job())["state"],"accepted")
+        self.assertEqual(len(self.charged),1)
+        self.assertEqual(len(self.sent),1)
+
+    async def test_inconclusive_status_keeps_unknown_debit(self):
+        await self.prepare()
+        self.lost=True
+        await self.pay()
+        def dispatch(name,args):
+            return {**self.seller(name,args),flag:True}
+        self.service.customers.sources.dispatch=dispatch
+        for flag in ("stale","partial","ambiguous","failed"):
+            await self.service.customers.shop.due()
+            self.assertEqual((await self.call("orders"))[0]["state"],"debit_unknown",flag)
+            self.assertFalse(self.sent)
+            self.assertEqual((await self.call("products"))["mini"]["stock"],5)
+        self.assertEqual((await self.resume_job())["state"],"accepted")
+        self.assertEqual(len(self.charged),1)
+        self.assertEqual(len(self.sent),1)
+
+    async def test_reconciliation_requires_original_tool_even_when_auto_buy_is_paused(self):
+        await self.prepare()
+        self.lost=True
+        await self.pay()
+        for tool in ("replacement",None):
+            await self.call("set_store",store={"supplier_tool":tool})
+            await self.service.customers.shop.due()
+            self.assertEqual([cmd for cmd,_ in self.commands],["quote","purchase"])
+            self.assertEqual((await self.call("orders"))[0]["state"],"debit_unknown")
+        await self.call("set_store",store={"supplier_tool":"merchant","auto_buy":False})
+        self.assertEqual((await self.resume_job())["state"],"purchased")
+        self.assertEqual([cmd for cmd,_ in self.commands],["quote","purchase","status"])
+        self.assertFalse(self.sent)
+
     async def test_receipt_replay_one_debit_one_exact_dm_no_public_secret(self):
         await self.prepare()
         state=await self.pay()
@@ -249,6 +304,69 @@ class FulfillmentTest(CheckoutFixture):
         self.assertEqual(len(self.charged),1)
         self.assertEqual((await self.call("products"))["mini"]["stock"],0)
 
+    async def test_late_debit_consumes_stock_after_another_local_purchase(self):
+        await self.prepare()
+        await self.call("save_product",product_id="mini",product={"stock":4})
+        self.lost=True
+        await self.pay()
+        self.lost=False
+        await self.pay(await self.make(self.b,"two"),"T2")
+        self.assertEqual((await self.call("products"))["mini"]["stock"],2)
+        third=await self.make(self.a,"three")
+        await self.resume_job()
+        result=await self.pay(third,"T3")
+        self.assertEqual(len(self.charged),2)
+        self.assertEqual(result["issue"],"out_of_stock")
+        self.assertEqual((await self.call("products"))["mini"]["stock"],0)
+
+    async def test_late_debit_preserves_absolute_supplier_stock_and_later_local_purchase(self):
+        await self.prepare()
+        self.lost=True
+        await self.pay()
+        self.service.customers.products.save("shop","mini",{"stock":6},source="seller")
+        self.lost=False
+        await self.pay(await self.make(self.b,"two"),"T2")
+        await self.resume_job()
+        self.assertEqual((await self.call("products"))["mini"]["stock"],4)
+
+    async def test_old_remaining_stock_cannot_undo_a_later_local_purchase(self):
+        await self.prepare()
+        self.lost=True
+        await self.pay()
+        self.charged[self.order["id"]]["remaining_stock"]=3
+        self.lost=False
+        await self.pay(await self.make(self.b,"two"),"T2")
+        await self.resume_job()
+        self.assertEqual((await self.call("products"))["mini"]["stock"],1)
+
+    async def test_new_supplier_remainder_already_accounts_for_the_late_debit(self):
+        await self.prepare()
+        self.lost=True
+        await self.pay()
+        self.lost=False
+        def dispatch(name,args):
+            result=self.seller(name,args)
+            return {**result,"remaining_stock":1} if args["action"]=="purchase" else result
+        self.service.customers.sources.dispatch=dispatch
+        await self.pay(await self.make(self.b,"two"),"T2")
+        await self.resume_job()
+        self.assertEqual((await self.call("products"))["mini"]["stock"],1)
+
+    async def test_sharing_during_purchase_keeps_the_original_order_and_decrements_shared_stock(self):
+        await self.prepare()
+        shop=self.service.customers.shop
+        original=shop.tool
+        async def share(name,args):
+            result=await original(name,args)
+            if args["action"]=="purchase":
+                await self.call("link_catalog",catalog="Digital",product_ids=["mini"])
+            return result
+        shop.tool=share
+        state=await self.pay()
+        self.assertEqual(state["state"],"accepted")
+        self.assertEqual(state["product_id"],"mini")
+        self.assertEqual((await self.call("products"))["mini"]["stock"],3)
+
     async def test_active_fulfillment_cannot_lose_receipt_to_unlink(self):
         await self.prepare()
         shop=self.service.customers.shop
@@ -358,9 +476,7 @@ class FulfillmentTest(CheckoutFixture):
         self.assertIn("Ini rincian pesananmu.",self.sent[-1][2]["text"])
         self.assertNotIn("SECRET",str(self.model.await_args_list))
 
-    async def test_shared_stock_two_accounts_same_buyer_distinct_orders(self):
-        await self.prepare()
-        await self.call("save_product",product_id="mini",product={"stock":2})
+    async def share_and_order(self):
         await self.call("link_catalog",catalog="Digital",product_ids=["mini"])
         await self.call("link_catalog",catalog="Digital",accounts=["other"])
         await self.call("configure",accounts=["other"],policy={"dm_mode":"all"})
@@ -368,8 +484,33 @@ class FulfillmentTest(CheckoutFixture):
                                                             "recipient":"Toko A","transfer":"Bank B"})
         await self.call("set_sales",accounts=["other"],sales_scope="dm",product_ids=["*"])
         await self.receive("o","Beli Voucher Mini",account="other")
+        return self.service.customers.shop.orders.list("other")[0]
+
+    async def test_pending_debit_moves_with_stock_when_a_private_item_is_shared(self):
+        await self.prepare()
+        await self.call("save_product",product_id="mini",product={"stock":2})
+        self.lost=True
+        await self.pay()
+        with self.assertRaises(ValueError):
+            self.service.customers.products.link("shop","Digital",share=["mini","missing"])
+        self.assertEqual(self.service.customers.shop.orders.reserved(("shop","mini")),2)
+        second=await self.share_and_order()
+        self.start()
+        self.service.customers.sources.dispatch=self.seller
+        self.lost=False
         shop=self.service.customers.shop
-        second=shop.orders.list("other")[0]
+        result=await shop.process("other",second["id"],self.receipt(second,"T2"))
+        self.assertEqual(len(self.charged),1)
+        self.assertEqual(result["issue"],"out_of_stock")
+        await shop.due()
+        self.assertEqual((await self.call("products"))["mini"]["stock"],0)
+        self.assertEqual(shop.orders.get("shop",self.order["id"])["state"],"accepted")
+
+    async def test_shared_stock_two_accounts_same_buyer_distinct_orders(self):
+        await self.prepare()
+        await self.call("save_product",product_id="mini",product={"stock":2})
+        second=await self.share_and_order()
+        shop=self.service.customers.shop
         self.assertNotEqual(second["id"],self.order["id"])
         self.sent.clear()
         await asyncio.gather(shop.process("other",second["id"],self.receipt(second,"T2")),self.pay())

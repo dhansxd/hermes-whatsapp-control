@@ -14,7 +14,26 @@
 
 [PRD — Persona chatbot per kontak dan grup](2026-12-18-chatbot-persona-prd.md) covers manual instructions for individual chats, mixed selections, all DMs, all groups, and the whole account.
 
-[PRD — DM harian, layanan pelanggan, dan iklan grup](2026-12-18-whatsapp-control-wacrew-prd.md) groups the WACrew research into eight topics for individual discussion. Each topic separates current Control behavior, reusable source references, proposed features, and open decisions. The proposed order does not authorize implementation.
+[PRD — DM harian, layanan pelanggan, dan iklan grup](2026-12-18-whatsapp-control-wacrew-prd.md) collects eight topics. See the [delivery checklist](2026-12-18-control-delivery.md) and [owner guide](../../layanan-pelanggan.md) for implementation decisions. The scope stays within Control. No WACrew code or dependencies were imported.
+
+## Control delivery
+
+18–19 December 2026 WIB on macOS 27.2.1 arm64, Python 3.12.15 and 3.14.9, SQLite 3.53.1 (3.12), Node 22.23.5, Baileys 7.0.0-rc14, Hermes 1.0.6 at `bfc3c81caa`. The installed baseline `5c60cc1` differs from the starting revision `22adb6b` only in documentation. Fresh Git archives used the lockfile with `npm ci`. Python tests used `python -m unittest discover -s checks -v` on each interpreter, with `-k` for focused cases. The bridge ran `npm run check` and `node --test checks/test_bridge.mjs`.
+
+| Stage | Evidence before implementation or fix | Candidate and verified behavior |
+| --- | --- | --- |
+| 1 · Persona | `22adb6b` passed 155 Python cases per interpreter and 20 Node cases | All prior test names remained in the candidate, including eight scopes, copy, history, alias, account boundaries and owner access. |
+| 2 · Handoff | Seven new handoff scenarios failed against the previous Python tree `b523425`. The first candidate also allowed two closings after an identity switch. | `728bb98` passed the seven new cases and all 162 Python checks. `ce31459` and `78a4728` corrected directory conflicts, delayed prices and pauses during delivery. |
+| 3 · Reply flow | The 15 new flow scenarios failed on `c976df6`. Earlier bridge keys and owner reaction/edit actions were unavailable. | `52055c0`, `c517c3a`, `0932b4c` and `a45a518` added scoped text/image/voice batching, presence, silence, interruptions and owner actions. The clean archive at `a45a518` passed 189 Python and 22 Node cases. |
+| 4 · Writing | `c517c3a` lacked analysis. On `0932b4c` forwarded texts and samples from a reassigned LID contaminated the result. | `e9aa799` and `c976df6` added selected manual samples and owner-edited style. `e2b8c0d` retained the source phone, kept long text intact and excluded forwarded or edited content. |
+| 5 · Inbox | `ce31459` had no inbox. `e25b3be` failed the new owner-to-worker cases. | `74cfffd` and `5718edb` preserved the first unanswered time, partial price/photo/COD topics, source IDs, private labels, transcripts and draft context. |
+| 6 · Catalogue | `74cfffd` lacked product data. On `f3081dc` a buyer asking about another item lost the prior agreement. | `e25b3be`, `5718edb` and `a546e4c` scoped prices and agreements to product, account and buyer. The `5718edb` archive passed 195 Python and 22 Node cases before the review fixes. |
+| 7 · Ads | `5718edb` required explicit text and lacked saved audiences. Two new ad tests failed. | `f3081dc` traced two group quotes across restart, deduplicated known aliases, counted attributed sales and cancelled queued ads for sold stock. |
+| 8 · Follow-up | Five new cases and the sync event assertion failed on `8f362ff`. `690c875` failed the offline-media, group and changed-buyer checks. | `690c875`, `6cd88ab` and `161a56d` passed local reminders, conditional DM sends, offline activity, reports across restart, owner change and temporary scheduling. `2cb82d3` also identifies newly answered customers. |
+
+Review reproduced eight failures on `f3081dc`, three more on `a546e4c` and four on `6cd88ab`. The fixes in `a546e4c`, `8f362ff` and `161a56d` covered same-second message ordering, duplicate replay, presence while a message was queued, owner exclusion, stale aliases, changes during generation, audience expansion, and activity between prepare and execute. A fresh `161a56d` archive passed 220 Python tests on each interpreter and 22 Node tests. Comparing names against `22adb6b` showed zero missing cases.
+
+Tests use synthetic peers, media, provider responses and WhatsApp receipts. The guest model can still choose a different style or misunderstand a request. Topic and sales cues are estimates. The worker uses available transcripts and messages, with explicit owner corrections. A simulated server acknowledgement establishes neither actual delivery nor visibility on a phone.
 
 ## Manual chatbot personas
 

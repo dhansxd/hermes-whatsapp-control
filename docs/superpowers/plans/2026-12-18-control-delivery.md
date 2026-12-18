@@ -23,51 +23,51 @@
 
 Use PRD §2. In `checks/test_chatbot.py` and `checks/test_contact_access.py` add cases for changing a price manually during pause, repeat delivery, restart, early resume, indefinite hold, manual interruption and a failed closing send. Check another contact is unaffected. Preserve legacy `handoff_seconds` and its silent behavior.
 
-- [ ] Add owner `set_handoff` / `clear_handoff` via `__init__.py`, `settings.py` and `service.py` for all DMs or specific chat(s). Reuse persona alias resolution and atomic writes. Support time in seconds or until resumed, manual pause duration, one persona-aware closing and optional owner DM notification. Extend the existing pause/resume actions for a hold until resumed. Expose current policy.
-- [ ] In `chatbot.py` reuse the same model decision for handoff and text. Persist the pause before delivery. Do not promise notification. Never send to an unverified destination. Handle only fresh eligible messages after resume. Include relevant human replies and guest context during the pause within the configured history limit. Honor zero history. Keep the manual default of 30 minutes.
-- [ ] Run `python -m unittest discover -s checks -k handoff -v`, then full tests. Verify the current account's disabled setting is preserved. Commit.
+- [x] Add owner `set_handoff` / `clear_handoff` via `__init__.py`, `settings.py` and `service.py` for all DMs or specific chat(s). Reuse persona alias resolution and atomic writes. Support time in seconds or until resumed, manual pause duration, one persona-aware closing and optional owner DM notification. Extend the existing pause/resume actions for a hold until resumed. Expose current policy.
+- [x] In `chatbot.py` reuse the same model decision for handoff and text. Persist the pause before delivery. Do not promise notification. Never send to an unverified destination. Handle only fresh eligible messages after resume. Include relevant human replies and guest context during the pause within the configured history limit. Honor zero history. Keep the manual default of 30 minutes.
+- [x] Run `python -m unittest discover -s checks -k handoff -v`, then full tests. Verify the current account's disabled setting is preserved. Commit.
 
 ### Task 3. Reply flow and owner actions
 
 Use PRD §3. Test two senders in one group, a same-sender burst with text, image and voice, recording or composing with timeout, changed input during generation, interrupted multi-part reply, silent completion and replay. Preserve existing group access, scopes and media fallback.
 
-- [ ] In `chatbot.py` and `service.py` support opt-in bounded batching, read and composing signals, optional pacing and multiple text parts. Keep pending work scoped by account, chat and sender. Check eligibility and interruption before every part. Support a model choice to stay silent. Avoid sending a suffix twice.
-- [ ] In `bridge.mjs` and `__init__.py` expose available presence, read, owner reaction and sent text edit operations. Use actual Baileys message keys, existing owner receipts and honest errors for unavailable targets. Keep automatic reactions and guest media sending out of scope.
-- [ ] Add bridge fixtures to `checks/test_bridge.mjs`, run `python -m unittest discover -s checks -k flow -v` and both full suites. Commit.
+- [x] In `chatbot.py` and `service.py` support opt-in bounded batching, read and composing signals, optional pacing and multiple text parts. Keep pending work scoped by account, chat and sender. Check eligibility and interruption before every part. Support a model choice to stay silent. Avoid sending a suffix twice.
+- [x] In `bridge.mjs` and `__init__.py` expose available presence, read, owner reaction and sent text edit operations. Use actual Baileys message keys, existing owner receipts and honest errors for unavailable targets. Keep automatic reactions and guest media sending out of scope.
+- [x] Add bridge fixtures to `checks/test_bridge.mjs`, run `python -m unittest discover -s checks -k flow -v` and both full suites. Commit.
 
 ### Task 4. Learn writing style
 
 Use PRD §4. Test a mix of manually authored replies, guest text, bot sends, phone aliases and different chats. Verify no raw sample or unselected chat enters a guest prompt. Include a short available time range and history disabled.
 
-- [ ] Collect bounded, explicitly selected, identifiable manual samples via `bridge.mjs` and the existing history mechanisms. Expose a one-shot owner analysis with measured coverage, style cues, separate review, application, correction and removal. Reuse persona scopes. Owner instructions take precedence over learned style. No implicit learning or fabricated history.
-- [ ] Check Indonesian and Javanese greetings, punctuation, abbreviations, emoji, laughter, length and split replies with `checks/test_style.py`. Verify using `python -m unittest discover -s checks -k style -v` and bridge tests. Commit.
+- [x] Collect bounded, explicitly selected, identifiable manual samples via `bridge.mjs` and the existing history mechanisms. Expose a one-shot owner analysis with measured coverage, style cues, separate review, application, correction and removal. Reuse persona scopes. Owner instructions take precedence over learned style. No implicit learning or fabricated history.
+- [x] Check Indonesian and Javanese greetings, punctuation, abbreviations, emoji, laughter, length and split replies with `checks/test_style.py`. Verify using `python -m unittest discover -s checks -k style -v` and bridge tests. Commit.
 
 ### Task 5. Customer inbox
 
 Use PRD §5. Add `inbox.py` and `checks/test_inbox.py`. Connect owner actions and scoped conversation events to the worker. Use opt-in retained chat text and transcripts, explicit management and source IDs. Do not archive every account by default.
 
-- [ ] Track first unanswered time across reminders. Separate waiting for owner, waiting for customer and done. Include unresolved requests, notes and labels. Reopen for a new question. Preserve still-open topics after a partial answer. A courtesy close alone must not reopen the queue.
-- [ ] Offer owner searches over text and available transcripts with references. Let Hermes use the returned evidence for meaning-based requests. Confirm no guest can retrieve internal data. Run `python -m unittest discover -s checks -k inbox -v` and commit.
+- [x] Track first unanswered time across reminders. Separate waiting for owner, waiting for customer and done. Include unresolved requests, notes and labels. Reopen for a new question. Preserve still-open topics after a partial answer. A courtesy close alone must not reopen the queue.
+- [x] Offer owner searches over text and available transcripts with references. Let Hermes use the returned evidence for meaning-based requests. Confirm no guest can retrieve internal data. Run `python -m unittest discover -s checks -k inbox -v` and commit.
 
 ### Task 6. Products and customer information
 
 Use PRD §6. Implement `products.py`, `checks/test_products.py`, tool and worker integration. Use account-specific products with public facts, private notes, media references and current availability. Link customer interests and agreements only to the relevant chat.
 
-- [ ] Test two similar products, updated stock, an agreed price, unknown facts, owner-only cost, notification requests for COD, arrival and payment intent. Distinguish reported payment from owner records. Send only public, relevant information to the model. Owner can request delivery of selected product media.
-- [ ] Verify via `python -m unittest discover -s checks -k product -v` and full regression. Commit.
+- [x] Test two similar products, updated stock, an agreed price, unknown facts, owner-only cost, notification requests for COD, arrival and payment intent. Distinguish reported payment from owner records. Send only public, relevant information to the model. Owner can request delivery of selected product media.
+- [x] Verify via `python -m unittest discover -s checks -k product -v` and full regression. Commit.
 
 ### Task 7. Ads and Status
 
 Use PRD §7. In `service.py`, `bridge.mjs` and the product module attach saved creatives and named recipient sets to the existing scheduled sender. Deduplicate targets and persist the delivery ID and item relationship per account and chat beyond cache expiry. Support selected groups in ad-only reply mode and count only attributable inquiries, distinct buyers and recorded sales.
 
-- [ ] Test two ads in the same group after restart, unrelated quotes and chat, current product availability, deduplication and cancellation of queued ads when sold. Keep the saved scheduled creative as a snapshot. Direct quotes establish attribution. Ordinary access, schedules and manual interruption still apply.
-- [ ] Run `python -m unittest discover -s checks -k advert -v`, the bridge suite and all prior scenarios. Commit.
+- [x] Test two ads in the same group after restart, unrelated quotes and chat, current product availability, deduplication and cancellation of queued ads when sold. Keep the saved scheduled creative as a snapshot. Direct quotes establish attribution. Ordinary access, schedules and manual interruption still apply.
+- [x] Run `python -m unittest discover -s checks -k advert -v`, the bridge suite and all prior scenarios. Commit.
 
 ### Task 8. Follow-ups and reports
 
 Use PRD §8. Reuse `reply_schedule.py`, `service.py`, `operations.py` and the inbox. Return private draft context to Hermes, schedule conditional follow-ups, owner-only appointment reminders, recurring local-time reports and temporary service windows with automatic restoration.
 
-- [ ] Test a reply during disconnect, manual interventions, closed cases, sold items, duplicate dispatch, restart, local day boundaries and wrong-recipient prevention. Recheck at delivery and skip uncertain follow-ups. Retain server-accepted receipts. Run `python -m unittest discover -s checks -k followup -v` and all suites. Commit.
+- [x] Test a reply during disconnect, manual interventions, closed cases, sold items, duplicate dispatch, restart, local day boundaries and wrong-recipient prevention. Recheck at delivery and skip uncertain follow-ups. Retain server-accepted receipts. Run `python -m unittest discover -s checks -k followup -v` and all suites. Commit.
 
 ## Final verification
 

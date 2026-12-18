@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add optional human takeover, manual conversation context, burst handling, read and typing signals, multi-part or silent replies, and owner reactions and edits.
+- Measure selected manual writing samples, apply a separate style and keep manually written personas in control.
+- Track selected conversations and transcripts, open questions, labels, product interests, agreements and owner-only sales alerts.
+- Save products and audiences, publish scheduled ads and Status through the existing sender, and attribute direct quotes to accepted messages.
+- Add private draft context, conditional follow-ups, local appointment reminders, daily reports and temporary service intervals. Existing accounts keep their settings.
+
 - Set, append, inspect, copy or clear chatbot instructions for selected DMs and groups, a chat type or the whole account. Existing account instructions remain the base for more specific rules. Persona changes leave reply permissions and schedules intact.
 
 - Run background chatbot completions in their Hermes profile's credential scope when a multiplexed gateway starts the adapter outside a chat turn. Record background exception types and HTTP status codes without logging message content.

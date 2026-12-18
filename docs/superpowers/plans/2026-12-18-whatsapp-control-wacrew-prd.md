@@ -1,14 +1,14 @@
 # PRD — DM harian, layanan pelanggan, dan iklan grup
 
-**WhatsApp Control · Draf untuk dibahas satu per satu · 18 Desember 2026**
+**WhatsApp Control · Delapan tahap implementasi · 18 Desember 2026**
 
 [Rencana utama](2026-12-03-whatsapp-control.md) · [PRD persona manual](2026-12-18-chatbot-persona-prd.md) · [Video pengantar](https://www.tiktok.com/@share_info_repo/video/7716553299939396870) · [Kode WACrew yang ditinjau](https://github.com/sumioshi/wacrew/tree/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc)
 
 Pemilik ingin mengelola percakapan pribadi dan jualan dari DM Hermes. Dalam chat sehari-hari, chatbot perlu memahami rangkaian pesan dan memberi ruang saat pemilik mengambil alih. Dalam jualan, pemilik perlu tahu siapa yang menunggu dan produk mana yang ditanyakan, termasuk ketika pembeli mengutip iklan lama.
 
-Dokumen ini mencatat hasil riset dan usulan. Belum ada keputusan untuk memasang WACrew, menyalin kode, mengaktifkan fitur, atau menetapkan nilai bawaan. Setiap topik bisa dibahas terpisah. Contoh nama, harga, waktu, dan kalimat di bawah hanya ilustrasi.
+Dokumen ini menyimpan usulan awal dan referensi riset. Bagian “Saat ini” menggambarkan kode sebelum pengerjaan. Delapan tahap diterapkan pada cabang Control menggunakan kode sendiri. Semua contoh memakai data rekaan. Lihat [panduan penggunaan](../../layanan-pelanggan.md) serta [hasil uji dan batasnya](2026-12-03-whatsapp-control.md#control-delivery).
 
-## Urutan diskusi yang diusulkan
+## Urutan implementasi
 
 | Topik | Manfaat bagi pemilik | Asal gagasan |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ Dokumen ini mencatat hasil riset dan usulan. Belum ada keputusan untuk memasang 
 
 **Contoh penerimaan.** “Pakai bahasa Jawa ngoko di DM Rina dan Dika. Di grup Toko, jawab sebagai admin.” Saat Rina menulis di grup Toko, chatbot memakai persona grup. Pengaturan DM dan grup lain tidak berubah.
 
-**Implementasi tahap pertama.** Instruksi bertingkat berlaku secara bawaan. Pemilik bisa memilih “pakai persona ini saja” dan meminta instruksi yang berlaku beserta asalnya. Lihat [cara instruksi digabungkan](2026-12-18-chatbot-persona-prd.md#cara-instruksi-digabungkan). Tujuh topik berikutnya masih berupa usulan.
+**Implementasi tahap pertama.** Instruksi bertingkat berlaku secara bawaan. Pemilik bisa memilih “pakai persona ini saja” dan meminta instruksi yang berlaku beserta asalnya. Lihat [cara instruksi digabungkan](2026-12-18-chatbot-persona-prd.md#cara-instruksi-digabungkan). Hasil tahap berikutnya tercatat di [rencana pelaksanaan](2026-12-18-control-delivery.md).
 
 ## 2. Pengambilalihan dan kelanjutan percakapan
 
@@ -143,7 +143,7 @@ Pola yang dicatat di [tells.ts](https://github.com/sumioshi/wacrew/blob/bbbd9f91
 
 **Untuk dibahas.** Apa yang dianggap respons pembeli? Apakah balasan manual pemilik, perubahan stok, atau penandaan selesai ikut membatalkan tindak lanjut? Pilih pemicu notifikasi dan jadwal laporan sesuai kebutuhan pemilik.
 
-## Catatan untuk peninjauan kode nanti
+## Catatan sumber dan verifikasi
 
 - Semua tautan berkas WACrew merujuk ke revisi `bbbd9f9`. Control dibandingkan dengan revisi `0543bae`. Peninjauan ini berdasarkan kode sumber. Belum ada pengujian integrasi kedua proyek.
 - WACrew menggunakan TypeScript dan [Baileys ^7.0.2](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/package.json). Control menggunakan Python, JavaScript dan [Baileys 7.0.0-rc14](https://github.com/dhansxd/hermes-whatsapp-control/blob/0543bae8b1bf2c3893f773388bf5b6f652f64dcf/package.json). Tinjau kecocokan fungsi dan pengujian sebelum memilih bagian yang akan diadaptasi. Untuk penggunaan ulang kode, periksa [LICENSE](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/LICENSE) dan [NOTICE](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/NOTICE) WACrew serta pertahankan atribusi yang relevan.

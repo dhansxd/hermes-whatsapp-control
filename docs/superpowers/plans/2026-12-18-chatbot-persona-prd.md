@@ -4,7 +4,7 @@
 
 Status implementasi dan hasil pengujian ada di [rencana WhatsApp Control](2026-12-03-whatsapp-control.md#manual-chatbot-personas).
 
-Lihat juga [usulan mempelajari gaya tulis dari balasan manual](2026-12-18-whatsapp-control-wacrew-prd.md#4-gaya-tulis-dari-pesan-pemilik). Hubungannya dengan instruksi yang ditulis pemilik masih terbuka.
+Lihat juga [cara mempelajari gaya tulis dari balasan manual](2026-12-18-whatsapp-control-wacrew-prd.md#4-gaya-tulis-dari-pesan-pemilik). Profil gaya terapan dibaca sebelum instruksi manual. Instruksi manual pemilik mendapat prioritas.
 
 ## Tujuan
 

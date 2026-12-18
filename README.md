@@ -60,7 +60,11 @@ The window uses elapsed time. Control reads the send time from the WhatsApp mess
 
 DM and group replies start disabled. Set each account's instructions for a personal auto-reply, community FAQ, or store chatbot. DMs and groups can each be set to `off`, `allowlist`, or `all`. The chatbot excludes configured owner identities. Group replies can require a WhatsApp mention or respond to eligible messages directly.
 
-When you reply directly from the linked WhatsApp account in a DM, Control pauses that account and chat for 30 minutes from the latest manual reply. The chatbot also recognizes a DM sender asking to speak to a human and pauses it for the duration configured in `handoff_seconds`. You can ask Hermes to show active pauses, pause or extend one, or resume early. New eligible messages can receive replies after the pause ends. [Hermes Plugin LLM API](https://hermes-agent.nousresearch.com/docs/developer-guide/plugin-llm-access)
+By default, when you reply directly from the linked WhatsApp account in a DM, Control pauses that account and chat for 30 minutes from the latest manual reply. The chatbot also recognizes a DM sender asking to speak to a human and pauses it for the duration configured in `handoff_seconds`. You can ask Hermes to show active pauses, pause or extend one, or resume early. New eligible messages can receive replies after the pause ends. [Hermes Plugin LLM API](https://hermes-agent.nousresearch.com/docs/developer-guide/plugin-llm-access)
+
+### Layanan pelanggan dan iklan
+
+Lihat [panduan perintah DM untuk delapan fitur Control](docs/layanan-pelanggan.md). Pemilik bisa mengatur pengambilalihan, ritme balasan, profil gaya, antrean, produk, iklan, tindak lanjut dan rekap. Pemantauan pelanggan dan laporan harian dimulai hanya saat dipilih.
 
 ### Persona chatbot
 
@@ -73,7 +77,7 @@ Atur gaya balasan lewat DM pemilik di Hermes. Pilih satu atau beberapa kontak, s
 - “Samakan persona Dika dengan Rina.” Hermes menyalin instruksi yang berlaku saat itu. Perubahan berikutnya pada Rina tidak ikut mengubah Dika.
 - “Persona apa yang berlaku untuk Rina?” atau “Hapus persona khusus Rina.”
 
-Chatbot membaca instruksi akun, lalu jenis chat, lalu chat tertentu. Arahan yang lebih khusus diutamakan jika bertentangan. Di grup Toko, Rina mendapat gaya balasan grup Toko. Menghapus aturan khusus mengembalikan aturan yang lebih umum. Mengatur persona tetap mempertahankan izin balas, jadwal, syarat mention, dan jeda manual.
+Chatbot membaca profil gaya yang diterapkan, instruksi akun, lalu jenis chat, lalu chat tertentu. Arahan yang lebih khusus diutamakan jika bertentangan. Di grup Toko, Rina mendapat gaya balasan grup Toko. Menghapus aturan khusus mengembalikan aturan yang lebih umum. Mengatur persona tetap mempertahankan izin balas, jadwal, syarat mention, dan jeda manual.
 
 ### Jadwal WhatsApp
 
@@ -92,7 +96,7 @@ Ask Hermes to change ordinary settings in natural language, or run `configure` w
 hermes whatsapp-control configure shop '{"dm_mode":"allowlist","dm_allowlist":["15550100100"],"group_mode":"off","instructions":"Answer shop questions using the information I provide.","history_limit":0,"handoff_seconds":3600}'
 ```
 
-Use group IDs ending in `@g.us` for `group_allowlist`. `require_mention` defaults to `true` and accepts a boolean or a map of group IDs to booleans. `exclude_chats` adds chats or senders to skip. By default, the chatbot remembers the last 20 individual messages from its exchanges in the current account and chat. A guest message and its reply count as two. An explicit `history_limit` still takes precedence, up to 100, with `0` disabling history. `handoff_seconds: 0` disables handoff when a sender asks to speak to a human.
+Use group IDs ending in `@g.us` for `group_allowlist`. `require_mention` defaults to `true` and accepts a boolean or a map of group IDs to booleans. `exclude_chats` adds chats or senders to skip. By default, the chatbot remembers the last 20 individual messages from its exchanges in the current account and chat. A guest message and its reply count as two. An explicit `history_limit` still takes precedence, up to 100, with `0` disabling history. `handoff_seconds: 0` disables the legacy silent handoff. An explicit `set_handoff` rule can also pause the chatbot and send a closing message.
 
 If you want photos or voice notes to inform the text reply, use `image_enabled` with a compatible model or `voice_enabled` with a local `stt_command` that reads `{input_path}` and prints the transcript. See [the example policy](examples/chatbot-policy.json).
 

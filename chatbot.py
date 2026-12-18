@@ -54,9 +54,9 @@ def _identities(values):
     return {_jid(value) for value in (values or ()) if value}
 
 
-def _chat_key(event):
-    chat = _jid(event["chat"])
-    if event.get("chat_type") == "group":
+def _chat_key(event, *, sender=False):
+    chat = _jid(event.get("sender") if sender else event["chat"])
+    if not sender and event.get("chat_type") == "group":
         return chat
     for candidate in (event.get("sender_alt"), event.get("sender"), chat):
         identity = _jid(candidate)
@@ -141,6 +141,7 @@ class Chatbot:
         self._now = now
         self._last_pruned = 0
         self._chat_locks = WeakValueDictionary()
+        self._group_turns = WeakValueDictionary()
         self._pending = {}
         self._db = sqlite3.connect(db_path)
         self._db.executescript("""
@@ -598,7 +599,7 @@ class Chatbot:
             if (label, target) != (account, chat):
                 continue
             first = batch.events[0]
-            if sender in (peer, _jid(first.get("sender")), _jid(first.get("sender_alt"))):
+            if sender and sender in (peer, _jid(first.get("sender")), _jid(first.get("sender_alt"))):
                 batch.presence(event.get("state"))
 
     def handle_manual_reply(self, event):
@@ -606,12 +607,16 @@ class Chatbot:
                 and event.get("event") == "message" and event.get("live") is True
                 and event.get("from_me") is True and event.get("id")):
             account, chat = event["account"], _jid(event["chat"])
-            pending = [batch for key, batch in self._pending.items() if key[:2] == (account, chat)]
-            if pending:
-                with self._db:
-                    if self._claim(account, chat, event["id"]):
-                        for batch in pending:
-                            batch.interrupt()
+            if not self._flow_rule(account, self._settings_for(account) or {}, chat, ()):
+                return
+            with self._db:
+                if not self._claim(account, chat, event["id"]):
+                    return
+            if queued := self._group_turns.pop((account, chat), None):
+                queued.set()
+            for key, batch in self._pending.items():
+                if key[:2] == (account, chat):
+                    batch.interrupt()
             return
         if (event.get("manual_outbound") is not True or event.get("event") != "message"
                 or event.get("live") is not True or event.get("from_me") is not True
@@ -648,7 +653,16 @@ class Chatbot:
             text = (event.get("text") or "").strip()[:_MAX_TEXT]
         self._set_pause(account, chat, until, manual_event=(event["id"], stamp, text))
 
-    async def handle_event(self, event):
+    def handle_event(self, event):
+        # Capture takeover before create_task queues a group message. A manual
+        # reply can arrive in the same bridge read, before this coroutine runs.
+        interrupted = None
+        if event.get("chat_type") == "group" and isinstance(event.get("account"), str):
+            key = event["account"], _jid(event.get("chat"))
+            interrupted = self._group_turns.setdefault(key, asyncio.Event())
+        return self._receive(event, interrupted)
+
+    async def _receive(self, event, interrupted):
         if not all(isinstance(event.get(key), str) and event[key] for key in ("account", "chat", "id")):
             return
         account = event["account"]
@@ -678,7 +692,7 @@ class Chatbot:
                 if phone:
                     self._link_dm(event, phone)
         chat = self._resolve_chat(account, _chat_key(event))
-        await self._handle_event(event, chat, stamp, aliases)
+        await self._handle_event(event, chat, stamp, aliases, interrupted)
 
     def _flow_rule(self, account, settings, chat, aliases):
         flow = {}
@@ -687,7 +701,7 @@ class Chatbot:
         flow.pop("contact", None)
         return flow if any(flow.values()) else {}
 
-    async def _handle_event(self, event, chat, stamp, aliases):
+    async def _handle_event(self, event, chat, stamp, aliases, interrupted):
         account = event["account"]
         settings = self._settings_for(account)
         if not self._eligible(event, settings):
@@ -718,14 +732,18 @@ class Chatbot:
 
         flow = self._flow_rule(account, settings, chat, aliases)
         sender = chat
-        if flow and event["chat_type"] == "group":
-            sender = self._resolve_chat(account, _chat_key({**event, "chat": event["sender"], "chat_type": "dm"}))
+        if flow and interrupted is not None:
+            if interrupted.is_set():
+                return
+            sender = self._resolve_chat(account, _chat_key(event, sender=True))
         key = account, chat, sender
         active = self._pending.get(key)
         if active and active.generation == generation and active.options == flow and active.append(event):
             return
         lock = self._chat_locks.setdefault(key, asyncio.Lock())
         async with lock:
+            if interrupted is not None and interrupted.is_set():
+                return
             batch = ReplyBatch(event, flow, generation)
             if flow:
                 self._pending[key] = batch
@@ -755,6 +773,12 @@ class Chatbot:
                 media_note = "The attachment could not be processed. Do not infer its contents. Ask for text or a resend if needed."
         return body, image, media_note
 
+    def _can_answer(self, batch, chat, aliases):
+        account = batch.events[0]["account"]
+        return (not batch.interrupted
+                and self._flow_rule(account, self._settings_for(account) or {}, chat, aliases) == batch.options
+                and all(self._can_reply(event, chat, batch.generation) for event in batch.events))
+
     async def _respond(self, batch, chat, aliases):
         first = batch.events[0]
         account = first["account"]
@@ -773,17 +797,20 @@ class Chatbot:
                     contents.append(await self._content(event, settings, chat, generation))
                     if flow.get("mark_read") and not batch.interrupted and self._can_reply(event, chat, generation):
                         await self._signal(event, "mark_read", source_id=event["id"])
-                if batch.interrupted or not self._can_reply(first, chat, generation):
-                    return
                 if flow.get("typing") and not typing:
+                    if not self._can_answer(batch, chat, aliases):
+                        return
                     typing = True
                     await self._signal(first, "presence", state="composing")
                 if len(contents) != len(batch.events):
                     continue
+                if not self._can_answer(batch, chat, aliases):
+                    return
                 await self._answer(batch, chat, aliases, settings, contents)
                 if batch.sending or len(contents) == len(batch.events):
                     return
         finally:
+            batch.interrupt()
             if typing:
                 await self._signal(first, "presence", state="paused")
 
@@ -844,30 +871,29 @@ class Chatbot:
         try:
             result = await self._complete_reply(instructions=instructions, input=input_blocks, **options)
         except Exception:
-            if not images or not self._can_reply(event, chat, generation):
+            if not images:
                 raise
-            if batch.interrupted or len(contents) != len(batch.events):
+            if not self._can_answer(batch, chat, aliases) or len(contents) != len(batch.events):
                 return
             result = await self._complete_reply(
                 instructions=instructions + " The image was unavailable. Do not infer what it shows. Ask for a written description.",
                 input=input_blocks[:1], **options,
             )
-        await batch.wait()
-        if batch.interrupted or len(contents) != len(batch.events):
-            return
-        latest = self._settings_for(account) or {}
-        if self._flow_rule(account, latest, chat, aliases) != flow:
+        if flow:
+            # Admit bridge events already queued when the model returned.
+            await asyncio.sleep(0)
+            await batch.wait()
+        if len(contents) != len(batch.events) or not self._can_answer(batch, chat, aliases):
             return
         answer = result.parsed
         if not isinstance(answer, dict) or set(answer) != {"action", "text"} or not isinstance(answer["text"], str):
-            return
-        if not all(self._can_reply(item, chat, generation) for item in batch.events):
             return
         reply = answer["text"].strip()[:_MAX_TEXT]
         if answer["action"] == "silent" and flow.get("allow_silent"):
             self._remember(account, chat, ("user", body or "[image]"))
             return
         if answer["action"] == "handoff" and allow_handoff:
+            latest = self._settings_for(account) or {}
             if self._handoff_rule(account, latest, chat, aliases) != handoff:
                 return
             if "seconds" in handoff:
@@ -881,12 +907,11 @@ class Chatbot:
         batch.sending = True
         parts = reply.split("\n\n", 3) if flow.get("multipart") else [reply]
         turns = [("user", body or "[image]")]
-        for index, part in enumerate(part.strip() for part in parts if part.strip()):
+        for index, part in enumerate(filter(None, map(str.strip, parts))):
             if index:
+                await asyncio.sleep(0)
                 await batch.wait(flow.get("part_delay_ms", 0))
-                latest = self._settings_for(account) or {}
-                if (batch.interrupted or self._flow_rule(account, latest, chat, aliases) != flow
-                        or not all(self._can_reply(item, chat, generation) for item in batch.events)):
+                if not self._can_answer(batch, chat, aliases):
                     return
             await self._deliver_text(account, event["chat"], part)
             if self._pause_state(account, chat)[1] != generation:

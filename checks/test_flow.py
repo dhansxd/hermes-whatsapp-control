@@ -234,3 +234,71 @@ class ReplyFlowTest(ControlFixture):
         self.assertIn("silent", choices[0])
         self.assertNotIn("silent", choices[1])
         self.assertEqual([args["text"] for _, _, args in self.sent], ["One\n\nTwo"])
+
+    async def test_flow_group_interruption_also_cancels_waiting_and_not_started_requests(self):
+        self.service.accounts["shop"].update(group_mode="all", require_mention=False)
+        await self.call("set_flow", chat=self.group, multipart=True)
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def delayed(**kwargs):
+            started.set()
+            await finish.wait()
+            return self.model.return_value
+
+        self.model.side_effect = delayed
+        self.service.on_event(self.event("active", "First", self.group))
+        await asyncio.wait_for(started.wait(), 1)
+        self.service.on_event(self.event("waiting", "Second", self.group))
+        await asyncio.sleep(0)
+        self.service.on_event(self.event("queued", "Third", self.group, sender=self.b))
+        self.service.on_event(self.event("manual", "Handled", self.group, manual_group=True, from_me=True))
+        finish.set()
+        await self.burst()
+        self.assertFalse(self.sent)
+        await self.receive("fresh", "Another question", self.group)
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_flow_new_input_during_typing_cleanup_starts_a_new_turn(self):
+        self.service.accounts["shop"].update(dm_mode="all")
+        await self.call("set_flow", chat=self.a, batch_ms=5, typing=True, allow_silent=True)
+        self.model.side_effect = [SimpleNamespace(parsed={"action": "silent", "text": ""}), self.model.return_value]
+
+        async def next_message(op, account, args=None):
+            if op == "presence" and args["state"] == "paused" and len(self.messages()) == 1:
+                self.service.on_event(self.event("new", "Masih ada?"))
+                await asyncio.sleep(0)
+            return await self.transport(op, account, args)
+
+        self.service.bridge.call = next_message
+        await self.burst(self.event("thanks", "Makasih"))
+        self.assertEqual([m["current_message"] for m in self.messages()], ["Makasih", "Masih ada?"])
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_flow_final_bridge_update_during_generation_replaces_answer_before_send(self):
+        self.service.accounts["shop"].update(dm_mode="all")
+        await self.call("set_flow", chat=self.a, presence_ms=50)
+
+        async def changed(**kwargs):
+            if len(self.messages()) == 1:
+                self.service.on_event(self.event("late", "Hitam"))
+                return SimpleNamespace(parsed={"action": "reply", "text": "Stale"})
+            return self.model.return_value
+
+        self.model.side_effect = changed
+        await self.burst(self.event("first", "Vario"))
+        self.assertEqual([args["text"] for _, _, args in self.sent], ["Ready."])
+        self.assertEqual(self.messages()[-1]["current_message"], "Vario\nHitam")
+
+    async def test_flow_manual_interruption_while_signalling_cancels_model_and_outbound(self):
+        self.service.accounts["shop"].update(dm_mode="all")
+        await self.call("set_flow", chat=self.a, typing=True)
+
+        async def interrupted(op, account, args=None):
+            if op == "presence" and args["state"] == "composing":
+                self.service.on_event(self.event("human", "Handled", from_me=True, manual_outbound=True))
+            return await self.transport(op, account, args)
+
+        self.service.bridge.call = interrupted
+        await self.receive("guest", "Private question")
+        self.assertFalse(self.sent)
+        self.assertFalse(self.messages())

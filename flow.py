@@ -24,7 +24,7 @@ class ReplyBatch:
             self.interrupt()
             return False
         # Longer streams form another batch under the sender's lock.
-        if not self.interval or len(self.events) >= 12:
+        if not (self.interval or self.options.get("presence_ms")) or len(self.events) >= 12:
             return False
         self.events.append(event)
         self.quiet_at = min(self.deadline, time.monotonic() + self.interval)

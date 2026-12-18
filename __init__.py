@@ -34,7 +34,7 @@ SCHEMA = {
         "Use update_customer for state, notes, labels and product agreements. With draft_context write the draft only in this owner DM. "
         "Use link_catalog with catalog to share a named catalogue across chosen accounts, unlink_catalog to detach, "
         "catalogs to list links. To share old private items pass product_ids when linking their original account. Other accounts see Catalog/ID. set_pricing with pricing targets product_id, catalog "
-        "or the account. Use save_product to merge catalogue fields. Only selected public facts reach buyers via set_sales. "
+        "or the account. Use save_product to merge catalogue fields. Map product.sources by name to kind, fields, match and optional interval_seconds/live. primary_sources maps field to preferred name. refresh_products checks selected product_ids now. Only selected public facts reach buyers via set_sales. "
         "set_inbox and set_sales use chat, chats or their scope. Neither grants replies. "
         "For saved ads add product_id to send_text, send_media or post_status and optional audience_name instead of chats. "
         "set_audience saves chats. set_sales with ad_only limits group replies to direct ad quotes. "
@@ -297,7 +297,7 @@ def register(ctx):
     def adapter_factory(config):
         from .adapter import ControlAdapter
 
-        return ControlAdapter(config, root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation))
+        return ControlAdapter(config, root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation), dispatch=getattr(ctx,"dispatch_tool",None))
 
     ctx.register_platform(
         name="whatsapp_control", label="WhatsApp Control", adapter_factory=adapter_factory,

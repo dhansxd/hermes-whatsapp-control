@@ -13,10 +13,11 @@ logger = logging.getLogger(__name__)
 
 
 class ControlAdapter(BasePlatformAdapter):
-    def __init__(self, config, root, llm, active):
+    def __init__(self, config, root, llm, active, dispatch=None):
         super().__init__(config, Platform("whatsapp_control"))
         self.root = root
         self.llm = llm
+        self.dispatch = dispatch
         self.active = active
         self.worker = None
         self.shutdown = None
@@ -25,7 +26,7 @@ class ControlAdapter(BasePlatformAdapter):
 
     async def connect(self, *, is_reconnect=False):
         if self.worker is None or self.worker.done():
-            self.worker, self.shutdown = await start_worker(self.root, self.llm, self.active)
+            self.worker, self.shutdown = await start_worker(self.root, self.llm, self.active, dispatch=self.dispatch)
             self.disconnecting = False
             self._mark_connected()
             self.worker.add_done_callback(self.worker_stopped)

@@ -61,7 +61,7 @@ class AccountControlTest(ControlFixture):
         self.assertEqual(self.service.accounts["branch"]["dm_allowlist"], [self.b])
         self.assertEqual(self.service.accounts["other"], {})
         await self.call("configure", account_chats=selected, policy={"dm_mode": "allowlist", "group_mode": "allowlist"})
-        self.assertCountEqual(self.service.accounts["shop"]["dm_allowlist"], [self.lid,self.a])
+        self.assertCountEqual(self.service.accounts["shop"]["dm_allowlist"], [self.a])
         self.assertEqual(self.service.accounts["shop"]["group_allowlist"], [self.group])
         self.assertEqual(self.service.accounts["branch"]["dm_allowlist"], [self.b])
         self.assertEqual(self.service.accounts["branch"]["group_allowlist"], [])
@@ -307,3 +307,44 @@ class AccountControlTest(ControlFixture):
         self.assertLess(calls.index("logout"),calls.index("disconnect"))
         results=json.loads(writer.write.call_args.args[0])["result"]
         self.assertTrue(any(x["account"]=="pending" and not x["remote_unlinked"] for x in results))
+
+    async def test_scoped_permission_does_not_follow_reassigned_lid(self):
+        await self.call("configure", account_chats={"shop": [self.lid]}, policy={"dm_mode": "allowlist"})
+        await self.receive("a", "Halo", self.lid)
+        self.assertEqual(len(self.sent), 1)
+        await self.receive("b", "Halo", self.lid, sender_alt=self.b)
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_disconnected_cli_during_purge_still_removes_pending_account(self):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+        ready, logout, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        calls = []
+        async def bridge(op, account, args=None):
+            if account == "pending":
+                calls.append(op)
+                if op == "pair":
+                    ready.set()
+                    await asyncio.Event().wait()
+                if op == "logout":
+                    logout.set()
+                    await release.wait()
+            return {"remote_unlink_confirmed": True}
+        self.service.bridge.call = bridge
+        def request(action, args):
+            reader, writer = asyncio.StreamReader(), MagicMock()
+            writer.drain = AsyncMock()
+            reader.feed_data((json.dumps({"action": action, "args": args})+"\n").encode())
+            return reader, writer, asyncio.create_task(self.service.request(reader, writer))
+        reader, _, scan = request("pair", {"account": "pending"})
+        await asyncio.wait_for(ready.wait(), 1)
+        _, writer, purge = request("purge", {})
+        await asyncio.wait_for(logout.wait(), 1)
+        reader.feed_eof()
+        await asyncio.sleep(.01)
+        release.set()
+        await asyncio.wait_for(purge, 1)
+        await asyncio.gather(scan, return_exceptions=True)
+        self.assertEqual(calls[-3:], ["logout", "disconnect", "remove_account"])
+        results = json.loads(writer.write.call_args.args[0])["result"]
+        self.assertTrue(any(x["account"]=="pending" and x["remote_unlinked"] for x in results))

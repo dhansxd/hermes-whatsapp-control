@@ -47,6 +47,13 @@ def _public(item):
     data = {k: item[k] for k in PUBLIC if isinstance(item.get(k), (str, int, float))}
     if isinstance(item.get("specs"), dict):
         data["specs"] = {k:v for k,v in item["specs"].items() if isinstance(v, (str, int, float))}
+    missing = set(item.get("unverified_fields",()))
+    for field in missing:
+        data.pop(field,None)
+    if missing & {"stock","availability"}:
+        data["availability"] = "unverified"
+    if missing & {"cost","fee"} and "fixed" not in item.get("applied_pricing",{}):
+        data.pop("price",None)
     return data
 
 
@@ -215,12 +222,22 @@ class Products:
         when = time.time() if checked is None else checked
         for name in updates.keys() & {"stock","cost","price","availability","fee","warranty","variant",
                                       "name","sku","specs","quality","description","condition","unit"}:
-            facts[name] = {"source":source, "at":when}
+            facts[name] = {"source":source[name] if isinstance(source,dict) else source, "at":when}
         data = {**previous, **updates, "provenance":facts}
+        if "sources" in updates:
+            sources = data["sources"]
+            if not isinstance(sources,dict) or any(not isinstance(spec,dict) or
+                    not isinstance(spec.get("fields"),dict) or not spec["fields"] or
+                    set(spec["fields"]) - set(PUBLIC) - {"cost","fee"} or
+                    not isinstance(spec.get("interval_seconds",0),(int,float)) or spec.get("interval_seconds",0)<0
+                    for spec in sources.values()):
+                raise ValueError("Map source fields to public product facts, fee or cost.")
+            data["unverified_fields"] = sorted({k for spec in sources.values() for k in spec["fields"]})
+            data["source_status"] = {}
         if data.get("pricing"):
             selling_price(data, data["pricing"])
         for key in ("cost", "fee", "stock"):
-            if data.get(key) is not None:
+            if key in updates and data.get(key) is not None:
                 data[key] = int(_money(data[key]))
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO products VALUES(?,?,?)",
@@ -255,7 +272,7 @@ class Products:
                                USING(account,chat,sender,product) WHERE account=? AND chat=? AND sender=?""",
                                (account, chat, sender)).fetchone() or (None, None)
 
-    def select(self, account, chat, sender, rule, body, quoted=None):
+    def select(self, account, chat, sender, rule, body, quoted=None, *, retain_empty=False):
         ids = rule.get("product_ids", [])
         if not ids and not quoted:
             return {}
@@ -272,7 +289,7 @@ class Products:
         scores = {name: _score(value, words, body) for name, value in items.items()}
         best = max(scores.values())
         if not any(best):
-            if words - _FOLLOWUP:
+            if (not words and not retain_empty) or words - _FOLLOWUP - {w for w in words if w.isdecimal()}:
                 return {}
             previous, _ = self.interest(account, chat, sender)
             return {previous:items[previous]} if previous in items else items
@@ -280,7 +297,7 @@ class Products:
 
     def context(self, account, chat, sender, rule, body, quoted=None, *, retain=True):
         key = account, chat, sender
-        items = self.select(*key, rule, body, quoted)
+        items = self.select(*key, rule, body, quoted, retain_empty=not retain)
         if not items:
             return {}
         selected = list(items)

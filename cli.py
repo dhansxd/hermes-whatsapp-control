@@ -187,7 +187,7 @@ def run(ctx, entry, args):
             st = Path(entry).stat()
             generation = (st.st_dev, st.st_ino)
 
-            run_service(root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation))
+            run_service(root, ctx.llm, lambda: active_install(entry, ctx.plugin_id, generation), dispatch=getattr(ctx,"dispatch_tool",None))
         elif args.action in {"pair", "repair"}:
             account = pairing_name(args.account)
             show(asyncio.run(pair_in_terminal(ctx, entry, root, args.action, account)))

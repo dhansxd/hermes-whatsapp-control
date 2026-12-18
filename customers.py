@@ -169,6 +169,17 @@ class Customers:
         retain = retain and bool(_limit(self.bot._settings_for(account))) and not self._excluded(account, chat, event=event)
         return self.products.context(*self.key(account, chat, sender), rule, body, event.get("_ad"), retain=retain)
 
+    async def refresh(self, event, chat, body):
+        account = event["account"]
+        rule = self.rule(account, chat, "sales")
+        sender = _chat_key(event, sender=True) if chat.endswith("@g.us") else ""
+        if event.get("_ad") and "product_ids" not in rule:
+            rule["product_ids"] = [event["_ad"]]
+        items = self.products.select(*self.key(account,chat,sender), rule, body, event.get("_ad"))
+        for key, item in items.items():
+            if item.get("sources"):
+                await self.sources.refresh(account,key)
+
     async def notify(self, event, chat, body):
         account = event["account"]
         watched = self.rule(account, chat, "sales").get("notify_on", ())

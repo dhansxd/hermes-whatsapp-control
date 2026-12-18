@@ -704,6 +704,17 @@ class Chatbot:
                      or any(scope == "dm" or scope.endswith(("@s.whatsapp.net", "@lid"))
                             for scope in settings.get("reply_schedules", {})))):
             self._link_dm(event, _chat_key(event))
+            # A scoped permission belongs to a phone, even when only its LID arrived.
+            raw = _jid(event["chat"])
+            if (settings.get("dm_mode") == "allowlist" and self._persona_directory
+                    and raw.endswith("@lid") and not event.get("sender_alt")):
+                try:
+                    contacts = await self._persona_directory(account, raw, False)
+                except ValueError:
+                    return
+                phone = next((jid for jid in contacts if jid.endswith("@s.whatsapp.net")), None)
+                if phone:
+                    self._link_dm(event, phone)
         if not self._eligible(event, settings):
             return
         stamp = event.get("timestamp") or self._now()
@@ -868,6 +879,11 @@ class Chatbot:
                 await self._signal(first, "presence", state="paused")
 
     async def _answer(self, batch, chat, aliases, settings, contents):
+        if self.customers and settings.get("sales"):
+            body = "\n".join(text for text, _, _ in contents if text)[-_MAX_TEXT:]
+            await self.customers.refresh(batch.events[-1],chat,body)
+            if len(contents) != len(batch.events) or not self._can_answer(batch,chat,aliases):
+                return
         # Regenerate only before the first bubble, within the normal response time budget.
         deadline = time.monotonic() + 45
         while await self._compose(batch, chat, aliases, settings, contents):
@@ -927,7 +943,7 @@ class Chatbot:
         if self.customers and settings.get("sales"):
             context = self.customers.context(event, chat, body)
             if context:
-                instructions += (" Use current product facts over old messages. Zero stock or sold means unavailable. Clarify ambiguous products. "
+                instructions += (" Use current product facts over old messages. Zero stock or sold means unavailable. Unverified means the check did not confirm availability, never assume available or sold. Clarify ambiguous products. "
                                  "Do not invent missing facts or confirm a payment from buyer claims.")
                 message["sales"] = context
             for source, (text, _, _) in zip(batch.events, contents):

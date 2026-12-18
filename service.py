@@ -18,6 +18,7 @@ from weakref import WeakValueDictionary
 
 from .chatbot import Chatbot
 from .customers import Customers, customer_job
+from .live_catalog import LiveCatalog
 from .followups import Followups
 from .operations import DEFERRED_FOR_CONNECTION, OperationLedger
 from .reply_schedule import WALL_CLOCK, get_local_time, make_run_time, make_schedule
@@ -190,7 +191,7 @@ def results_list(status, key):
 
 
 class Service:
-    def __init__(self, root, llm, is_active, *, stop=None):
+    def __init__(self, root, llm, is_active, *, stop=None, dispatch=None):
         self.root = root
         self.active = is_active
         self.stop = stop if stop is not None else asyncio.Event()
@@ -219,6 +220,7 @@ class Service:
                            profile_home=root.parent.parent, persona_directory=self.inbound_persona_aliases)
         self.customers = self.bot.customers = Customers(
             self.bot, self.db, lambda: (jid for label in self.accounts for jid in self.identities(label)))
+        self.customers.sources = LiveCatalog(self.customers.products, root.parent.parent, dispatch, self.is_active)
         self.followups = Followups(self)
 
     def is_active(self):
@@ -588,6 +590,13 @@ class Service:
     async def account_read(self, account, action, args):
         if action == "report":
             return self.followups.report(account, time.time(), args.get("timezone"))
+        if action == "refresh_products":
+            keys = args.get("product_ids") or ["*"]
+            if keys == ["*"]:
+                keys = list(self.customers.products.list(account))
+            for key in keys:
+                await self.customers.sources.refresh(account,key,mode="manual")
+            return {key:self.customers.products.get(account,key).get("source_status",{}) for key in keys}
         if action in CUSTOMER_READ:
             return self.customers.read(account, action, await self.customer_target(account, args), whatsapp_id)
         if action == "learn_style":
@@ -878,7 +887,9 @@ class Service:
                 jobs = account_jobs[account]
                 if action == "configure" and (targets_dm := jobs[0]["policy"].get("dm_allowlist")):
                     aliases = await self.resolve_dm_targets(account, targets_dm, contact_lists)
-                    jobs[0]["policy"]["dm_allowlist"] = sorted({jid for ids in aliases.values() for jid in ids})
+                    jobs[0]["policy"]["dm_allowlist"] = sorted({
+                        next((jid for jid in ids if jid.endswith("@s.whatsapp.net")), target)
+                        for target, ids in aliases.items()})
             if action == "update_customer":
                 operations[account] = [await self.customer_target(account, jobs[0])]
                 continue
@@ -1012,7 +1023,7 @@ class Service:
         settings = self.accounts.get(account, {})
         needs_phone = target.endswith("@lid") and not has_alternate
         if not (not has_alternate and settings.get("handoffs")) and not (
-                needs_phone and (settings.get("flows") or settings.get("sales"))) and not any(
+                needs_phone and (settings.get("flows") or settings.get("sales") or settings.get("dm_mode") == "allowlist")) and not any(
                 key.endswith("@lid") and rule.get("contact") == key or needs_phone and key.endswith("@s.whatsapp.net")
                    for name in ("personas", "handoffs", "styles", "flows", "sales") for key, rule in settings.get(name, {}).items()):
             return ()
@@ -1628,7 +1639,8 @@ class Service:
                             await reader.read(1)
                         except OSError:
                             pass
-                        client.cancel()
+                        if not client.cancelling():
+                            client.cancel()
                     monitor = asyncio.create_task(cancel_when_closed())
                     try:
                         if action == "pair":
@@ -1652,7 +1664,8 @@ class Service:
                         try:
                             pending = list(self.qr_writer.items())
                             for _, (_, _, task) in pending:
-                                task.cancel()
+                                if not task.cancelling():
+                                    task.cancel()
                             await asyncio.gather(*(task for _, (_, _, task) in pending), return_exceptions=True)
                             result = [await self.unlink(account) for account in list(self.accounts)]
                             result.extend(self.pending_unlinks)
@@ -1710,6 +1723,8 @@ class Service:
             if reconnect:
                 background += [asyncio.create_task(self.connect(account)) for account in self.accounts]
             background.append(asyncio.create_task(self.watch_schedules()))
+            if reconnect:
+                background.append(asyncio.create_task(self.customers.sources.watch(self.accounts)))
             if started is not None:
                 started.set_result(self)
             await self.stop.wait()
@@ -1719,7 +1734,8 @@ class Service:
                 server.close()
             tasks = list(self.jobs | self.clients) + background
             for task in tasks:
-                task.cancel()
+                if not task.cancelling():
+                    task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             if server:
                 await server.wait_closed()
@@ -1740,7 +1756,7 @@ class WorkerBusy(RuntimeError):
     pass
 
 
-async def run_worker(root, llm, active, *, started=None, stop=None, reconnect=True, signals=False):
+async def run_worker(root, llm, active, *, started=None, stop=None, reconnect=True, signals=False, dispatch=None):
     # This lock also serializes state cleanup against startup.
     lock_dir = private_dir(socket_dir(root))
     with (lock_dir / "lock").open("a", encoding="utf-8") as lock:
@@ -1753,7 +1769,7 @@ async def run_worker(root, llm, active, *, started=None, stop=None, reconnect=Tr
         if reconnect and not control_configured(root):
             raise RuntimeError("Run hermes whatsapp-control setup first.")
         private_dir(root)
-        worker = Service(root, llm, active, stop=stop)
+        worker = Service(root, llm, active, stop=stop, dispatch=dispatch)
         loop = asyncio.get_running_loop()
         handlers = (signal.SIGINT, signal.SIGTERM) if signals else ()
         for sig in handlers:
@@ -1765,10 +1781,10 @@ async def run_worker(root, llm, active, *, started=None, stop=None, reconnect=Tr
                 loop.remove_signal_handler(sig)
 
 
-async def start_worker(root, llm, active, *, reconnect=True):
+async def start_worker(root, llm, active, *, reconnect=True, dispatch=None):
     started = asyncio.get_running_loop().create_future()
     stop = asyncio.Event()
-    worker = asyncio.create_task(run_worker(root, llm, active, started=started, stop=stop, reconnect=reconnect))
+    worker = asyncio.create_task(run_worker(root, llm, active, started=started, stop=stop, reconnect=reconnect, dispatch=dispatch))
     try:
         await asyncio.wait((worker, started), return_when=asyncio.FIRST_COMPLETED)
         if worker.done():
@@ -1790,5 +1806,5 @@ async def start_worker(root, llm, active, *, reconnect=True):
     return worker, shutdown
 
 
-def run_service(root, llm, active):
-    asyncio.run(run_worker(root, llm, active, signals=True))
+def run_service(root, llm, active, *, dispatch=None):
+    asyncio.run(run_worker(root, llm, active, signals=True, dispatch=dispatch))

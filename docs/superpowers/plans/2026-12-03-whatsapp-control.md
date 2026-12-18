@@ -30,6 +30,8 @@ The archive of [`6fb580b`](https://github.com/dhansxd/hermes-whatsapp-control/co
 
 These checks use synthetic owners, guest messages, directories and model responses. They verify what the plugin passes to the provider. Style compliance by a particular model and delivery to real contacts remain untested.
 
+**Installed verification.** [GitHub Actions](https://github.com/dhansxd/hermes-whatsapp-control/actions/runs/50340064857) passed on [`5c60cc1`](https://github.com/dhansxd/hermes-whatsapp-control/commit/5c60cc164017a7c1771634ed1dcf98091cebca02), which adds documentation to `6fb580b`. On Hermes 1.0.6 (`bfc3c81caa`), replacing the enabled plugin with `--force --yes-deps` left the Node packages missing. The native disable and interactive pinned install with `--enable` restored the packages. Plugin validation and all ten synthetic persona tests passed in the installed tree. Both WhatsApp adapters reconnected after a gateway restart. Checksums of the Hermes configuration, Control setup and account settings were unchanged.
+
 ## Recovery of a linked device
 
 On 4 December 2026 at 20.44 WIB, the owner tool reported the account offline while the worker was running. An ordinary Hermes gateway restart reconnected the same stored device without a QR. The original disconnect code was unavailable in `fdcd6b1`. Fixtures reproduced permanent disconnection after a socket creation error, generic Baileys code 500, and a startup deadline. The candidate retries from the saved session in the existing bridge loop, reports the connection code, and preserves the stop on explicit logout. A server QR challenge reports pairing required without starting a pairing flow.

@@ -126,6 +126,8 @@ If purge reports `remote_unlinked: false`, remove the matching companion in **Li
 
 For an unpinned install, use `hermes plugins update hermes-whatsapp-control`. For a pinned install, use `hermes plugins install OWNER/REPO --force --ref NEW_FULL_COMMIT_SHA`. Follow Hermes's reload instructions for the gateway-hosted worker. For a standalone worker, run `hermes whatsapp-control serve` from the updated installation after the old worker stops. When upgrading from a version that used a terminal worker, stop that worker once before handing it to the gateway. [Hermes plugin management](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
 
+**Pinned upgrades on Hermes 1.0.6.** A forced replacement of an enabled plugin can skip Node dependencies. If Control fails to start and the installed plugin has no `node_modules`, run `hermes plugins disable hermes-whatsapp-control`, then `hermes plugins install dhansxd/hermes-whatsapp-control --ref NEW_FULL_COMMIT_SHA --force --enable` in an interactive terminal. Accept the Node dependency prompt. Check `hermes whatsapp-control status` after the gateway reloads. This keeps the existing linked device.
+
 The first v0.2.0 start associates an existing transport database with the profile path. Start it in the original profile first. To use a copy at a different path, keep the original pairing with the original profile, purge the copied plugin data, then set up and link a new companion in the copy. Pending v0.1.0 sends have no stored WhatsApp receipt ID and must be checked in WhatsApp before being sent again.
 
 ## Data handling

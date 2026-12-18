@@ -588,6 +588,16 @@ async function openSocket(entry) {
   socket.ev.on('messaging-history.set', ({ contacts }) => {
     if (boundSocket(entry, socket) && !entry.stagedAuth) updateContacts(entry.account, contacts?.filter((contact) => contact.name));
   });
+  // Baileys drains its decryption queue asynchronously after the offline marker.
+  // Only peer and timestamp are needed to invalidate a pending follow-up.
+  socket.ws.on('CB:message', ({ attrs }) => {
+    if (!attrs || !boundSocket(entry, socket) || entry.stagedAuth) return;
+    const chat = normalized(attrs.recipient || attrs.from);
+    if (!lidJid.test(chat) && !phoneJid.test(chat)) return;
+    const alternate = attrs.recipient ? attrs.peer_recipient_pn || attrs.recipient_lid : attrs.sender_pn || attrs.sender_lid;
+    output({ event: 'activity', account: entry.account, chat, timestamp: Number(attrs.t) || Math.floor(Date.now()/1000),
+      sender_alt: normalized(alternate) || contactAlias(entry.account, chat) });
+  });
   socket.ev.on('messages.upsert', (data) => {
     if (boundSocket(entry, socket) && !entry.stagedAuth) handleMessages(entry, data);
   });

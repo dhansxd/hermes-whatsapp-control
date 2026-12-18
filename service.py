@@ -233,6 +233,9 @@ class Service:
 
     def on_event(self, event):
         account = event.get("account")
+        if event.get("event") == "activity":
+            self.followups.activity(account, (event.get("chat"),event.get("sender_alt")),event.get("timestamp"))
+            return
         if event.get("event") == "sync_ready":
             self.followups.synced.add(account)
             self.schedule_changed.set()
@@ -828,6 +831,8 @@ class Service:
                     raise ValueError("No WhatsApp groups are available for this account.")
                 operations[account] = [{**jobs[0], "chat": jid} for jid in sorted(groups)]
                 continue
+            if conditional and any(jid.endswith("@g.us") for jid in targets):
+                raise ValueError("A conditional buyer follow-up needs the buyer's DM.")
             if not targets or not any(not target.endswith("@g.us") for target in targets):
                 operations[account] = jobs
                 continue
@@ -859,8 +864,6 @@ class Service:
                 operations[account] = [{**jobs[0], "aliases": sorted(identities - {chat})}]
                 continue
             selected = unique_recipients(recipients, aliases)
-            if conditional and any(jid.endswith("@g.us") for jid in selected):
-                raise ValueError("A conditional buyer follow-up needs the buyer's DM.")
             if action == "post_status":
                 operations[account] = [{**jobs[0], "audience": list(selected.values()), "_effect": sorted(selected)}]
             else:
@@ -1221,7 +1224,7 @@ class Service:
                         if job.get("_condition") and account not in self.followups.synced and (recovering or available):
                             waiting = True
                             continue
-                        skip = self.followups.skip_reason(account, operation_id, job)
+                        skip = await self.followups.skip_reason(account, operation_id, job)
                         result = await self.ledger.run(action, account, payload, operation_id, call,
                                                        skip_reason=skip,
                                                        available=available, target=target, turn=turn,
@@ -1234,10 +1237,11 @@ class Service:
                                 self.db.execute("""UPDATE customer_messages SET role='edited', body=?
                                     WHERE account=? AND chat=? AND id=? AND role!='guest'""",
                                     (payload["text"], account, self.bot._resolve_chat(account,target), payload["source_id"]))
-                        elif (action in {"send_text", "send_media"} and result.get("status") == "accepted"
-                              and self.accounts.get(account, {}).get("trackings")):
-                            self.customers.sent(account, target, (payload.get("quote_key") or {}).get("participant"),
-                                                result["message_id"], payload.get("text") or payload.get("caption"), "owner")
+                        elif action in {"send_text", "send_media"} and result.get("status") == "accepted":
+                            self.followups.activity(account, (target, job.get("_effect")), time.time())
+                            if self.accounts.get(account, {}).get("trackings"):
+                                self.customers.sent(account, target, (payload.get("quote_key") or {}).get("participant"),
+                                                    result["message_id"], payload.get("text") or payload.get("caption"), "owner")
             results = self.ledger.status(operation_id)
             if scheduled and not waiting:
                 if any(receipt["state"] in {"unconfirmed", "partial"} for receipt in results):

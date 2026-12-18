@@ -92,3 +92,30 @@ class FollowupTest(ControlFixture):
             self.service.bot._now = lambda: now+offset
             await self.receive(str(offset),"Hi",timestamp=now+offset)
         self.assertEqual(len(self.sent),2)
+
+    async def test_followup_offline_metadata_arrives_before_decrypted_video(self):
+        await self.plan(chat=self.a)
+        self.service.on_event({"event":"activity","account":"shop","chat":self.lid,
+                               "sender_alt":self.a,"timestamp":int(time.time())})
+        self.sync()
+        await self.service.dispatch_scheduled(self.when)
+        self.assertFalse(self.sent)
+
+    async def test_followup_group_cannot_fall_through_to_an_unconditional_ad(self):
+        with self.assertRaisesRegex(ValueError,"DM"):
+            await self.plan(chat=self.group)
+
+    async def test_followup_skips_changed_lid_and_owner_sends_to_same_contact(self):
+        self.sync()
+        await self.plan(chat=self.lid)
+        async def moved(op,account,args=None):
+            if op=="contacts":
+                return [{"id":self.lid,"phone":self.b}]
+            return await self.transport(op,account,args)
+        self.service.bridge.call=moved
+        await self.service.dispatch_scheduled(self.when)
+        self.assertEqual(self.sent,[])
+        await self.plan(chat=self.a)
+        await self.call("send_text",chat=self.a,text="manual via owner tool")
+        await self.service.dispatch_scheduled(self.when)
+        self.assertEqual(len(self.sent),1)

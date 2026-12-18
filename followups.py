@@ -42,13 +42,20 @@ class Followups:
         return {"since":int(time.time()), "peers":sorted(peers), "phone":phone,
                 "last_id":item.get("last_id"), "product":product or interest}
 
-    def skip_reason(self, account, operation, job):
+    async def skip_reason(self, account, operation, job):
         if job.get("_owner_reminder"):
             if self.service.bot_settings(account).get("_owner_dm") != job["chat"]:
                 return "Owner destination changed."
         rule = job.get("_condition")
         if not rule:
             return
+        if job["chat"].endswith("@lid"):
+            try:
+                current = await self.service.customer_target(account, {"chat":job["chat"]})
+            except (OSError, RuntimeError, ValueError):
+                return "Unable to verify current buyer."
+            if current["chat"] != rule["phone"]:
+                return "Buyer identity changed."
         changed, = self.db.execute("""SELECT MAX(changed) FROM followup_watch
             WHERE operation=? AND account=? AND target=?""", (operation, account, job["chat"])).fetchone()
         if changed != 0:
@@ -60,7 +67,7 @@ class Followups:
         current = customers.inbox._get((account,chat,""))
         if current.get("last_id") != rule["last_id"] or current.get("state") == "waiting_owner":
             return "Customer conversation has changed."
-        if current.get("state") == "done" and (current.get("last_id") or "closed" in current):
+        if current.get("state") == "done" and (current.get("last_id") or current.get("closed")):
             return "Customer conversation closed."
         if rule.get("product"):
             item = customers.products.get(account,rule["product"])

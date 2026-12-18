@@ -569,6 +569,9 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.bot.close()
         path = self.directory / "chatbot.sqlite"
         with closing(sqlite3.connect(path)) as legacy, legacy:
+            # Recreate the original four-column schema including its positional insert.
+            if "requested" in {row[1] for row in legacy.execute("PRAGMA table_info(pauses)")}:
+                legacy.execute("ALTER TABLE pauses DROP COLUMN requested")
             legacy.execute("ALTER TABLE pauses DROP COLUMN changed_at")
             legacy.execute("ALTER TABLE pauses DROP COLUMN resumed_at")
             legacy.execute("INSERT INTO pauses VALUES (?, ?, ?, ?)",

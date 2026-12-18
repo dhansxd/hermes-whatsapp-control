@@ -141,3 +141,19 @@ class FollowupTest(ControlFixture):
         self.assertIn("Janji lama",report)
         write_json(self.root/"setup.json", {"owner":"15550100456", "default_account":"shop"})
         self.assertNotIn("Janji lama",await self.call("report"))
+
+    async def test_followup_report_distinguishes_human_requests_from_manual_pauses(self):
+        from types import SimpleNamespace
+        await self.call("configure",policy={"dm_mode":"all"})
+        await self.call("set_handoff",handoff_scope="dm",until_resumed=True)
+        self.model.return_value = SimpleNamespace(parsed={"action":"handoff","text":"Baik."})
+        await self.receive("ask","Bisa bicara dengan admin?",self.a)
+        await self.receive("own","Iya",self.b,manual_outbound=True,from_me=True)
+        self.start()
+        report = await self.call("report",timezone="Asia/Jakarta")
+        requests = [line for line in report.splitlines() if line.startswith("Minta admin")]
+        self.assertEqual(len(requests),1)
+        self.assertIn(self.a,requests[0])
+        self.assertNotIn(self.b,requests[0])
+        await self.call("resume",chat=self.a)
+        self.assertNotIn("Minta admin",await self.call("report"))

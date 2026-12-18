@@ -181,6 +181,8 @@ class Chatbot:
                 self._db.execute("ALTER TABLE pauses ADD COLUMN resumed_at REAL NOT NULL DEFAULT 0")
             if "changed_at" not in columns:
                 self._db.execute("ALTER TABLE pauses ADD COLUMN changed_at REAL NOT NULL DEFAULT 0")
+            if "requested" not in columns:
+                self._db.execute("ALTER TABLE pauses ADD COLUMN requested INTEGER NOT NULL DEFAULT 0")
 
     def close(self):
         self._db.close()
@@ -248,6 +250,8 @@ class Chatbot:
                 self._trim_chat(account, chat, _limit(self._settings_for(account) or {}))
                 lid_until, lid_generation, lid_resumed, lid_changed = self._pause_state(account, lid)
                 if lid_generation:
+                    was_requested = self._db.execute(
+                        "SELECT requested FROM pauses WHERE account=? AND chat=?", (account,lid)).fetchone()[0]
                     until, generation, resumed, changed = self._pause_state(account, chat)
                     resumed = max(lid_resumed, resumed)
                     # The old pause on an unresolved address cannot override a later explicit resume.
@@ -264,6 +268,8 @@ class Chatbot:
                         (account, chat, max(lid_until, until), max(lid_generation, generation) + 1,
                          resumed, max(lid_changed, changed)),
                     )
+                    if was_requested and lid_until > resumed:
+                        self._db.execute("UPDATE pauses SET requested=1 WHERE account=? AND chat=?", (account,chat))
                     self._db.execute("DELETE FROM pauses WHERE account = ? AND chat = ?", (account, lid))
 
     def paused_until(self, account, chat):
@@ -276,14 +282,19 @@ class Chatbot:
             (account, self._now()),
         ))
 
-    def pause(self, account, chat, seconds):
-        return self._set_pause(account, chat, _deadline(self._now(), seconds))
+    def human_requests(self, account):
+        return [chat for chat, in self._db.execute(
+            "SELECT chat FROM pauses WHERE account=? AND until>? AND requested=1", (account,self._now()))]
+
+    def pause(self, account, chat, seconds, *, requested=False):
+        return self._set_pause(account, chat, _deadline(self._now(), seconds), requested=requested)
 
     def extend_pause(self, account, chat, seconds):
         start = max(self._now(), self.paused_until(account, chat))
-        return self._set_pause(account, chat, _deadline(start, seconds))
+        return self._set_pause(account, chat, _deadline(start, seconds),
+                               requested=self._resolve_chat(account,chat) in self.human_requests(account))
 
-    def _set_pause(self, account, chat, until, *, manual_event=None, resumed=False):
+    def _set_pause(self, account, chat, until, *, manual_event=None, resumed=False, requested=False):
         chat = self._resolve_chat(account, chat)
         changed_at = self._now()
         with self._db:
@@ -295,12 +306,12 @@ class Chatbot:
                 until = max(current, until)
                 changed_at = changed if current > changed_at else max(changed, min(stamp, changed_at))
             self._db.execute(
-                """INSERT INTO pauses(account, chat, until, generation, resumed_at, changed_at)
-                   VALUES (?, ?, ?, 1, ?, ?)
+                """INSERT INTO pauses(account, chat, until, generation, resumed_at, changed_at, requested)
+                   VALUES (?, ?, ?, 1, ?, ?, ?)
                    ON CONFLICT(account, chat) DO UPDATE SET until = excluded.until,
                    generation = generation + 1, resumed_at = MAX(resumed_at, excluded.resumed_at),
-                   changed_at = excluded.changed_at""",
-                (account, chat, until, until if resumed else 0, changed_at),
+                   changed_at = excluded.changed_at, requested = excluded.requested""",
+                (account, chat, until, until if resumed else 0, changed_at, requested),
             )
             if manual_event is not None and text:
                 self._remember(account, chat, ("human", text), stamp=min(stamp, self._now()))
@@ -953,7 +964,7 @@ class Chatbot:
             if "seconds" in handoff:
                 await self._handoff(event, chat, generation, handoff, body, reply)
             elif latest.get("handoff_seconds", 0) > 0:
-                self.pause(account, chat, latest["handoff_seconds"])
+                self.pause(account, chat, latest["handoff_seconds"], requested=True)
             return
         if answer["action"] != "reply" or not reply:
             return
@@ -983,7 +994,7 @@ class Chatbot:
         account = event["account"]
         duration = rule["seconds"]
         # The claim and pause must survive a transport error or crash during the one closing send.
-        self.pause(account, chat, duration)
+        self.pause(account, chat, duration, requested=True)
         self._remember(account, chat, ("user", body or "[image]"))
         try:
             if closing:

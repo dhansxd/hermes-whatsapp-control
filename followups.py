@@ -87,9 +87,12 @@ class Followups:
             who = row["chat"] + (" " + row["sender"] if row["sender"] else "")
             topics = ", ".join(row["open_topics"]) or "pertanyaan"
             lines.append(f"{who} · {topics}")
-        holds = self.service.bot.active_pauses(account)
+        requests = self.service.bot.human_requests(account)
+        if requests:
+            lines.append("Minta admin · " + ", ".join(requests))
+        holds = sorted(set(self.service.bot.active_pauses(account)) - set(requests))
         if holds:
-            lines.append("Jeda atau permintaan admin · " + ", ".join(holds))
+            lines.append("Jeda · " + ", ".join(holds))
         for stamp, raw in self.db.execute("""SELECT run_at,plan FROM scheduled_operations JOIN plans USING(id)
                 WHERE state='queued' AND run_at>=? ORDER BY run_at""", (now,)):
             for job in json.loads(raw)["accounts"].get(account, ()):

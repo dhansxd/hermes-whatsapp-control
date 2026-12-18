@@ -197,6 +197,7 @@ class Service:
         self.purging = False
         self.ready = {}
         self.qr_writer = {}
+        self.pending_unlinks = []
         self.jobs = set()
         self.chatbot_jobs = {}
         self.active_plans = {}
@@ -366,11 +367,18 @@ class Service:
             self.ready[account] = result
             return {"account": account, "name": name, **result}
         except (RuntimeError, ValueError, OSError, asyncio.CancelledError):
+            receipt = {}
             with contextlib.suppress(RuntimeError, OSError):
-                await self.bridge.call("logout", account)
+                receipt = await self.bridge.call("logout", account) or {}
+            removed = False
             with contextlib.suppress(RuntimeError, OSError):
                 await self.bridge.call("disconnect", account)
                 await self.bridge.call("remove_account", account)
+                removed = True
+            if self.purging:
+                self.pending_unlinks.append({"account":account, "local_removed":removed,
+                    "unlink_requested":bool(receipt.get("unlink_requested")),
+                    "remote_unlinked":bool(receipt.get("remote_unlink_confirmed"))})
             self.ready.pop(account, None)
             self.followups.synced.discard(account)
             raise
@@ -514,6 +522,8 @@ class Service:
             selections = ([(self.resolve_account(name), {**args, "chats": chats}) for name, chats in scoped.items()]
                           if scoped else [(account, args) for account in self.targets(args)])
             for account, selection in selections:
+                if account in output:
+                    raise ValueError("Select each WhatsApp account once.")
                 try:
                     output[account] = await self.account_read(account, action, selection)
                 except (RuntimeError, ValueError, OSError) as error:
@@ -852,6 +862,8 @@ class Service:
         pairings = {account: self.accounts[account] for account in accounts}
         if action in {"set_default", "rename_account"} and (len(accounts) != 1 or scope == ["*"]):
             raise ValueError("Select one WhatsApp account.")
+        if action == "rename_account":
+            self.check_account_name(jobs[0]["name"], except_account=accounts[0])
         if action == "set_default" and scope is None:
             raise ValueError("Select the WhatsApp account to use by default.")
         if any(account in self.removing for account in accounts):
@@ -864,6 +876,9 @@ class Service:
         for account in accounts:
             if scoped:
                 jobs = account_jobs[account]
+                if action == "configure" and (targets_dm := jobs[0]["policy"].get("dm_allowlist")):
+                    aliases = await self.resolve_dm_targets(account, targets_dm, contact_lists)
+                    jobs[0]["policy"]["dm_allowlist"] = sorted({jid for ids in aliases.values() for jid in ids})
             if action == "update_customer":
                 operations[account] = [await self.customer_target(account, jobs[0])]
                 continue
@@ -1422,7 +1437,10 @@ class Service:
             return self.configure([account], payload["policy"], local=False)
         if action == "rename_account":
             name = payload["name"]
-            self.check_account_name(name, except_account=account)
+            try:
+                self.check_account_name(name, except_account=account)
+            except ValueError as error:
+                raise BridgeError(str(error),"invalid") from error
             settings = self.accounts[account]
             write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, "_name": name}})
             settings["_name"] = name
@@ -1603,10 +1621,23 @@ class Service:
                 finished = True
             else:
                 self.check_active()
-                if action == "pair":
-                    result = await self.pair(args["account"], writer)
-                elif action == "repair":
-                    result = await self.repair(self.resolve_account(args["account"]), writer)
+                if action in {"pair","repair"}:
+                    client = asyncio.current_task()
+                    async def cancel_when_closed():
+                        try:
+                            await reader.read(1)
+                        except OSError:
+                            pass
+                        client.cancel()
+                    monitor = asyncio.create_task(cancel_when_closed())
+                    try:
+                        if action == "pair":
+                            result = await self.pair(args["account"], writer)
+                        else:
+                            result = await self.repair(self.resolve_account(args["account"]), writer)
+                    finally:
+                        monitor.cancel()
+                        await asyncio.gather(monitor, return_exceptions=True)
                 elif action == "unlink":
                     async with self.account_changes:
                         self.check_active()
@@ -1620,10 +1651,11 @@ class Service:
                         await asyncio.gather(*pending_jobs, return_exceptions=True)
                         try:
                             pending = list(self.qr_writer.items())
-                            for account, _ in pending:
-                                await self.bridge.call("disconnect", account)
-                            await asyncio.gather(*(task for _, (_, _, task) in pending))
+                            for _, (_, _, task) in pending:
+                                task.cancel()
+                            await asyncio.gather(*(task for _, (_, _, task) in pending), return_exceptions=True)
                             result = [await self.unlink(account) for account in list(self.accounts)]
+                            result.extend(self.pending_unlinks)
                             finished = True
                         finally:
                             if not finished:
@@ -1751,7 +1783,7 @@ async def start_worker(root, llm, active, *, reconnect=True):
         service = started.result()
         if finish_pairing:
             while service.qr_writer and not stop.is_set():
-                await asyncio.gather(*(task for _, _, task in service.qr_writer.values()))
+                await asyncio.gather(*(task for _, _, task in service.qr_writer.values()), return_exceptions=True)
         stop.set()
         await asyncio.shield(worker)
 

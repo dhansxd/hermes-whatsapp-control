@@ -92,14 +92,10 @@ async def pair_in_terminal(ctx, entry, root, action, account):
                 if asyncio.get_running_loop().time() >= deadline:
                     raise
                 await asyncio.sleep(0.05)
-    finish_pairing = True
     try:
         return await request_worker(root, action, args, show_qr)
-    except asyncio.CancelledError:
-        finish_pairing = False
-        raise
     finally:
-        await shutdown(finish_pairing=finish_pairing)
+        await shutdown(finish_pairing=True)
 
 
 def pairing_name(account):

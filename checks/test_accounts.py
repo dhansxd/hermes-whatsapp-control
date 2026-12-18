@@ -61,7 +61,7 @@ class AccountControlTest(ControlFixture):
         self.assertEqual(self.service.accounts["branch"]["dm_allowlist"], [self.b])
         self.assertEqual(self.service.accounts["other"], {})
         await self.call("configure", account_chats=selected, policy={"dm_mode": "allowlist", "group_mode": "allowlist"})
-        self.assertEqual(self.service.accounts["shop"]["dm_allowlist"], [self.lid])
+        self.assertCountEqual(self.service.accounts["shop"]["dm_allowlist"], [self.lid,self.a])
         self.assertEqual(self.service.accounts["shop"]["group_allowlist"], [self.group])
         self.assertEqual(self.service.accounts["branch"]["dm_allowlist"], [self.b])
         self.assertEqual(self.service.accounts["branch"]["group_allowlist"], [])
@@ -200,6 +200,12 @@ class AccountControlTest(ControlFixture):
                 await stop()
 
     async def test_cold_cli_worker_stays_up_until_the_other_concurrent_scan_finishes(self):
+        await self._cold_scans(False)
+
+    async def test_cancelling_first_cli_keeps_second_scan_alive(self):
+        await self._cold_scans(True)
+
+    async def _cold_scans(self, cancel):
         directory = self.root.parent / "worker"
         issued = {"first": asyncio.Event(), "second": asyncio.Event()}
         scanned = {"first": asyncio.Event(), "second": asyncio.Event()}
@@ -237,13 +243,67 @@ class AccountControlTest(ControlFixture):
             await asyncio.wait_for(issued["first"].wait(), 1)
             second = asyncio.create_task(cli.pair_in_terminal(ctx, entry, self.root, "pair", "second"))
             await asyncio.wait_for(issued["second"].wait(), 1)
-            scanned["first"].set()
+            if cancel:
+                first.cancel()
+            else:
+                scanned["first"].set()
             try:
                 done, _ = await asyncio.wait([second], timeout=0.05)
                 self.assertEqual(done, set())
                 self.assertTrue((directory / "rpc").exists())
             finally:
                 scanned["second"].set()
-                results = await asyncio.gather(first, second, return_exceptions=True)
+                results = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True),2)
+        if cancel:
+            self.assertIsInstance(results[0],asyncio.CancelledError)
+            self.assertEqual(results[1]["account"],"second")
+            return
         self.assertEqual([result.get("account") if isinstance(result, dict) else str(result) for result in results],
                          ["first", "second"])
+
+    async def test_scoped_known_lid_follows_phone_on_its_own_account(self):
+        await self.call("configure",account_chats={"shop":[self.lid],"other":[self.b]},policy={"dm_mode":"allowlist"})
+        await self.receive("dm","Halo",self.a)
+        await self.receive("other","Halo",self.a,account="other")
+        self.assertEqual([a for _,a,_ in self.sent],["shop"])
+
+    async def test_read_rejects_duplicate_display_alias_scope_like_writes(self):
+        await self.call("rename_account",accounts=["shop"],name="Toko Utama")
+        with self.assertRaisesRegex(ValueError,"once"):
+            await self.service.owner("read","get_persona",{"account_chats":{"shop":[self.a],"Toko Utama":[self.b]}})
+
+    async def test_rename_collision_does_not_block_later_reuse(self):
+        await self.call("rename_account",accounts=["other"],name="Central")
+        with self.assertRaises(ValueError):
+            await self.service.owner("failed","prepare",{"action":"rename_account","name":"Central","accounts":["shop"]})
+        await self.call("rename_account",accounts=["other"],name="Elsewhere")
+        await self.call("rename_account",accounts=["shop"],name="Central")
+        self.assertEqual(self.service.targets({"accounts":["Central"]}),["shop"])
+
+    async def test_purge_cleans_pending_device_before_disconnect(self):
+        from unittest.mock import AsyncMock, MagicMock
+        import json
+        ready=asyncio.Event()
+        calls=[]
+        async def bridge(op,account,args=None):
+            if account=="pending":
+                calls.append(op)
+                if op=="pair":
+                    ready.set()
+                    await asyncio.Event().wait()
+            return {"unlink_requested":True}
+        self.service.bridge.call=bridge
+        writer=MagicMock()
+        writer.drain=AsyncMock()
+        scan=asyncio.create_task(self.service.pair("pending",writer))
+        await ready.wait()
+        reader=asyncio.StreamReader()
+        reader.feed_data(b'{"action":"purge","args":{}}\n')
+        try:
+            await asyncio.wait_for(self.service.request(reader,writer),.5)
+        finally:
+            scan.cancel()
+            await asyncio.gather(scan,return_exceptions=True)
+        self.assertLess(calls.index("logout"),calls.index("disconnect"))
+        results=json.loads(writer.write.call_args.args[0])["result"]
+        self.assertTrue(any(x["account"]=="pending" and not x["remote_unlinked"] for x in results))

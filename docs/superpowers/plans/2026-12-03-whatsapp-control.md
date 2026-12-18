@@ -35,6 +35,20 @@ Review reproduced eight failures on `f3081dc`, three more on `a546e4c` and four 
 
 Tests use synthetic peers, media, provider responses and WhatsApp receipts. The guest model can still choose a different style or misunderstand a request. Topic and sales cues are estimates. The worker uses available transcripts and messages, with explicit owner corrections. A simulated server acknowledgement establishes neither actual delivery nor visibility on a phone.
 
+### Installed Control candidate
+
+On 19 December 2026 WIB the scoped review reproduced four identity failures in `161a56d`. Commit `f2bb8e9` kept unresolved group participants separate from previous DM owners, used the verified recipient for outbound tracking and excluded linked accounts from buyer records. The synthetic middleware test from `57518a6` failed on `22adb6b` at the missing handoff action and passed through the registered owner tool, middleware and worker on the candidate. The report now distinguishes requests for a human from manual pauses. The first reporting implementation in `081bce1` revived expired requests during alias merge. The final test covers both merge directions and retains an active manual pause. The upgrade fixture still constructs the original four-column pause table.
+
+| Check | Result |
+| --- | --- |
+| [Pinned GitHub build](https://github.com/dhansxd/hermes-whatsapp-control/commit/5a80cefcc266358711728f7d4ec3cd7f88900cb8) | Fresh archive passed 228 Python tests on each interpreter and 22 Node tests. All 155 original Python names and all 20 original Node names were present. The bridge syntax check and pinned Hermes API import check passed. |
+| [GitHub Actions on Linux](https://github.com/dhansxd/hermes-whatsapp-control/actions/runs/50348743355) | Passed repository scan, API imports, dependency installation, Node syntax and both automated suites. |
+| Native installation | Used Hermes on the existing default profile. Disabled Control and installed the exact GitHub revision interactively with `--force --enable` and the installer's Node dependency prompt. Checked the installed Git revision, clean tree, Baileys version, Hermes plugin validation and all 228 synthetic Python cases on 3.14.9 in the installed directory. |
+| Actual connection | With no work in flight, restarted the gateway normally. The gateway reached running and both WhatsApp adapters reached connected. Control status confirmed its linked default account was connected. No QR or new setup was needed. |
+| Unchanged state | SHA-256 comparisons of account settings, Control setup and the Hermes configuration matched before and after. The Hermes checkout remained clean at `bfc3c81caa`. No new automation was enabled. No real customer messages, group posts, Status, reminders or reports were sent for testing. |
+
+The installed code is pinned to the build above. The following documentation commit records the installation. Use the existing DM for owner instructions. A real phone delivery, provider response and unattended daily cycle remain outside the synthetic verification.
+
 ## Manual chatbot personas
 
 The 18 December 2026 audit found a single account-wide `instructions` field. The guest model also received a directive to follow the sender's language. The first feature now uses the account's existing instructions, then the DM or group rule, then the chat rule. The model is asked to prefer the later instruction on conflicts and use the sender's language only when the owner has no language preference. The owner can also specify a standalone persona. The other seven topics remain proposals.

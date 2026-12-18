@@ -71,4 +71,6 @@ Use PRD §8. Reuse `reply_schedule.py`, `service.py`, `operations.py` and the in
 
 ## Final verification
 
-- [ ] Check every acceptance example, all previous test names, public Hermes imports and plugin validation. Publish the reviewed work branch, check CI and install the pinned GitHub commit via the native Hermes installer with Node dependencies. Confirm the default profile, plugin settings, linked accounts, gateway and core tree. Record the distinction between synthetic tests, server receipts and real device delivery.
+- [x] Check every acceptance example, all previous test names, public Hermes imports and plugin validation. Publish the reviewed work branch, check CI and install the pinned GitHub commit via the native Hermes installer with Node dependencies. Confirm the default profile, plugin settings, linked accounts, gateway and core tree. Record the distinction between synthetic tests, server receipts and real device delivery.
+
+See [stage comparisons](2026-12-03-whatsapp-control.md#control-delivery) and [installed build and verification limits](2026-12-03-whatsapp-control.md#installed-control-candidate).

@@ -14,6 +14,8 @@ STYLE_ACTIONS = {"set_style", "clear_style"}
 FLOW_ACTIONS = {"set_flow", "clear_flow"}
 CUSTOMER_READ = {"inbox", "search_inbox", "draft_context", "products"}
 CUSTOMER_WRITE = {"update_customer", "save_product", "delete_product"}
+CUSTOMER_READ.update({"audiences", "ad_stats"})
+CUSTOMER_WRITE.update({"set_audience", "delete_audience", "record_sale"})
 FLOW_TIMINGS = {"batch_ms", "presence_ms", "part_delay_ms"}
 FLOW_FLAGS = {"mark_read", "typing", "multipart", "allow_silent"}
 CHAT_RULES = {action: rule for rule, actions in (("persona", PERSONA_ACTIONS), ("handoff", HANDOFF_ACTIONS),

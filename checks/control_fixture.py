@@ -51,7 +51,7 @@ class ControlFixture(unittest.IsolatedAsyncioTestCase):
         plan = await self.service.owner(turn, "prepare", {"action":action, **args})
         result = await self.service.owner(turn, "execute", {"operation_id":plan["operation_id"]})
         self.assertTrue(all(r["state"] == "done" for r in result["results"]), result)
-        return result
+        return {"operation_id":plan["operation_id"], **result}
 
     def event(self, identifier, text, chat=None, **extra):
         chat = chat or self.a

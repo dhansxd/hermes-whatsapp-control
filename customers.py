@@ -1,12 +1,17 @@
 """Connect the opt-in customer features to the existing owner and chatbot paths."""
 import time
 
+from .adverts import Adverts
 from .chatbot import _chat_key, _identities, _jid, _limit
 from .inbox import Inbox
 from .products import Products, signals
 
 
 def customer_job(action, args, whatsapp_id):
+    if action in {"set_audience", "delete_audience"}:
+        return {"audience_name": args["audience_name"], "chats": sorted({whatsapp_id(jid) for jid in args.get("chats", [])})}
+    if action == "record_sale":
+        return {"chat":whatsapp_id(args["chat"]), "source_id":args["source_id"], "sale_id":args["sale_id"]}
     if action == "update_customer":
         chat = whatsapp_id(args.get("chat"))
         sender = whatsapp_id(args.get("sender"), groups=False) if chat.endswith("@g.us") else ""
@@ -21,15 +26,21 @@ class Customers:
         self.bot = bot
         self.inbox = Inbox(db)
         self.products = Products(db)
+        self.ads = Adverts(db)
 
     def forget(self, account):
         self.inbox.forget(account)
         self.products.forget(account)
+        self.ads.forget(account)
 
     def key(self, account, chat, sender=""):
         return account, self.bot._resolve_chat(account, chat), self.bot._resolve_chat(account, sender)
 
     def read(self, account, action, args, whatsapp_id):
+        if action == "audiences":
+            return self.ads.audiences(account)
+        if action == "ad_stats":
+            return self.ads.stats(account)
         if action == "products":
             return self.products.list(account)
         chat = whatsapp_id(args["chat"]) if args.get("chat") else None
@@ -52,6 +63,8 @@ class Customers:
                 if item else {}}
 
     def apply(self, account, action, payload):
+        if action in {"set_audience", "delete_audience", "record_sale"}:
+            return self.ads.apply(account, action, payload)
         if action == "update_customer":
             key = self.key(account, payload["chat"], payload["sender"])
             if payload.keys() & {"product_id", "agreement"}:
@@ -114,11 +127,28 @@ class Customers:
         self.inbox.record(*key, identifier, stamp or time.time(), role, body,
                           limit=_limit(self.bot._settings_for(account)))
 
+    def match_ad(self, event, chat):
+        account = event["account"]
+        rule = self.rule(account, chat, "sales")
+        if not rule:
+            return True
+        author = _jid(event.get("quote_author"))
+        own = _identities(event.get("self_ids") or self.bot._managed_identities(account))
+        source = event.get("quote_id")
+        product = self.ads.lookup(account, chat, source) if not author or author in own else None
+        if not product:
+            return not rule.get("ad_only")
+        event["_ad"] = product
+        self.ads.record(account, chat, source, "reply", event["id"], _chat_key(event, sender=True))
+        return True
+
     def context(self, event, chat, body, *, retain=True):
         account = event["account"]
         rule = self.rule(account, chat, "sales")
-        sender = event.get("sender") if chat.endswith("@g.us") else ""
-        return self.products.context(*self.key(account, chat, sender), rule, body,
+        sender = _chat_key(event, sender=True) if chat.endswith("@g.us") else ""
+        if event.get("_ad") and "product_ids" not in rule:
+            rule["product_ids"] = [event["_ad"]]
+        return self.products.context(*self.key(account, chat, sender), rule, body, event.get("_ad"),
                                      retain=retain and bool(_limit(self.bot._settings_for(account))))
 
     async def notify(self, event, chat, body):

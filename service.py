@@ -691,14 +691,16 @@ class Service:
             if scope != ["*"]:
                 scope = sorted({account_id(account) for account in scope})
         destination_scope = args.get("destination_scope")
+        saved_content = action in {"send_text", "send_media", "post_status"} and (
+            args.get("product_id") or args.get("audience_name"))
         if destination_scope is None:
-            targets = target_selection(action, args)
+            targets = None if saved_content and args.get("audience_name") else target_selection(action, args)
         else:
             if (action not in SEND or destination_scope not in ("groups", "all_chats")
                     or args.keys() & {"chat", "chats"}):
                 raise ValueError("Select either specific chat destinations or one overall destination scope.")
             targets = ["*"]
-        jobs = self.operation_jobs(action, args, targets)
+        jobs = [args] if saved_content else self.operation_jobs(action, args, targets)
         run_at = None
         if args.keys() & {"run_at_local", "run_after_seconds"}:
             if action not in MUTATIONS or action in CORRECTIONS:
@@ -728,12 +730,19 @@ class Service:
             raise ValueError("Select exactly one account label to use by default.")
         if any(account in self.removing for account in accounts):
             raise ValueError("The account is being removed or repaired.")
-        if path := jobs[0].get("path"):
+        if not saved_content and (path := jobs[0].get("path")):
             digest = await asyncio.to_thread(file_digest, path)
             jobs = [{**job, "expected_sha256": digest} for job in jobs]
         all_contacts = targets == ["*"] and destination_scope != "groups"
         operations, contact_lists = {}, {}
         for account in accounts:
+            if saved_content:
+                expanded = self.customers.ads.expand(self.customers.products, account, action, args)
+                targets = target_selection(action, expanded) if destination_scope is None else ["*"]
+                jobs = self.operation_jobs(action, expanded, targets)
+                if path := jobs[0].get("path"):
+                    digest = await asyncio.to_thread(file_digest, path)
+                    jobs = [{**job, "expected_sha256":digest} for job in jobs]
             if action in SCHEDULE_ACTIONS or action in CHAT_RULES:
                 job = dict(jobs[0])
                 if action in SCHEDULE_ACTIONS:
@@ -814,6 +823,8 @@ class Service:
                 "lookup": names}
         if run_at is not None:
             plan["run_at"] = run_at
+        if saved_content and args.get("product_id"):
+            plan["product_id"] = args["product_id"]
         if destination_scope is not None:
             plan["destination_scope"] = destination_scope
         self.check_active()
@@ -1210,7 +1221,10 @@ class Service:
     async def apply_setting(self, action, account, payload):
         self.check_active()
         if action in CUSTOMER_WRITE:
-            return self.customers.apply(account, action, payload)
+            result = self.customers.apply(account, action, payload)
+            if action == "save_product" and payload["product"].get("availability") == "sold":
+                result["cancelled"] = await self.cancel_product_ads(account, payload["product_id"])
+            return result
         if action == "configure":
             return self.configure([account], payload["policy"], local=False)
         if action == "set_default":
@@ -1270,6 +1284,25 @@ class Service:
             return {"paused_until": None}
         pause = self.bot.extend_pause if action == "extend_pause" else self.bot.pause
         return {"paused_until": pause_status(pause(account, chat, seconds))}
+
+    async def cancel_product_ads(self, account, identifier):
+        rows = self.db.execute("""SELECT id,plan FROM scheduled_operations JOIN plans USING(id)
+            WHERE state='queued' AND json_extract(plan,'$.product_id')=?""", (identifier,)).fetchall()
+        cancelled = []
+        for operation, raw in rows:
+            plan = json.loads(raw)
+            if account not in plan["accounts"] or operation in self.active_plans:
+                continue
+            if len(plan["accounts"]) == 1:
+                await self.cancel_scheduled(operation)
+            else:
+                del plan["accounts"][account]
+                plan.get("lookup", {}).pop(account, None)
+                plan["scope_changed"] = True
+                with self.db:
+                    self.db.execute("UPDATE plans SET plan=? WHERE id=?", (json.dumps(plan), operation))
+            cancelled.append(operation)
+        return cancelled
 
     def apply_chat_rules(self, account, payload, name):
         settings = self.accounts[account]

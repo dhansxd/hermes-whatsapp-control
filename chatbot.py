@@ -740,6 +740,9 @@ class Chatbot:
             return
 
         flow = self._flow_rule(account, settings, chat, aliases)
+        if self.customers and settings.get("sales") and interrupted is not None:
+            if not self.customers.match_ad(event, chat):
+                return
         sender = chat
         if flow and interrupted is not None:
             if interrupted.is_set():
@@ -869,7 +872,10 @@ class Chatbot:
             instructions += " Human turns are the seller's direct replies. Respect the latest agreement in this chat."
         if media_note:
             instructions += " " + media_note
-        history = self._history(account, chat, _limit(settings))
+        history_chat = chat
+        if chat.endswith("@g.us") and self.customers and self.customers.rule(account, chat, "sales"):
+            history_chat += "/" + _chat_key(event, sender=True)
+        history = self._history(account, history_chat, _limit(settings))
         message = {"prior_turns": history, "current_message": body}
         if self.customers and settings.get("sales"):
             context = self.customers.context(event, chat, body)
@@ -936,10 +942,10 @@ class Chatbot:
             started = self._now()
             identifier = await self._deliver_text(account, event["chat"], part)
             if self.customers and settings.get("trackings"):
-                self.customers.sent(account, chat, event["sender"], identifier, part, stamp=started)
+                self.customers.sent(account, chat, _chat_key(event, sender=True), identifier, part, stamp=started)
             if self._pause_state(account, chat)[1] != generation:
                 return
-            self._remember(account, chat, *turns, ("assistant", part))
+            self._remember(account, history_chat, *turns, ("assistant", part))
             turns.clear()
 
     async def _handoff(self, event, chat, generation, rule, body, closing):

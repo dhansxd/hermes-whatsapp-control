@@ -33,6 +33,9 @@ SCHEMA = {
         "Use update_customer for state, notes, labels and product agreements. With draft_context write the draft only in this owner DM. "
         "Use save_product to merge catalogue fields. Only selected public facts reach buyers via set_sales. "
         "set_inbox and set_sales use chat, chats or their scope. Neither grants replies. "
+        "For saved ads add product_id to send_text, send_media or post_status and optional audience_name instead of chats. "
+        "set_audience saves chats. set_sales with ad_only limits group replies to direct ad quotes. "
+        "Use record_sale only for owner-recorded sales with chat, source_id of ad and sale_id. "
         "Call this tool in the same turn when the verified owner supplies the required details. "
         "If the owner omits the account, omit accounts and use the effective default. The only paired account "
         "is automatically the default. Ask for a sender only if there is no default and the action needs one. "
@@ -105,6 +108,9 @@ SCHEMA = {
             "before": {"type":"number", "description":"Unix seconds, exclusive."},
             "query": {"type":"string"},
             "product_id": {"type":"string"},
+            "audience_name": {"type":"string"},
+            "sale_id": {"type":"string"},
+            "ad_only": {"type":"boolean"},
             "product_ids": {"type":"array", "items":{"type":"string"}, "description":"Products available for this chat. ['*'] selects all."},
             "product": {"type":"object", "description":"Public fields name, year, color, mileage, condition, price, location, availability (sold for sold units), description. Owner-only cost, private, margin, minimum. Reusable ad text, photo and video file paths."},
             "agreement": {"type":"string", "description":"Public agreement with this buyer about product_id."},

@@ -286,3 +286,68 @@ class FulfillmentTest(CheckoutFixture):
         await self.service.customers.shop.due()
         await self.service.customers.shop.due()
         self.assertEqual([args["chat"] for _,_,args in self.sent],[self.a,self.owner+"@s.whatsapp.net"])
+
+    async def test_stale_quote_or_variant_change_never_debits(self):
+        await self.prepare()
+        self.quote.update(stale=True,partial=True,checked_at=100)
+        await self.pay()
+        self.assertFalse(self.charged)
+        for key in ("stale","partial","checked_at"):
+            self.quote.pop(key)
+        await self.call("save_product",product_id="mini",product={"variant":"Max"})
+        await self.call("process_order",order_id=self.order["id"])
+        self.assertFalse(self.charged)
+
+    async def test_new_variant_after_order_is_different(self):
+        await self.prepare()
+        shop=self.service.customers.shop
+        item=(await self.call("products"))["mini"]
+        item.pop("variant")
+        order=shop.orders.create("shop",self.b,"new","mini",item,2,shop.settings("shop"))
+        await self.pay(order)
+        self.assertFalse(self.charged)
+
+    async def test_supplier_receipt_cannot_fulfill_another_order(self):
+        await self.prepare()
+        await self.pay()
+        second=await self.make(self.b,"two")
+        def reused(name,args):
+            result=self.seller(name,args)
+            if args["action"]=="purchase":
+                result.update(reference="ref-"+self.order["id"],content="SECRET-"+self.order["id"])
+            return result
+        self.service.customers.sources.dispatch=reused
+        state=await self.pay(second,"T2")
+        self.assertEqual(state["state"],"debit_unknown")
+        self.assertNotIn("SECRET",str([s for s in self.sent if s[2]["chat"]==self.b]))
+
+    async def test_lookup_and_purchase_share_one_seller_menu(self):
+        await self.prepare()
+        entered,release=asyncio.Event(),asyncio.Event()
+        async def read(spec,**opts):
+            entered.set()
+            await release.wait()
+            return {"stock":1}
+        s=self.service.customers.sources
+        s.reader=read
+        lookup=asyncio.create_task(s.lookup({"kind":"hermes","tool":"merchant","args":{"action":"catalog"}}))
+        await entered.wait()
+        pay=asyncio.create_task(self.pay())
+        await asyncio.sleep(.03)
+        try:
+            self.assertEqual(self.commands,[])
+        finally:
+            release.set()
+            await asyncio.gather(lookup,pay)
+
+    async def test_valid_file_with_malformed_optional_caption_preserves_result(self):
+        await self.prepare()
+        def merchant(name,args):
+            result=self.seller(name,args)
+            if args["action"]=="purchase":
+                result.update(content={"malformed":True},file_base64="YWJj",filename=10)
+            return result
+        self.service.customers.sources.dispatch=merchant
+        state=await self.pay()
+        self.assertEqual(state["state"],"accepted")
+        self.assertEqual(self.sent[-1][0],"send_media")

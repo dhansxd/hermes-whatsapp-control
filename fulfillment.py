@@ -3,6 +3,7 @@ import asyncio
 import base64
 import time
 from pathlib import Path
+from datetime import datetime
 from weakref import WeakValueDictionary
 
 from .checkout import message_id
@@ -21,8 +22,8 @@ def matches(result, expected):
 
 def quote_issue(order, current, quote):
     item, quantity = order["item"], order["quantity"]
-    if not matches(quote,selection(order)) or not matches(current, {
-            k:item[k] for k in ("supplier","sku","variant") if k in item}):
+    if (not matches(quote,selection(order)) or
+            any(current.get(k)!=item.get(k) for k in ("supplier","sku","variant"))):
         return "selection_changed"
     if quote.get("status") == "out_of_stock" or current.get("availability") in {"sold","out_of_stock"}:
         return "out_of_stock"
@@ -96,7 +97,7 @@ class Fulfillment:
                     return order
                 storage = self.products.storage(account,order["product_id"])
                 async with self.lock(("product",storage)):
-                    async with self.lock(("seller",order["store"].get("supplier_tool"))):
+                    async with self.shop.customers.sources.menu(order["store"].get("supplier_tool")):
                         order = await self.purchase(order)
             if order["state"] in {"purchased","delivery_pending","accepted"}:
                 return await self.deliver(order)
@@ -120,8 +121,16 @@ class Fulfillment:
             if tool != self.shop.settings(account).get("supplier_tool"):
                 return await self.issue(order,"supplier_changed")
             try:
+                requested_at = int(time.time())
                 quote = await self.shop.tool(tool,{**requested,"action":"quote"})
-            except RuntimeError:
+                checked = quote.get("checked_at",requested_at)
+                if isinstance(checked,str):
+                    stamp = datetime.fromisoformat(checked)
+                    checked = stamp.timestamp() if stamp.tzinfo else None
+                if (quote.get("partial") or quote.get("stale") or type(checked) not in (int,float)
+                        or not requested_at<=checked<=time.time()):
+                    return await self.issue(order,"quote_unavailable")
+            except (RuntimeError,ValueError,OverflowError):
                 return await self.issue(order,"quote_unavailable")
             if not self.allowed(order) or tool != self.shop.settings(account).get("supplier_tool"):
                 return order
@@ -157,8 +166,12 @@ class Fulfillment:
         with self.orders._edit(account,oid) as latest:
             if latest["state"] != "debit_unknown":
                 return latest
-            latest.update(state="purchased",supplier_reference=result["reference"],
-                          goods={k:result[k] for k in ("content","file_base64","filename") if k in result})
+            if not self.orders.claim_purchase(requested["seller"],result["reference"]):
+                latest["issue"] = "supplier_receipt_conflict"
+                return latest
+            latest.update(state="purchased",supplier_reference=result["reference"],issue=None,
+                          goods={k:result[k] for k in ("content","file_base64","filename")
+                                 if isinstance(result.get(k),str)})
             self.products.consume(latest,result.get("remaining_stock"))
             if latest["source_id"]:
                 self.service.db.execute("INSERT OR IGNORE INTO ad_events VALUES(?,?,?,?,?,?)",

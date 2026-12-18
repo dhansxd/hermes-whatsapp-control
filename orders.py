@@ -85,6 +85,7 @@ class Orders:
         db.execute("""CREATE TABLE IF NOT EXISTS sales_orders(
             id TEXT PRIMARY KEY, account TEXT NOT NULL, chat TEXT NOT NULL, message_id TEXT NOT NULL,
             data TEXT NOT NULL, UNIQUE(account,chat,message_id))""")
+        db.execute("CREATE TABLE IF NOT EXISTS used_purchases(digest BLOB PRIMARY KEY)")
         db.execute("CREATE TABLE IF NOT EXISTS used_payments(digest BLOB PRIMARY KEY)")
         db.execute("""CREATE TABLE IF NOT EXISTS sales_proofs(
             account TEXT, digest BLOB, PRIMARY KEY(digest, account))""")
@@ -137,6 +138,11 @@ class Orders:
             sql += " AND json_extract(data,'$.state')=?"
             params.append(state)
         return [json.loads(row[0]) for row in self.db.execute(sql + " ORDER BY rowid DESC", params)]
+
+    def claim_purchase(self, seller, reference):
+        """An external reference can only fulfill one order, even across accounts."""
+        token = _digest(json.dumps([seller, reference.strip()]))
+        return bool(self.db.execute("INSERT OR IGNORE INTO used_purchases VALUES(?)",(token,)).rowcount)
 
     def reserved(self, storage):
         return self.db.execute("""SELECT COALESCE(SUM(json_extract(data,'$.quantity')),0)

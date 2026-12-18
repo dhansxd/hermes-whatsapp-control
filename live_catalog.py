@@ -18,9 +18,12 @@ class LiveCatalog:
         self.requests = {}
         self.menus = WeakValueDictionary()
 
+    def menu(self, tool):
+        return self.menus.setdefault(tool, asyncio.Lock()) if tool else nullcontext()
+
     async def _read(self, spec):
-        lock = self.menus.setdefault("telegram", asyncio.Lock()) if spec.get("kind") == "telegram" else nullcontext()
-        async with lock:
+        tool = "telegram" if spec.get("kind") == "telegram" else spec.get("tool")
+        async with self.menu(tool):
             try:
                 values = await self.reader(spec, home=self.home, dispatch=self.dispatch)
                 return values, "ok"

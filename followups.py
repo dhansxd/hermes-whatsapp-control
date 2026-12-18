@@ -78,16 +78,18 @@ class Followups:
         local = datetime.fromtimestamp(now, _zone(timezone))
         start = local.replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
         threads = self.service.customers.inbox.list(account)
-        new = [row for row in threads if row.get("first_at",0) >= start]
+        new = [row for row in threads if start <= row.get("first_at",0) <= now]
         waiting = [row for row in threads if row["state"] == "waiting_owner"]
         lines = [f"{account} · {local.date()} · Pelanggan baru {len(new)}, menunggu {len(waiting)}"]
+        if new:
+            lines.append("Baru · " + ", ".join((row["chat"] + " " + row["sender"]).strip() for row in new))
         for row in waiting:
             who = row["chat"] + (" " + row["sender"] if row["sender"] else "")
             topics = ", ".join(row["open_topics"]) or "pertanyaan"
             lines.append(f"{who} · {topics}")
         holds = self.service.bot.active_pauses(account)
         if holds:
-            lines.append("Jeda / admin: " + ", ".join(holds))
+            lines.append("Jeda atau permintaan admin · " + ", ".join(holds))
         for stamp, raw in self.db.execute("""SELECT run_at,plan FROM scheduled_operations JOIN plans USING(id)
                 WHERE state='queued' AND run_at>=? ORDER BY run_at""", (now,)):
             for job in json.loads(raw)["accounts"].get(account, ()):

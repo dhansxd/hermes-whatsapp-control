@@ -129,3 +129,15 @@ class FollowupTest(ControlFixture):
         await self.service.owner("one","execute",{"operation_id":job["operation_id"]})
         await self.service.dispatch_scheduled(now+65)
         self.assertFalse(self.sent)
+
+    async def test_followup_private_summary_names_new_buyers_and_keeps_reminders_private(self):
+        await self.call("set_inbox",inbox_scope="dm")
+        now = int(time.time())
+        await self.receive("new","Berapa?")
+        await self.call("send_text",chat=self.a,text="18 juta")
+        await self.call("remind_owner",text="Janji lama",run_after_seconds=60,_command_sent_at=now)
+        report = await self.call("report",timezone="Asia/Jakarta")
+        self.assertIn(self.a,report)
+        self.assertIn("Janji lama",report)
+        write_json(self.root/"setup.json", {"owner":"15550100456", "default_account":"shop"})
+        self.assertNotIn("Janji lama",await self.call("report"))

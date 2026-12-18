@@ -473,15 +473,15 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
     const senderAlt = normalized(alternate) || contactAlias(entry.account, sender);
     const context = content.extendedTextMessage?.contextInfo ?? image?.contextInfo ?? audio?.contextInfo;
     const live = type === 'notify' && !requestId;
-    const manualOutbound = live && !isGroup && Boolean(key.fromMe) && !getOutgoing.get(entry.account, key.id);
+    const manual = live && Boolean(key.fromMe) && !getOutgoing.get(entry.account, key.id);
+    const manualOutbound = manual && !isGroup;
+    const quoteId = typeof context?.stanzaId === 'string' && context.stanzaId !== key.id &&
+      (!context.remoteJid || normalized(context.remoteJid) === chat) ? context.stanzaId : undefined;
     const timestamp = Number(message.messageTimestamp ?? 0);
     let attachment = image ?? audio;
     if (!media && context?.quotedMessage?.imageMessage && !context.quotedMessage.imageMessage.viewOnce) {
       // A quoted preview is sender-supplied data. Use only a previously received original.
-      const reference = context.stanzaId && context.stanzaId !== key.id
-        && (!context.remoteJid || normalized(context.remoteJid) === chat)
-        ? storedMessage(entry, chat, context.stanzaId)
-        : undefined;
+      const reference = quoteId ? storedMessage(entry, chat, quoteId) : undefined;
       attachment = reference?.message?.imageMessage;
       media = { type: 'image', quoted: true, unavailable: !attachment };
       if (attachment) media.mime = attachment.mimetype || 'image/jpeg';
@@ -491,15 +491,17 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
         ...supported, chat, id: key.id, timestamp, from_me: Boolean(key.fromMe),
         ...(isGroup && !key.fromMe && sender ? { participant: sender } : {}),
         text: String(text || content.videoMessage?.caption || content.documentMessage?.caption || '').slice(0, 500),
-        media, attachment,
+        media, attachment, manual,
       });
     }
-    if (!text && !media && !manualOutbound) continue;
+    if (!text && !media && !manual) continue;
     output({
       event: 'message', account: entry.account, chat, id: key.id,
       sender, sender_alt: senderAlt, text, mentions: (context?.mentionedJid ?? []).map((id) => normalized(id)),
       is_group: isGroup, chat_type: isGroup ? 'group' : 'dm', from_me: Boolean(key.fromMe), live, media,
       manual_outbound: manualOutbound,
+      ...(manual && isGroup ? { manual_group: true } : {}),
+      ...(quoteId ? { quote_id: quoteId, quote_author: normalized(context.participant) } : {}),
       self_ids: [entry.identity?.id, entry.identity?.lid, entry.identity?.phone].filter(Boolean),
       timestamp,
     });
@@ -1132,6 +1134,12 @@ async function execute({ op, account, args = {} }) {
         { quoteId: args.quote_id, quoteKey: args.quote_key, scheduleId: args.schedule_id });
     case 'send_media':
       return sendFile(entry, jid(args.chat), args);
+    case 'style_samples': {
+      const selected = new Set(args.chats.map(id => jid(id)));
+      return [...entry.recentMessages.values()]
+        .filter(row => selected.has(row.chat) && row.manual && row.text && Date.now() - row.storedAt <= messageMaxAgeMs)
+        .map(({ id, chat, timestamp, text }) => ({ id, chat, timestamp, text }));
+    }
     case 'recent_messages': {
       const chat = jid(args.chat);
       const summary = ({ id, type, timestamp, text, from_me, participant }) => (

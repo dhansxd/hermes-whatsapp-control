@@ -642,6 +642,30 @@ test('flow preserves sender presence and native keys for read, reaction and own 
   }
 });
 
+test('style samples exclude guest, automation and history and keep DM and group separate', async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-style-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const live = bridge(temp, { ...process.env, WA_FIXTURE_HANDOFF: '1' });
+  try {
+    assert.ok((await live.request('pair')).ok);
+    assert.ok((await live.request('send_text', 'shop', {
+      chat: '4021@lid', text: 'bot fixture', message_id: 'SYNTHETIC_BOT',
+    })).ok);
+    const samples = async chats => (await live.request('style_samples', 'shop', {chats})).result;
+    const dm = await samples(['4021@lid']);
+    assert.deepEqual(dm.map(row => row.id), ['MANUAL_A1']);
+    assert.equal(dm[0].text, 'manual fixture');
+    assert.deepEqual((await samples([group])).map(row => row.id), ['OWNER_GROUP']);
+    assert.deepEqual(await samples([other]), []);
+    const event = id => live.events.find(e => e.id === id);
+    assert.equal(event('OWNER_GROUP').manual_group, true);
+    assert.equal(event('QUOTE_IMAGE_ID').quote_id, 'IMAGE_ID');
+    assert.equal(event('SPOOF_IMAGE_ID').quote_id, undefined);
+  } finally {
+    await live.close();
+  }
+});
+
 test('only live owner DM sends unknown to Control are marked as manual', { timeout: 20000 }, async (t) => {
   const temp = await mkdtemp(path.join(tmpdir(), 'wa-manual-handoff-test-'));
   t.after(() => rm(temp, { recursive: true, force: true }));

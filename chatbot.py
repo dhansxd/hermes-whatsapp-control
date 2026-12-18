@@ -172,6 +172,8 @@ class Chatbot:
         """)
         columns = {column[1] for column in self._db.execute("PRAGMA table_info(pauses)")}
         with self._db:
+            if "stamp" not in {column[1] for column in self._db.execute("PRAGMA table_info(history)")}:
+                self._db.execute("ALTER TABLE history ADD COLUMN stamp REAL NOT NULL DEFAULT 0")
             if "first_phone" not in {column[1] for column in self._db.execute("PRAGMA table_info(dm_aliases)")}:
                 self._db.execute("ALTER TABLE dm_aliases ADD COLUMN first_phone TEXT")
             if "resumed_at" not in columns:
@@ -286,7 +288,7 @@ class Chatbot:
                 if not self._claim(account, chat, message_id) or stamp < math.floor(resumed_at):
                     return current
                 until = max(current, until)
-                changed_at = max(changed, min(stamp, changed_at))
+                changed_at = changed if current > changed_at else max(changed, min(stamp, changed_at))
             self._db.execute(
                 """INSERT INTO pauses(account, chat, until, generation, resumed_at, changed_at)
                    VALUES (?, ?, ?, 1, ?, ?)
@@ -296,7 +298,7 @@ class Chatbot:
                 (account, chat, until, until if resumed else 0, changed_at),
             )
             if manual_event is not None and text:
-                self._remember(account, chat, ("human", text))
+                self._remember(account, chat, ("human", text), stamp=min(stamp, self._now()))
         return until
 
     def resume(self, account, chat):
@@ -311,7 +313,7 @@ class Chatbot:
             self._db.execute(
                 """DELETE FROM history WHERE seq IN (
                        SELECT seq FROM (
-                           SELECT seq, ROW_NUMBER() OVER (PARTITION BY chat ORDER BY seq DESC) AS pos
+                           SELECT seq, ROW_NUMBER() OVER (PARTITION BY chat ORDER BY stamp DESC, seq DESC) AS pos
                            FROM history WHERE account = ?
                        ) WHERE pos > ?
                    )""",
@@ -505,19 +507,19 @@ class Chatbot:
         if not limit:
             return []
         rows = self._db.execute(
-            "SELECT role, text FROM history WHERE account = ? AND chat = ? ORDER BY seq DESC LIMIT ?",
+            "SELECT role, text FROM history WHERE account = ? AND chat = ? ORDER BY stamp DESC, seq DESC LIMIT ?",
             (account, chat, limit),
         ).fetchall()
         return [{"role": role, "text": message} for role, message in reversed(rows)]
 
-    def _remember(self, account, chat, *turns):
+    def _remember(self, account, chat, *turns, stamp=None):
         limit = _limit(self._settings_for(account) or {})
         if not limit:
             return
         with self._db:
             self._db.executemany(
-                "INSERT INTO history(account, chat, role, text) VALUES (?, ?, ?, ?)",
-                [(account, chat, role, text) for role, text in turns],
+                "INSERT INTO history(account, chat, role, text, stamp) VALUES (?, ?, ?, ?, ?)",
+                [(account, chat, role, text, stamp if stamp is not None else self._now()) for role, text in turns],
             )
             self._trim_chat(account, chat, limit)
 
@@ -525,7 +527,7 @@ class Chatbot:
         self._db.execute(
             """DELETE FROM history WHERE seq IN (
                    SELECT seq FROM history WHERE account = ? AND chat = ?
-                   ORDER BY seq DESC LIMIT -1 OFFSET ?
+                   ORDER BY stamp DESC, seq DESC LIMIT -1 OFFSET ?
                )""", (account, chat, limit),
         )
 
@@ -634,6 +636,11 @@ class Chatbot:
         owner = settings.get("_owner_exclusions")
         protected = own | _identities(owner) | _identities(self._all_managed_identities())
         peer = self.dm_identities(account, event["chat"], event.get("sender"), event.get("sender_alt"))
+        if chat.endswith("@lid") and self._resolve_chat(account, chat) == chat:
+            known = settings.get("handoffs", {}).get(chat, {}).get("contact", "")
+            if known.endswith("@s.whatsapp.net"):
+                chat = known
+                peer.add(known)
         if peer & protected:
             return
         if self._db.execute("SELECT 1 FROM replies_sent WHERE message = ?", (event["id"],)).fetchone():
@@ -723,7 +730,7 @@ class Chatbot:
         if until > self._now() or stamp < until:
             if (until > self._now() and stamp >= math.floor(changed) and body
                     and self._handoff_rule(account, settings, chat)):
-                self._remember(account, chat, ("user", body))
+                self._remember(account, chat, ("user", body), stamp=stamp)
             return
         if not body and not (self._media_root and (
                 kind == "image" and settings.get("image_enabled")

@@ -27,7 +27,26 @@ Acuan [PRD penjualan](2026-12-19-whatsapp-control-sales-prd.md) §7. Titik awal 
 
 ### Task 6. Rilis
 
-- [ ] Bandingkan arsip bersih dan paket terpasang, uji lifecycle Hermes dalam profil terisolasi dengan data simulasi. Catat commit, lingkungan, uji gagal dan berhasil serta batas uji nyata. Perbarui petunjuk penggunaan. Jaga profil aktif tetap utuh.
+- [x] Bandingkan arsip bersih dan paket terpasang, uji lifecycle Hermes dalam profil terisolasi dengan data simulasi. Catat commit, lingkungan, uji gagal dan berhasil serta batas uji nyata. Perbarui petunjuk penggunaan. Jaga profil aktif tetap utuh.
+
+## Kandidat akhir di work/whatsapp-control
+
+**Revisi kode yang diuji** · `4247bea765754cbb070aa2bda3a7885e980fafd4` · 19 Desember 2026 WIB. Seluruh pemeriksaan di bawah lulus dari arsip Git bersih. Tidak ada pemasangan ke profil aktif atau publikasi GitHub dalam pengujian ini.
+
+| Pemeriksaan | Hasil |
+| --- | --- |
+| Suite kandidat, CPython 3.12.15 dan 3.14.9 | 346/346 pada setiap versi |
+| npm ci, npm run check, bridge Node 22.23.5 | 24/24 |
+| Seluruh tes lama persis dari `5a80cef` di atas kode kandidat | 228/228 Python per versi dan 22/22 Node |
+| Impor API publik Hermes, contoh di panduan dan dua pengujian registri Hermes | Lulus |
+| Pemasangan, pembaruan, disable, enable, pin dan pemulihan | 9/9 dengan dua akun simulasi |
+| Membuka data dengan versi bergantian | Empat kali buka ulang, tanda terima lama dan pairing tetap dapat dipakai |
+
+### Tinjauan dan uji pemulihan tambahan
+
+- Pada `9aff2f5`, tes yang ditambahkan dalam `53477d2` menunjukkan delapan kegagalan pembelian, empat asersi pencatatan transaksi dan dua kegagalan bridge. Pada `53477d2`, hasil yang ditandai parsial, usang, gagal atau ambigu tidak melunasi pesanan dan tidak menyerahkan produk. Reservasi stok berpindah bersama produk privat yang dijadikan produk bersama. Pengurangan lokal dibedakan dari pembacaan stok absolut. Identitas DM untuk tanda terima perangkat dicocokkan dengan tujuan asli atau alias yang terverifikasi. Pemeriksaan status berhenti jika tool pemasok dicabut. Arsip `708ba9e` dengan pengujian middleware pemilik lulus 344 tes Python per versi, 24 bridge dan sembilan pemeriksaan lifecycle.
+- Pada `708ba9e`, dua debit dengan respons hilang, masing-masing dua unit dari stok lima, menyisakan tiga unit setelah rekonsiliasi berurutan. Pada `4247bea`, kedua urutan menghasilkan satu unit. Nomor urut permintaan disimpan sebelum debit. Tidak ada pembelian ulang saat memulihkan hasil.
+- Uji tambahan pada `4247bea` menggunakan stok tujuh, tiga pesanan dua unit, ketiga respons debit hilang dan satu restart. Kombinasikan enam urutan penerimaan hasil dengan delapan kemungkinan keberadaan `remaining_stock` pada tiga tanda terima pemasok. Seluruh 48 kombinasi menyisakan satu unit, tiga pembelian dan tiga pengiriman sintetis.
 
 ## Bukti per tahap
 
@@ -68,7 +87,7 @@ Arsip `9aff2f5` lulus 334 tes pada tiap versi Python dan 22 tes Node. Dengan sel
 
 Uji dengan CLI Hermes 1.0.6 `bfc3c81caa`, Python 3.14.9, runtime Node 26.12.1 dan Git 2.54.0. Gunakan HOME dan HERMES_HOME baru, remote Git lokal berisi objek commit asli dan dua akun offline sintetis. Sandbox macOS memblokir jaringan dan penulisan di luar direktori sementara. Dependensi berasal dari cache lokal dan dicocokkan dengan lockfile. Izin dependensi Node diberikan melalui prompt standar Hermes.
 
-| Pemeriksaan CLI | Hasil untuk `f242abf` dan `9aff2f5` |
+| Pemeriksaan CLI | Hasil untuk `f242abf`, `9aff2f5`, `708ba9e` dan `4247bea` |
 | --- | --- |
 | 1–3. Instal dan aktifkan `5a80cef`, nonaktifkan lalu aktifkan lagi | Status sesuai pada `plugins info` dan `plugins list`. Data dua akun identik. |
 | 4–6. `plugins update` ke kandidat, nonaktifkan lalu aktifkan lagi | Commit dan berkas cocok dengan arsip. Modul Node bisa dimuat. Data dua akun identik. |

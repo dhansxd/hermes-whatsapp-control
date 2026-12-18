@@ -157,3 +157,14 @@ class FollowupTest(ControlFixture):
         self.assertNotIn(self.b,requests[0])
         await self.call("resume",chat=self.a)
         self.assertNotIn("Minta admin",await self.call("report"))
+
+    async def test_followup_alias_merge_cannot_revive_expired_human_requests(self):
+        bot = self.service.bot
+        for account, request, manual in (("shop",self.a,self.lid), ("other",self.lid,self.a)):
+            bot._now = lambda: 1000
+            bot.pause(account,request,30,requested=True)
+            bot._now = lambda: 1100
+            bot.pause(account,manual,500)
+            bot._link_dm(self.event("merge","new",self.lid,sender_alt=self.a,account=account),self.a)
+            self.assertEqual(bot.paused_until(account,self.a),1600)
+            self.assertEqual(bot.human_requests(account),[])

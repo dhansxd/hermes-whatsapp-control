@@ -250,8 +250,6 @@ class Chatbot:
                 self._trim_chat(account, chat, _limit(self._settings_for(account) or {}))
                 lid_until, lid_generation, lid_resumed, lid_changed = self._pause_state(account, lid)
                 if lid_generation:
-                    was_requested = self._db.execute(
-                        "SELECT requested FROM pauses WHERE account=? AND chat=?", (account,lid)).fetchone()[0]
                     until, generation, resumed, changed = self._pause_state(account, chat)
                     resumed = max(lid_resumed, resumed)
                     # The old pause on an unresolved address cannot override a later explicit resume.
@@ -259,17 +257,20 @@ class Chatbot:
                         lid_until = resumed
                     if changed < resumed:
                         until = resumed
+                    requested = self._db.execute(
+                        """SELECT 1 FROM pauses WHERE account=? AND chat IN (?,?) AND requested=1
+                           AND until>? AND changed_at>=? LIMIT 1""",
+                        (account, lid, chat, self._now(), resumed),
+                    ).fetchone() is not None
                     self._db.execute(
-                        """INSERT INTO pauses(account, chat, until, generation, resumed_at, changed_at)
-                           VALUES (?, ?, ?, ?, ?, ?)
+                        """INSERT INTO pauses(account, chat, until, generation, resumed_at, changed_at, requested)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT(account, chat) DO UPDATE SET until = excluded.until,
                            generation = excluded.generation, resumed_at = excluded.resumed_at,
-                           changed_at = excluded.changed_at""",
+                           changed_at = excluded.changed_at, requested = excluded.requested""",
                         (account, chat, max(lid_until, until), max(lid_generation, generation) + 1,
-                         resumed, max(lid_changed, changed)),
+                         resumed, max(lid_changed, changed), requested),
                     )
-                    if was_requested and lid_until > resumed:
-                        self._db.execute("UPDATE pauses SET requested=1 WHERE account=? AND chat=?", (account,chat))
                     self._db.execute("DELETE FROM pauses WHERE account = ? AND chat = ?", (account, lid))
 
     def paused_until(self, account, chat):

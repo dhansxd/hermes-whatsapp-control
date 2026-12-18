@@ -12,10 +12,13 @@ PERSONA_ACTIONS = {"set_persona", "clear_persona"}
 HANDOFF_ACTIONS = {"set_handoff", "clear_handoff"}
 STYLE_ACTIONS = {"set_style", "clear_style"}
 FLOW_ACTIONS = {"set_flow", "clear_flow"}
+CUSTOMER_READ = {"inbox", "search_inbox", "draft_context", "products"}
+CUSTOMER_WRITE = {"update_customer", "save_product", "delete_product"}
 FLOW_TIMINGS = {"batch_ms", "presence_ms", "part_delay_ms"}
 FLOW_FLAGS = {"mark_read", "typing", "multipart", "allow_silent"}
 CHAT_RULES = {action: rule for rule, actions in (("persona", PERSONA_ACTIONS), ("handoff", HANDOFF_ACTIONS),
                                                  ("style", STYLE_ACTIONS), ("flow", FLOW_ACTIONS)) for action in actions}
+CHAT_RULES.update({"set_inbox": "tracking", "clear_inbox": "tracking", "set_sales": "sale", "clear_sales": "sale"})
 ACCOUNT = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 PHONE = re.compile(r"[1-9][0-9]{5,14}\Z")
 JID = re.compile(r"[0-9]+(?:-[0-9]+)?@(?:s\.whatsapp\.net|lid|g\.us)\Z")

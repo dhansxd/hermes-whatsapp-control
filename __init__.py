@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 
 from .settings import (
+    CUSTOMER_READ, CUSTOMER_WRITE,
     CHAT_RULES, JID, PLUGIN, SCHEDULE_ACTIONS, control_configured, phone_number, read_json,
 )
 from .owner_request import OwnerTurns
@@ -19,13 +20,19 @@ OWNER_ACTIONS = {
     "operation_status", "retry_operation", "set_dm_reply", "local_time", "scheduled_operations", "cancel_scheduled",
     "get_persona", "react", "edit_text",
     "learn_style",
-} | SCHEDULE_ACTIONS | set(CHAT_RULES)
+} | SCHEDULE_ACTIONS | set(CHAT_RULES) | CUSTOMER_READ | CUSTOMER_WRITE
 READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata", "group_list", "contacts",
                 "operation_status", "local_time", "scheduled_operations", "get_persona", "learn_style"}
+READ_ACTIONS |= CUSTOMER_READ
 SCHEMA = {
     "name": "whatsapp_control",
     "description": (
         "Run explicit WhatsApp owner commands without asking again. "
+        "Use set_inbox to retain selected customer messages within history_limit, inbox for waiting times and topic hints, "
+        "search_inbox for source messages and transcripts (omit query to interpret by meaning). "
+        "Use update_customer for state, notes, labels and product agreements. With draft_context write the draft only in this owner DM. "
+        "Use save_product to merge catalogue fields. Only selected public facts reach buyers via set_sales. "
+        "set_inbox and set_sales use chat, chats or their scope. Neither grants replies. "
         "Call this tool in the same turn when the verified owner supplies the required details. "
         "If the owner omits the account, omit accounts and use the effective default. The only paired account "
         "is automatically the default. Ask for a sender only if there is no default and the action needs one. "
@@ -87,6 +94,21 @@ SCHEMA = {
             "persona_scope": {"type": "string", "enum": ["dm", "group", "all"],
                               "description": "All DMs, all groups, or the account, including future chats."},
             "flow_scope": {"type": "string", "enum": ["dm", "group", "all"]},
+            "inbox_scope": {"type": "string", "enum": ["dm", "group", "all"]},
+            "sales_scope": {"type": "string", "enum": ["dm", "group", "all"]},
+            "sender": {"type": "string", "description": "Buyer ID within a group."},
+            "labels": {"type":"array", "items":{"type":"string"}},
+            "note": {"type":"string", "description":"Private owner note."},
+            "state": {"type":"string", "enum":["waiting_owner","waiting_customer","done"]},
+            "open_topics": {"type":"array", "items":{"type":"string"}},
+            "since": {"type":"number", "description":"Unix seconds, inclusive."},
+            "before": {"type":"number", "description":"Unix seconds, exclusive."},
+            "query": {"type":"string"},
+            "product_id": {"type":"string"},
+            "product_ids": {"type":"array", "items":{"type":"string"}, "description":"Products available for this chat. ['*'] selects all."},
+            "product": {"type":"object", "description":"Public fields name, year, color, mileage, condition, price, location, availability (sold for sold units), description. Owner-only cost, private, margin, minimum. Reusable ad text, photo and video file paths."},
+            "agreement": {"type":"string", "description":"Public agreement with this buyer about product_id."},
+            "notify_on": {"type":"array", "items":{"type":"string","enum":["cod","arrival","payment"]}},
             "batch_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
             "presence_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
             "part_delay_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
@@ -345,6 +367,9 @@ def register(ctx):
             if action in READ_ACTIONS or action == "cancel_scheduled":
                 result = await worker(action, args)
             else:
+                if action == "save_product" and args.get("product"):
+                    args = {**args, "product": {k: attachment_path(v, root) if k in {"photo", "video"} and v else v
+                                                for k, v in args["product"].items()}}
                 if action in {"send_media", "post_status"} and args.get("path"):
                     args = {**args, "path": attachment_path(args["path"], root)}
 

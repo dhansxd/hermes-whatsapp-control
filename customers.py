@@ -1,0 +1,132 @@
+"""Connect the opt-in customer features to the existing owner and chatbot paths."""
+import time
+
+from .chatbot import _chat_key, _identities, _jid, _limit
+from .inbox import Inbox
+from .products import Products, signals
+
+
+def customer_job(action, args, whatsapp_id):
+    if action == "update_customer":
+        chat = whatsapp_id(args.get("chat"))
+        sender = whatsapp_id(args.get("sender"), groups=False) if chat.endswith("@g.us") else ""
+        return {"chat": chat, "sender": sender, **{k: args[k] for k in (
+            "labels", "note", "state", "open_topics", "product_id", "agreement") if k in args}}
+    if action in ("save_product", "delete_product"):
+        return {"product_id": args["product_id"], "product": args.get("product", {})}
+
+
+class Customers:
+    def __init__(self, bot, db):
+        self.bot = bot
+        self.inbox = Inbox(db)
+        self.products = Products(db)
+
+    def forget(self, account):
+        self.inbox.forget(account)
+        self.products.forget(account)
+
+    def key(self, account, chat, sender=""):
+        return account, self.bot._resolve_chat(account, chat), self.bot._resolve_chat(account, sender)
+
+    def read(self, account, action, args, whatsapp_id):
+        if action == "products":
+            return self.products.list(account)
+        chat = whatsapp_id(args["chat"]) if args.get("chat") else None
+        sender = whatsapp_id(args["sender"], groups=False) if args.get("sender") else ""
+        _, target, peer = self.key(account, chat, sender)
+        since = args.get("since", 0)
+        if action == "inbox":
+            return self.inbox.list(account, state=args.get("state"), chat=target, since=since)
+        options = dict(chat=target or None, sender=peer or None, since=since, before=args.get("before"),
+                       limit=args.get("limit", 50))
+        if action == "search_inbox":
+            return self.inbox.search(account, args.get("query", ""), **options)
+        if not target or (target.endswith("@g.us") and not peer):
+            raise ValueError("Select a buyer for the private draft.")
+        item, agreement = self.products.interest(account, target, peer)
+        return {"messages": self.inbox.search(account, **options),
+                "customer": self.inbox._get((account, target, peer)),
+                "product_id": item, "agreement": agreement,
+                "product": self.products.context(account, target, peer, {"product_ids":[item]}, "", retain=False)
+                if item else {}}
+
+    def apply(self, account, action, payload):
+        if action == "update_customer":
+            key = self.key(account, payload["chat"], payload["sender"])
+            if payload.keys() & {"product_id", "agreement"}:
+                previous, terms = self.products.interest(*key)
+                product = payload.get("product_id", previous)
+                self.products.remember(*key, product, payload.get("agreement", terms if product == previous else None))
+            return self.inbox.annotate(*key, payload)
+        identifier = payload["product_id"]
+        if action == "save_product":
+            self.products.save(account, identifier, payload["product"])
+        else:
+            self.products.remove(account, identifier)
+        return {"product_id": identifier}
+
+    def rule(self, account, chat, name):
+        rules = self.bot._settings_for(account).get(name, {})
+        result = {}
+        for _, rule in self.bot.chat_rules(account, rules, chat):
+            result.update(rule)
+        return result
+
+    def observe(self, event, *, transcript=None):
+        account = event["account"]
+        settings = self.bot._settings_for(account)
+        if (not settings.get("trackings") or not _limit(settings) or not event.get("live")
+                or not event.get("id") or not event.get("chat") or (event.get("media") or {}).get("view_once")):
+            return
+        manual = event.get("manual_outbound") or event.get("manual_group")
+        if event.get("from_me") and not manual:
+            return
+        chat = _chat_key(event)
+        group = chat.endswith("@g.us")
+        sender = event.get("quote_author") if manual and group else event.get("sender")
+        if not sender:
+            return
+        if group and not manual and _jid(event.get("sender_alt")).endswith("@s.whatsapp.net"):
+            sender = event["sender_alt"]
+        peer = self.bot.dm_identities(account, sender, None if manual else event.get("sender_alt"))
+        if peer & (_identities(settings.get("_owner_exclusions")) | _identities(event.get("self_ids"))
+                   | _identities(self.bot._all_managed_identities())):
+            return
+        if not group and chat.endswith("@lid"):
+            # A lone LID cannot prove that a previously linked phone is still its owner.
+            if self.bot._resolve_chat(account, chat) != chat:
+                return
+        key = self.key(account, chat, sender if group else "")
+        if not self.rule(account, key[1], "trackings").get("enabled"):
+            return
+        self.inbox.record(*key, event["id"], event.get("timestamp") or time.time(),
+                          ("manual" if event.get("authored", True) else "forwarded") if manual else "guest",
+                          transcript or event.get("text", ""),
+                          transcript=bool(transcript), limit=_limit(settings))
+
+    def sent(self, account, chat, sender, identifier, body, role="assistant", stamp=None):
+        if not chat or not self.rule(account, chat, "trackings").get("enabled"):
+            return
+        if chat.endswith("@g.us") and not sender:
+            return
+        key = self.key(account, chat, sender if chat.endswith("@g.us") else "")
+        self.inbox.record(*key, identifier, stamp or time.time(), role, body,
+                          limit=_limit(self.bot._settings_for(account)))
+
+    def context(self, event, chat, body, *, retain=True):
+        account = event["account"]
+        rule = self.rule(account, chat, "sales")
+        sender = event.get("sender") if chat.endswith("@g.us") else ""
+        return self.products.context(*self.key(account, chat, sender), rule, body,
+                                     retain=retain and bool(_limit(self.bot._settings_for(account))))
+
+    async def notify(self, event, chat, body):
+        account = event["account"]
+        watched = self.rule(account, chat, "sales").get("notify_on", ())
+        matches = [name for name in signals(body) if name in watched] if watched else []
+        owner = self.bot._settings_for(account).get("_owner_dm")
+        if owner and matches:
+            notice = (f"{account} · {chat} · {event['sender']} · {', '.join(matches)}. "
+                      f"Pernyataan pelanggan, belum diverifikasi.\n“{body[:300]}”")
+            await self.bot._deliver_text(account, owner, notice)

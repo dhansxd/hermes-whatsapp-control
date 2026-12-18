@@ -130,6 +130,7 @@ class Chatbot:
                  managed_identities=None, *, media_root=None,
                  all_managed_identities=None, profile_home=None, now=time.time, persona_directory=None):
         self._llm = llm
+        self.customers = None
         self._profile_home = profile_home
         self._transport = transport
         self._settings_for = settings_for
@@ -573,6 +574,7 @@ class Chatbot:
         await self._transport(
             "send_text", account, {"chat": destination, "text": text, "message_id": identifier},
         )
+        return identifier
 
     async def _complete_reply(self, **options):
         try:
@@ -686,14 +688,14 @@ class Chatbot:
         aliases = ()
         if (self._persona_directory and event.get("chat_type") == "dm"
                 and (settings.get("personas") or settings.get("handoffs") or settings.get("styles")
-                     or settings.get("flows"))):
+                     or settings.get("flows") or settings.get("sales"))):
             raw = _jid(event["chat"])
             try:
                 aliases = await self._persona_directory(account, raw, bool(event.get("sender_alt")))
             except ValueError:
                 # An ambiguous DM must not inherit a contact's history or instructions.
                 return
-            if (settings.get("handoffs") or settings.get("flows")) and aliases and raw.endswith("@lid"):
+            if (settings.get("handoffs") or settings.get("flows") or settings.get("sales")) and aliases and raw.endswith("@lid"):
                 # Lock, claim and pause the same DM even if the bridge delivered just its LID.
                 phone = next((jid for jid in aliases if jid.endswith("@s.whatsapp.net")), None)
                 if phone:
@@ -776,6 +778,8 @@ class Chatbot:
                     if not settings.get("stt_command"):
                         raise ValueError("no transcription command configured")
                     body = await self._get_media(event, settings, kind, chat, generation) or ""
+                    if body and self.customers:
+                        self.customers.observe(event, transcript=body)
             except (OSError, ValueError, RuntimeError, TimeoutError):
                 media_note = "The attachment could not be processed. Do not infer its contents. Ask for text or a resend if needed."
         return body, image, media_note
@@ -866,9 +870,16 @@ class Chatbot:
         if media_note:
             instructions += " " + media_note
         history = self._history(account, chat, _limit(settings))
-        input_blocks = [{"type": "text", "text": json.dumps(
-            {"prior_turns": history, "current_message": body}, ensure_ascii=False
-        )}]
+        message = {"prior_turns": history, "current_message": body}
+        if self.customers and settings.get("sales"):
+            context = self.customers.context(event, chat, body)
+            if context:
+                instructions += (" Use current product facts over old messages. Clarify ambiguous products. "
+                                 "Do not invent missing facts or confirm a payment from buyer claims.")
+                message["sales"] = context
+            with contextlib.suppress(RuntimeError, OSError):
+                await self.customers.notify(event, chat, body)
+        input_blocks = [{"type": "text", "text": json.dumps(message, ensure_ascii=False)}]
         input_blocks.extend(images)
         options = dict(
             json_schema=schema, timeout=45, max_tokens=550,
@@ -920,7 +931,12 @@ class Chatbot:
                 await batch.wait(flow.get("part_delay_ms", 0))
                 if not self._can_answer(batch, chat, aliases):
                     return
-            await self._deliver_text(account, event["chat"], part)
+            if "sales" in message and self.customers.context(event, chat, body, retain=False) != message["sales"]:
+                return
+            started = self._now()
+            identifier = await self._deliver_text(account, event["chat"], part)
+            if self.customers and settings.get("trackings"):
+                self.customers.sent(account, chat, event["sender"], identifier, part, stamp=started)
             if self._pause_state(account, chat)[1] != generation:
                 return
             self._remember(account, chat, *turns, ("assistant", part))

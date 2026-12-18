@@ -16,11 +16,13 @@ from pathlib import Path
 from weakref import WeakValueDictionary
 
 from .chatbot import Chatbot
+from .customers import Customers, customer_job
 from .operations import DEFERRED_FOR_CONNECTION, OperationLedger
 from .reply_schedule import get_local_time, make_run_time, make_schedule
 from .runtime import Bridge, BridgeError, MAX_FRAME, encode_frame, socket_dir
 from .scheduled_media import remove_scheduled_attachment, stage_attachment
 from .settings import (
+    CUSTOMER_READ, CUSTOMER_WRITE,
     CHAT_RULES, FLOW_ACTIONS, HANDOFF_ACTIONS, JID, PERSONA_ACTIONS, SCHEDULE_ACTIONS, STYLE_ACTIONS,
     account_id, control_configured, effective_default_account, flow_patch, handoff_patch,
     pause_duration, phone_number, policy_patch, private_dir, read_json, write_json,
@@ -32,7 +34,8 @@ CORRECTIONS = {"react", "edit_text"}
 MUTATIONS = SEND | CORRECTIONS | {"post_status", "group_create", "group_members", "group_settings"}
 READS = {"group_metadata", "group_list", "contacts", "recent_messages", "pauses", "policy", "get_persona", "learn_style"}
 SETTINGS = ({"configure", "set_default", "pause", "extend_pause", "resume", "set_dm_reply"}
-            | SCHEDULE_ACTIONS | set(CHAT_RULES))
+            | SCHEDULE_ACTIONS | set(CHAT_RULES) | CUSTOMER_WRITE)
+READS |= CUSTOMER_READ
 logger = logging.getLogger(__name__)
 
 
@@ -189,6 +192,7 @@ class Service:
         self.bot = Chatbot(root / "chatbot.sqlite", llm, self.bot_transport, self.bot_settings,
                            self.is_active, managed_identities=self.identities, media_root=root / "bridge" / "media",
                            profile_home=root.parent.parent, persona_directory=self.inbound_persona_aliases)
+        self.customers = self.bot.customers = Customers(self.bot, self.db)
 
     def is_active(self):
         return not self.stop.is_set() and not self.purging and self.active()
@@ -238,6 +242,11 @@ class Service:
             if event["event"] == "presence":
                 self.bot.handle_presence(event)
                 return
+            if self.accounts[account].get("trackings"):
+                try:
+                    self.customers.observe(event)
+                except Exception:
+                    logger.warning("Could not index the selected customer message.")
             if event.get("manual_outbound") is True or event.get("manual_group") is True:
                 # Commit the pause before a ready model task can admit its reply.
                 try:
@@ -366,6 +375,7 @@ class Service:
         self.bot.forget_account(account)
         with self.db:
             self.ledger.forget_account(account)
+            self.customers.forget(account)
             rows = self.db.execute("""SELECT id, authorized, plan FROM plans
                 WHERE EXISTS (SELECT 1 FROM json_each(plans.plan, '$.accounts') WHERE key=?)""", (account,)).fetchall()
             for operation_id, authorized, serialized in rows:
@@ -487,9 +497,12 @@ class Service:
             self.accounts[account].update(settings)
             if "history_limit" in normalized:
                 self.bot.trim_history(account, normalized["history_limit"])
+                self.customers.inbox.trim(account, normalized["history_limit"])
         return {"accounts": accounts, "updated": sorted(normalized)}
 
     async def account_read(self, account, action, args):
+        if action in CUSTOMER_READ:
+            return self.customers.read(account, action, args, whatsapp_id)
         if action == "learn_style":
             from .style import describe_style
             targets = scoped_targets(args, "source_scope")
@@ -499,7 +512,10 @@ class Service:
                 return {target: describe_style([], start, now) for target in targets}
             aliases = await self.resolve_dm_targets(account, targets, {})
             selected = {target: set(aliases.get(target, [target])) for target in targets}
-            rows = await self.bridge.call("style_samples", account, {"chats": sorted(set.union(*selected.values()))})
+            chats = set.union(*selected.values())
+            rows = self.customers.inbox.manual(account, chats)
+            with contextlib.suppress(RuntimeError, OSError):
+                rows.extend(await self.bridge.call("style_samples", account, {"chats": sorted(chats)}))
             return {target: describe_style((row for row in rows if row["chat"] in ids
                                             and (not row.get("phone") or row["phone"] in ids)), start, now)
                     for target, ids in selected.items()}
@@ -530,6 +546,15 @@ class Service:
         return await self.bridge.call(action, account, payload)
 
     def operation_jobs(self, action, args, targets):
+        if action in CUSTOMER_WRITE:
+            return [customer_job(action, args, whatsapp_id)]
+        if action in {"set_inbox", "clear_inbox"}:
+            return [{"tracking_targets": scoped_targets(args, "inbox_scope"),
+                     "tracking": {"enabled": args.get("enabled", True)} if action == "set_inbox" else {}}]
+        if action in {"set_sales", "clear_sales"}:
+            return [{"sale_targets": scoped_targets(args, "sales_scope"),
+                     "sale": {k: args[k] for k in ("product_ids", "notify_on", "ad_only") if k in args}
+                     if action == "set_sales" else {}}]
         if action in CORRECTIONS:
             if not args.get("source_id") or not isinstance(args.get("text"), str):
                 raise ValueError("Select the original message and the reaction or corrected text.")
@@ -810,9 +835,9 @@ class Service:
     async def inbound_persona_aliases(self, account, target, has_alternate):
         settings = self.accounts.get(account, {})
         needs_phone = target.endswith("@lid") and not has_alternate
-        if not (needs_phone and (settings.get("handoffs") or settings.get("flows"))) and not any(
+        if not (needs_phone and (settings.get("handoffs") or settings.get("flows") or settings.get("sales"))) and not any(
                 key.endswith("@lid") and rule.get("contact") == key or needs_phone and key.endswith("@s.whatsapp.net")
-                   for name in ("personas", "handoffs", "styles", "flows") for key, rule in settings.get(name, {}).items()):
+                   for name in ("personas", "handoffs", "styles", "flows", "sales") for key, rule in settings.get(name, {}).items()):
             return ()
         # The bridge can receive a single ID before it has a reverse contact record.
         targets = [] if has_alternate else [target]
@@ -1122,6 +1147,10 @@ class Service:
                                                        defer_unavailable=scheduled and (recovering or available))
                         if result is DEFERRED_FOR_CONNECTION:
                             waiting = True
+                        elif (action in {"send_text", "send_media"} and result.get("status") == "accepted"
+                              and self.accounts.get(account, {}).get("trackings")):
+                            self.customers.sent(account, target, (payload.get("quote_key") or {}).get("participant"),
+                                                result["message_id"], payload.get("text") or payload.get("caption"), "owner")
             results = self.ledger.status(operation_id)
             if scheduled and not waiting:
                 if any(receipt["state"] in {"unconfirmed", "partial"} for receipt in results):
@@ -1180,6 +1209,8 @@ class Service:
 
     async def apply_setting(self, action, account, payload):
         self.check_active()
+        if action in CUSTOMER_WRITE:
+            return self.customers.apply(account, action, payload)
         if action == "configure":
             return self.configure([account], payload["policy"], local=False)
         if action == "set_default":
@@ -1265,7 +1296,7 @@ class Service:
                 updates["instructions"] = text
                 continue
             rule = {}
-            if name in {"handoff", "flow"} and payload[name]:
+            if name in {"handoff", "flow", "tracking", "sale"} and payload[name]:
                 rule = {**previous, **payload[name]}
             elif text:
                 if mode == "append" and previous:

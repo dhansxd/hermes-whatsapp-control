@@ -31,6 +31,13 @@ class Inbox:
         self.db.execute("DELETE FROM customer_threads WHERE account=?", (account,))
         self.db.execute("DELETE FROM customer_messages WHERE account=?", (account,))
 
+    def trim(self, account, limit):
+        with self.db:
+            self.db.execute("""DELETE FROM customer_messages WHERE rowid IN (
+                SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (
+                    PARTITION BY chat,sender ORDER BY stamp DESC,rowid DESC) AS n
+                    FROM customer_messages WHERE account=?) WHERE n>?)""", (account, limit))
+
     def _get(self, key):
         row = self.db.execute("SELECT data FROM customer_threads WHERE account=? AND chat=? AND sender=?", key).fetchone()
         return json.loads(row[0]) if row else {

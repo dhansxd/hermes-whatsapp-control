@@ -1,0 +1,78 @@
+import json
+import time
+
+from control_fixture import ControlFixture
+
+
+class CustomerTest(ControlFixture):
+    async def transport(self, op, account, args=None):
+        if op == "style_samples":
+            return []
+        return await super().transport(op, account, args)
+
+    async def test_inbox_observes_only_selected_conversations_without_enabling_replies(self):
+        await self.receive("untracked", "mas?")
+        await self.call("set_inbox", chat=self.a)
+        await self.receive("1", "harga, foto dan COD?", self.lid, sender_alt=self.a)
+        await self.receive("2", "bocor?", self.b)
+        await self.receive("3", "18 juta", self.a, from_me=True, manual_outbound=True)
+        self.start()
+        item, = await self.call("inbox")
+        self.assertEqual([item["chat"], item["open_topics"]], [self.a, ["photo", "cod"]])
+        self.assertEqual(len(await self.call("search_inbox", chat=self.a)), 2)
+        self.assertEqual((await self.call("learn_style", chat=self.a, days=30))[self.a]["sample_count"], 1)
+        await self.call("update_customer", chat=self.a, note="khusus pemilik", labels=["nego"], state="done")
+        self.assertEqual((await self.call("inbox", state="done"))[0]["labels"], ["nego"])
+        self.assertEqual(await self.call("inbox", accounts=["other"]), [])
+        await self.call("clear_inbox", chat=self.a)
+        await self.receive("4", "ready?")
+        self.assertEqual(await self.call("search_inbox", query="ready"), [])
+        self.assertFalse(self.model.called)
+        self.assertFalse(self.sent)
+
+    async def test_inbox_excludes_owner_other_accounts_replays_and_disabled_history(self):
+        await self.call("set_inbox", inbox_scope="dm")
+        await self.receive("owner", "halo", self.owner+"@s.whatsapp.net")
+        await self.receive("old", "halo", live=False)
+        await self.receive("dupe", "berapa?")
+        await self.receive("dupe", "berapa?")
+        await self.receive("unknown", "private", media={"view_once":True})
+        self.assertEqual(len(await self.call("search_inbox")), 1)
+        await self.call("configure", policy={"history_limit":0})
+        await self.receive("disabled", "new")
+        self.assertEqual(await self.call("search_inbox"), [])
+
+    async def test_inbox_successful_sends_and_private_drafts(self):
+        await self.call("set_inbox", chat=self.a)
+        await self.call("configure", policy={"dm_mode":"all"})
+        await self.receive("guest", "masih ada?")
+        self.assertEqual((await self.call("inbox"))[0]["state"], "waiting_customer")
+        await self.call("send_text", chat=self.a, text="Harga 18 juta")
+        self.assertEqual(len(await self.call("search_inbox")), 3)
+        draft = await self.call("draft_context", chat=self.a)
+        self.assertEqual(len(draft["messages"]), 3)
+        self.assertEqual(len(self.sent), 2)
+
+    async def test_product_owner_tool_and_guest_boundaries(self):
+        await self.call("save_product", product_id="vh", product={"name":"Vario", "color":"Hitam",
+                        "cost":13000000, "private":"supplier x", "price":18000000})
+        await self.call("save_product", product_id="vp", product={"name":"Vario", "color":"Putih", "price":17000000})
+        self.assertEqual((await self.call("products"))["vh"]["cost"],13000000)
+        await self.call("update_customer", chat=self.a, product_id="vh", agreement="DP 2 juta", note="min 16jt")
+        await self.call("set_sales", chat=self.a, product_ids=["vh","vp"], notify_on=["payment"])
+        await self.call("configure", policy={"dm_mode":"all"})
+        await self.receive("1", "mau bayar DP Vario hitam")
+        await self.receive("1", "mau bayar DP Vario hitam")
+        info = str(self.model.await_args)
+        self.assertIn("DP 2 juta", info)
+        self.assertIn("18000000", info)
+        self.assertNotRegex(info, "13000000|supplier|16jt|17000000")
+        notices = [args for _,_,args in self.sent if args["chat"] == self.owner+"@s.whatsapp.net"]
+        self.assertEqual(len(notices),1)
+        self.assertIn("belum", notices[0]["text"].lower())
+        await self.receive("2", "Hitam?", self.b)
+        self.assertNotRegex(str(self.model.await_args), "18000000|DP 2 juta")
+        await self.call("save_product", product_id="vh", product={"availability":"sold"})
+        await self.receive("3", "ready?")
+        self.assertIn("sold", str(self.model.await_args))
+        self.assertNotIn("vh", await self.call("products", accounts=["other"]))

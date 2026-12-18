@@ -500,7 +500,8 @@ class Service:
             aliases = await self.resolve_dm_targets(account, targets, {})
             selected = {target: set(aliases.get(target, [target])) for target in targets}
             rows = await self.bridge.call("style_samples", account, {"chats": sorted(set.union(*selected.values()))})
-            return {target: describe_style((row for row in rows if row["chat"] in ids), start, now)
+            return {target: describe_style((row for row in rows if row["chat"] in ids
+                                            and (not row.get("phone") or row["phone"] in ids)), start, now)
                     for target, ids in selected.items()}
         if action == "get_persona":
             settings = self.accounts[account]

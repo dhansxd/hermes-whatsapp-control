@@ -475,6 +475,10 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
     const live = type === 'notify' && !requestId;
     const manual = live && Boolean(key.fromMe) && !getOutgoing.get(entry.account, key.id);
     const manualOutbound = manual && !isGroup;
+    const origin = context ?? content.videoMessage?.contextInfo ?? content.documentMessage?.contextInfo;
+    const stylePhone = chat.endsWith('@lid') && senderAlt?.endsWith('@s.whatsapp.net') ? senderAlt : undefined;
+    const authored = manual && !origin?.isForwarded && !origin?.forwardingScore &&
+      (!chat.endsWith('@lid') || Boolean(stylePhone));
     const quoteId = typeof context?.stanzaId === 'string' && context.stanzaId !== key.id &&
       (!context.remoteJid || normalized(context.remoteJid) === chat) ? context.stanzaId : undefined;
     const timestamp = Number(message.messageTimestamp ?? 0);
@@ -491,7 +495,7 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
         ...supported, chat, id: key.id, timestamp, from_me: Boolean(key.fromMe),
         ...(isGroup && !key.fromMe && sender ? { participant: sender } : {}),
         text: String(text || content.videoMessage?.caption || content.documentMessage?.caption || '').slice(0, 500),
-        media, attachment, manual,
+        media, attachment, authored, stylePhone, styleText: authored ? text : undefined,
       });
     }
     if (!text && !media && !manual) continue;
@@ -500,6 +504,7 @@ function handleMessages(entry, { messages, type, requestId }, cacheOwn = false) 
       sender, sender_alt: senderAlt, text, mentions: (context?.mentionedJid ?? []).map((id) => normalized(id)),
       is_group: isGroup, chat_type: isGroup ? 'group' : 'dm', from_me: Boolean(key.fromMe), live, media,
       manual_outbound: manualOutbound,
+      ...(manual ? { authored } : {}),
       ...(manual && isGroup ? { manual_group: true } : {}),
       ...(quoteId ? { quote_id: quoteId, quote_author: normalized(context.participant) } : {}),
       self_ids: [entry.identity?.id, entry.identity?.lid, entry.identity?.phone].filter(Boolean),
@@ -1126,6 +1131,7 @@ async function execute({ op, account, args = {} }) {
       const text = textArgument(args.text, 'corrected text');
       const result = await send(entry, chat, { edit: key, text }, args.message_id);
       original.text = text.slice(0, 500);
+      original.authored = false;
       original.message = { conversation: text };
       return result;
     }
@@ -1137,8 +1143,8 @@ async function execute({ op, account, args = {} }) {
     case 'style_samples': {
       const selected = new Set(args.chats.map(id => jid(id)));
       return [...entry.recentMessages.values()]
-        .filter(row => selected.has(row.chat) && row.manual && row.text && Date.now() - row.storedAt <= messageMaxAgeMs)
-        .map(({ id, chat, timestamp, text }) => ({ id, chat, timestamp, text }));
+        .filter(row => selected.has(row.chat) && row.authored && row.styleText && Date.now() - row.storedAt <= messageMaxAgeMs)
+        .map(({ id, chat, timestamp, styleText: text, stylePhone: phone }) => ({ id, chat, timestamp, text, phone }));
     }
     case 'recent_messages': {
       const chat = jid(args.chat);

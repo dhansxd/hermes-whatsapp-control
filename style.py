@@ -8,7 +8,7 @@ from statistics import median
 _CUES = {
     "Address": "mas mbak mba mbah bu pak om kak gan lur bro bos sis bang dek dulur cak kang mbakyu sam",
     "Indonesian": "aku saya kamu anda terima kasih makasih iya tidak gak nggak dong deh ya",
-    "Javanese": "nggih geh matur nuwun niki njenengan panjenengan mboten kulo kula monggo aku kowe ora wis wes durung opo sampun",
+    "Javanese": "nggih geh matur nuwun niki njenengan panjenengan mboten kulo kula monggo kowe ora wis wes durung opo sampun",
     "Abbreviations": "yg dgn krn gpp blm udh sdh tdk gk bgt dr lg jg sy",
     "Laughter": "wkwk wkwkwk haha hahaha hehe hehehe hihi",
 }

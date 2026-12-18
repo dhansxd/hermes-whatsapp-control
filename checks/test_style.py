@@ -63,3 +63,14 @@ class StyleScopeTest(ControlFixture):
         self.service.accounts["shop"].update(history_limit=0)
         self.assertEqual((await self.call("learn_style", chat=self.a))[self.a]["sample_count"], 0)
         self.assertEqual(self.sent, [])
+
+    async def test_style_reassignment_keeps_old_phone_out_of_new_samples(self):
+        async def moved(op, account, args=None):
+            if op == "contacts":
+                return [{"id": self.lid, "phone": self.b}]
+            return [{"id":"old", "chat":self.lid, "phone":self.a, "timestamp":time.time()-10, "text":"nggih"},
+                    {"id":"new", "chat":self.lid, "phone":self.b, "timestamp":time.time()-5, "text":"Aku di rumah."}]
+        self.service.bridge.call = moved
+        preview = (await self.call("learn_style", chat=self.b))[self.b]
+        self.assertEqual(preview["sample_count"],1)
+        self.assertNotIn("Javanese", preview["instructions"])

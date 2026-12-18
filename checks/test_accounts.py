@@ -11,8 +11,10 @@ from wa_contact_access_test import cli, runtime, service
 
 class AccountControlTest(ControlFixture):
     async def test_account_personas_leave_permissions_owner_and_manual_pause_in_effect(self):
+        await self.call("save_product", product_id="bag", product={"name": "Canvas bag"})
+        await self.call("set_sales", sales_scope="dm", product_ids=["bag"])
         await self.call("set_persona", accounts=["shop"], persona_scope="all", instructions="Store A")
-        await self.receive("catalog-setup-permission", "Do you have it?")
+        await self.receive("catalog-setup-permission", "Do you have the Canvas bag?")
         self.model.assert_not_called()
         await self.call("configure", accounts=["shop"], policy={"dm_mode": "all", "group_mode": "off"})
         await self.call("pause", accounts=["shop"], chat="15550100103", until_resumed=True)

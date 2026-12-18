@@ -17,7 +17,7 @@ OWNER_ACTIONS = {
     "send_text", "send_media", "forward_message", "post_status", "recent_messages",
     "group_create", "group_members", "group_metadata", "group_list", "group_settings", "contacts",
     "operation_status", "retry_operation", "set_dm_reply", "local_time", "scheduled_operations", "cancel_scheduled",
-    "get_persona",
+    "get_persona", "react", "edit_text",
 } | SCHEDULE_ACTIONS | PERSONA_ACTIONS | HANDOFF_ACTIONS
 READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata", "group_list", "contacts",
                 "operation_status", "local_time", "scheduled_operations", "get_persona"}
@@ -57,6 +57,8 @@ SCHEMA = {
         "A queued result means it will run at the scheduled time. Use scheduled_operations to list the queue "
         "and cancel_scheduled with an operation_id to cancel a queued action. "
         "Use send_text for one manual reply. Use configure to set an overall policy. "
+        "Use react or edit_text with chat, source_id from recent_messages, and text. For react give the emoji "
+        "or empty text to remove it. Only the sending account's original text can be edited. "
         "Use recent_messages to locate an original message for forwarding or a quoted text reply. "
         "For a quoted reply use send_text with quote_id and one account and chat containing the original. "
         "For an existing operation use "

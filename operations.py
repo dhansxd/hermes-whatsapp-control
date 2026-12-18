@@ -9,7 +9,7 @@ import uuid
 from .runtime import BridgeError
 
 
-SEND_ACTIONS = {"send_text", "send_media", "post_status", "forward_message"}
+SEND_ACTIONS = {"send_text", "send_media", "post_status", "forward_message", "react", "edit_text"}
 RETRYABLE = {"rejected", "unavailable"}
 KNOWN_FAILURES = {"unavailable", "invalid", "rejected"}
 DEFERRED_FOR_CONNECTION = object()

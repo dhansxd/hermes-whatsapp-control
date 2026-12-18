@@ -27,7 +27,8 @@ from .settings import (
 
 
 SEND = {"send_text", "send_media", "forward_message"}
-MUTATIONS = SEND | {"post_status", "group_create", "group_members", "group_settings"}
+CORRECTIONS = {"react", "edit_text"}
+MUTATIONS = SEND | CORRECTIONS | {"post_status", "group_create", "group_members", "group_settings"}
 READS = {"group_metadata", "group_list", "contacts", "recent_messages", "pauses", "policy", "get_persona"}
 SETTINGS = ({"configure", "set_default", "pause", "extend_pause", "resume", "set_dm_reply"}
             | SCHEDULE_ACTIONS | PERSONA_ACTIONS | HANDOFF_ACTIONS)
@@ -510,6 +511,10 @@ class Service:
         return await self.bridge.call(action, account, payload)
 
     def operation_jobs(self, action, args, targets):
+        if action in CORRECTIONS:
+            if not args.get("source_id") or not isinstance(args.get("text"), str):
+                raise ValueError("Select the original message and the reaction or corrected text.")
+            return [{"chat": whatsapp_id(args.get("chat")), "source_id": args["source_id"], "text": args["text"]}]
         if action == "configure":
             return [{"policy": policy_patch(args.get("policy"))}]
         if action == "set_default":
@@ -644,7 +649,7 @@ class Service:
         jobs = self.operation_jobs(action, args, targets)
         run_at = None
         if args.keys() & {"run_at_local", "run_after_seconds"}:
-            if action not in MUTATIONS:
+            if action not in MUTATIONS or action in CORRECTIONS:
                 raise ValueError("Use an outbound WhatsApp action to schedule a send or group change.")
             run_at = make_run_time(args)
         # Hash action-specific normalized inputs before resolving a wildcard or

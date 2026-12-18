@@ -37,6 +37,7 @@ class ProductTest(unittest.TestCase):
         self.items.remember(*self.key, "vh", "DP 2 juta")
         self.assertEqual(self.ask("deal?")["agreement"], "DP 2 juta")
         self.assertNotIn("agreement", self.ask("Putih?"))
+        self.assertEqual(self.ask("Hitam?")["agreement"], "DP 2 juta")
         self.assertNotIn("agreement", self.items.context("shop", "group", "2", self.products, "Hitam?"))
         self.assertEqual(self.items.context(*self.key, {}, "Vario"), {})
         self.items.forget("shop")

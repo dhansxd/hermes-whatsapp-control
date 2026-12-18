@@ -102,7 +102,7 @@ class Customers:
             return
         if group and not manual and _jid(event.get("sender_alt")).endswith("@s.whatsapp.net"):
             sender = event["sender_alt"]
-        peer = self.bot.dm_identities(account, sender, None if manual else event.get("sender_alt"))
+        peer = self.bot.dm_identities(account, sender, None if manual and group else event.get("sender_alt"))
         if peer & (_identities(settings.get("_owner_exclusions")) | _identities(event.get("self_ids"))
                    | _identities(self.bot._all_managed_identities())):
             return
@@ -122,6 +122,9 @@ class Customers:
         if not chat or not self.rule(account, chat, "trackings").get("enabled"):
             return
         if chat.endswith("@g.us") and not sender:
+            return
+        if self.bot.dm_identities(account, chat, sender) & _identities(
+                self.bot._settings_for(account).get("_owner_exclusions")):
             return
         key = self.key(account, chat, sender if chat.endswith("@g.us") else "")
         self.inbox.record(*key, identifier, stamp or time.time(), role, body,

@@ -302,3 +302,13 @@ class ReplyFlowTest(ControlFixture):
         await self.receive("guest", "Private question")
         self.assertFalse(self.sent)
         self.assertFalse(self.messages())
+
+    async def test_flow_presence_queued_with_group_message(self):
+        await self.call("configure", policy={"group_mode":"all","require_mention":False})
+        await self.call("set_flow", chat=self.group, batch_ms=5, presence_ms=160)
+        self.service.on_event(self.event("g","ask",self.group))
+        self.service.on_event({"event":"presence","account":"shop","chat":self.group,"sender":self.a,"state":"recording"})
+        await asyncio.sleep(.04)
+        self.assertFalse(self.sent)
+        await asyncio.gather(*self.service.jobs)
+        self.assertEqual(len(self.sent),1)

@@ -76,3 +76,21 @@ class CustomerTest(ControlFixture):
         await self.receive("3", "ready?")
         self.assertIn("sold", str(self.model.await_args))
         self.assertNotIn("vh", await self.call("products", accounts=["other"]))
+
+    async def test_inbox_never_retains_the_owner_command_chat(self):
+        await self.call("set_inbox",inbox_scope="all")
+        owner = self.owner+"@s.whatsapp.net"
+        await self.receive("p", "private", self.lid, sender_alt=owner, from_me=True, manual_outbound=True)
+        await self.call("send_text", chat=owner, text="private reminder")
+        self.assertFalse(await self.call("search_inbox"))
+
+    async def test_product_group_buyer_identity_prefers_current_phone(self):
+        await self.call("configure", policy={"dm_mode":"all","group_mode":"all","require_mention":False})
+        await self.receive("verify", "hello", self.lid, sender_alt=self.a)
+        await self.call("set_inbox", chat=self.group)
+        await self.call("save_product",product_id="vh", product={"name":"Hitam"})
+        await self.call("set_sales",chat=self.group,product_ids=["vh"])
+        await self.call("update_customer",chat=self.group,sender=self.a,product_id="vh",agreement="A agreement")
+        await self.receive("switch","Hitam",self.group,sender=self.lid,sender_alt=self.b)
+        self.assertNotIn("A agreement", str(self.model.await_args))
+        self.assertEqual((await self.call("inbox",state="waiting_customer"))[0]["sender"],self.b)

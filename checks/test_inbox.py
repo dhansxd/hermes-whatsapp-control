@@ -59,3 +59,9 @@ class InboxTest(unittest.TestCase):
         self.assertFalse(self.inbox.search("shop", "private"))
         self.assertEqual(len(self.inbox.manual("shop", {"101@lid"})), 2)
         self.assertEqual(self.inbox.list("other"), [])
+
+    def test_inbox_same_second_and_deferral_are_not_resolutions(self):
+        self.record(900.4, "18 juta", "assistant")
+        self.record(900, "Ada foto? COD?")
+        self.record(901, "Saya cek foto dan COD dulu ya", "assistant")
+        self.assertEqual(self.inbox.list("shop")[0]["open_topics"], ["photo", "cod"])

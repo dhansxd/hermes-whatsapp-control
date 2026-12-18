@@ -222,6 +222,10 @@ class Chatbot:
         if not chat.endswith("@s.whatsapp.net"):
             return
         account = event["account"]
+        if event.get("id") and self._db.execute(
+                "SELECT 1 FROM seen WHERE account=? AND chat=? AND message=?",
+                (account, chat, event["id"])).fetchone():
+            return
         lids = _identities((event.get("chat"), event.get("sender"), event.get("sender_alt")))
         for lid in sorted(value for value in lids if value.endswith("@lid")):
             with self._db:
@@ -520,7 +524,7 @@ class Chatbot:
         with self._db:
             self._db.executemany(
                 "INSERT INTO history(account, chat, role, text, stamp) VALUES (?, ?, ?, ?, ?)",
-                [(account, chat, role, text, stamp if stamp is not None else self._now()) for role, text in turns],
+                [(account, chat, role, text, int(stamp if stamp is not None else self._now())) for role, text in turns],
             )
             self._trim_chat(account, chat, limit)
 
@@ -700,6 +704,10 @@ class Chatbot:
                 phone = next((jid for jid in aliases if jid.endswith("@s.whatsapp.net")), None)
                 if phone:
                     self._link_dm(event, phone)
+            elif settings.get("handoffs") and raw.endswith("@s.whatsapp.net"):
+                for lid in aliases:
+                    if lid.endswith("@lid"):
+                        self._link_dm({**event, "sender_alt":lid}, raw)
         chat = self._resolve_chat(account, _chat_key(event))
         await self._handle_event(event, chat, stamp, aliases, interrupted)
 
@@ -883,8 +891,11 @@ class Chatbot:
                 instructions += (" Use current product facts over old messages. Clarify ambiguous products. "
                                  "Do not invent missing facts or confirm a payment from buyer claims.")
                 message["sales"] = context
-            with contextlib.suppress(RuntimeError, OSError):
-                await self.customers.notify(event, chat, body)
+            for source, (text, _, _) in zip(batch.events, contents):
+                if not source.get("_notified"):
+                    source["_notified"] = True
+                    with contextlib.suppress(RuntimeError, OSError):
+                        await self.customers.notify(source, chat, text)
         input_blocks = [{"type": "text", "text": json.dumps(message, ensure_ascii=False)}]
         input_blocks.extend(images)
         options = dict(
@@ -957,7 +968,8 @@ class Chatbot:
         try:
             if closing:
                 await self._deliver_text(account, event["chat"], closing)
-                self._remember(account, chat, ("assistant", closing))
+                if self._pause_state(account, chat)[1] == generation + 1:
+                    self._remember(account, chat, ("assistant", closing))
         finally:
             settings = self._settings_for(account) or {}
             owner = settings.get("_owner_dm")

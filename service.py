@@ -102,7 +102,7 @@ def named_targets(targets, entries):
     return labels, {identifier: matches for identifier, matches in ambiguous.items() if matches}
 
 
-def recipient_aliases(records):
+def recipient_aliases(records, *, selected=()):
     candidates = {}
     for contact in records:
         if not isinstance(contact, dict):
@@ -113,6 +113,9 @@ def recipient_aliases(records):
         lids = {item for item in ids if isinstance(item, str) and item.endswith("@lid") and JID.fullmatch(item)}
         for lid in lids:
             candidates.setdefault(lid, set()).update(phones)
+    if any(len(phones) > 1 and (lid in selected or phones.intersection(selected))
+           for lid, phones in candidates.items()):
+        raise ValueError("This contact has conflicting phone and LID mappings.")
     return {lid: next(iter(phones)) for lid, phones in candidates.items() if len(phones) == 1}
 
 
@@ -240,7 +243,7 @@ class Service:
         elif (event.get("event") in {"message", "presence"} and self.is_active()
               and account in self.accounts and account not in self.removing):
             if event["event"] == "presence":
-                self.bot.handle_presence(event)
+                asyncio.get_running_loop().call_soon(self.bot.handle_presence, event)
                 return
             if self.accounts[account].get("trackings"):
                 try:
@@ -846,7 +849,8 @@ class Service:
     async def inbound_persona_aliases(self, account, target, has_alternate):
         settings = self.accounts.get(account, {})
         needs_phone = target.endswith("@lid") and not has_alternate
-        if not (needs_phone and (settings.get("handoffs") or settings.get("flows") or settings.get("sales"))) and not any(
+        if not (not has_alternate and settings.get("handoffs")) and not (
+                needs_phone and (settings.get("flows") or settings.get("sales"))) and not any(
                 key.endswith("@lid") and rule.get("contact") == key or needs_phone and key.endswith("@s.whatsapp.net")
                    for name in ("personas", "handoffs", "styles", "flows", "sales") for key, rule in settings.get(name, {}).items()):
             return ()
@@ -863,7 +867,7 @@ class Service:
         # Bind initially LID-only rules once, before a future owner of the LID can inherit them.
         directory = recipient_aliases(contact_lists.get(account, ()))
         updates = {}
-        for name in ("personas", "handoffs", "styles", "flows"):
+        for name in ("personas", "handoffs", "styles", "flows", "sales", "trackings"):
             rules = settings.get(name, {})
             bound = dict(rules)
             for lid, rule in rules.items():
@@ -888,7 +892,7 @@ class Service:
         with contextlib.suppress(RuntimeError, OSError):
             records = results_list(await self.bridge.call("contacts", account), "contacts")
         contact_lists[account] = records
-        aliases = recipient_aliases(records)
+        aliases = recipient_aliases(records, selected=dm_targets)
         identities_by_target = {}
         for target in dm_targets:
             identities = self.bot.dm_identities(account, target, aliases.get(target))

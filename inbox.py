@@ -73,7 +73,7 @@ class Inbox:
                 SELECT rowid FROM customer_messages WHERE account=? AND chat=? AND sender=?
                 ORDER BY stamp DESC, rowid DESC LIMIT -1 OFFSET ?)""", (*key, limit))
             item = self._get(key)
-            if stamp < item.get("last_at", 0):
+            if int(stamp) < int(item.get("last_at", 0)):
                 return
             item.update(last_at=stamp, last_id=identifier, last_role=role)
             topics = [name for name, pattern in _TOPICS.items() if pattern.search(body)]
@@ -87,6 +87,9 @@ class Inbox:
                     item["state"] = "waiting_owner"
                     item["open_topics"] = list(dict.fromkeys(item["open_topics"] + topics))
             else:
+                if re.search(r"\b(cek|check|tunggu|wait|nanti|sebentar)\b", body, re.I):
+                    self._save(key, item)
+                    return item
                 if len(item["open_topics"]) == 1 and re.fullmatch(
                         r"(yes|no|iya|tidak|bisa|belum|ada|nggih|mboten)[.! ]*", body.strip(), re.I):
                     topics = item["open_topics"]

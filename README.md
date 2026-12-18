@@ -10,7 +10,7 @@ This repository owns WhatsApp Control. Calling is developed and released as a se
 
 - Control shows each account's display name and stable ID. Each QR creates a separate WhatsApp linked device with its own credentials in the active Hermes profile's Control data directory. Pairing, repair, unlink and purge apply only to Control devices. A phone number already used by the built-in WhatsApp gateway can scan a Control QR just like any other number.
 - The built-in WhatsApp gateway keeps its own session, access settings and reply policy. Control works with that gateway configured or unconfigured. WhatsApp synchronizes account activity between linked devices, so if you explicitly enable automatic replies in both clients for the same chat, both clients may answer.
-- Automatic guest replies are off by default. DM and group policies are separate. The owner can turn replies on for selected contacts, open them to everyone, or turn replies off for a specific contact. Guest interaction is text chat only, with no tools or owner memory.
+- Automatic guest replies are off by default. DM and group policies are separate. The owner can turn replies on for selected contacts, open them to everyone, or turn replies off for a specific contact. The guest chatbot has no owner tools or private owner memory. Optional sales settings let Control look up selected products and deliver invoices or purchased goods to the buyer’s DM.
 - When the owner types a reply directly in a WhatsApp DM, Control starts a 30-minute pause for that account and chat. Another manual reply restarts the timer. Only fresh eligible messages can trigger an automatic reply after expiry. This builds on Control's existing pause logic.
 
 The [implementation plan](docs/superpowers/plans/2026-12-03-whatsapp-control.md) records the comparison commits, acceptance scenarios, and remaining linked-device checks.
@@ -19,10 +19,10 @@ The [implementation plan](docs/superpowers/plans/2026-12-03-whatsapp-control.md)
 
 Use Hermes Agent 0.23.1 or later for natural-language owner commands from a WhatsApp DM. Hermes 0.22.7 or later can run the local CLI, service, and guest chatbot. Use a Hermes profile with `plugins.isolation: in_process`, Node.js 22.13 or later with npm, and one available Linked Devices slot on each account you plan to pair. [Hermes 0.23.1 sender context](https://github.com/NousResearch/hermes-agent/blob/v0.23.1/gateway/session_context.py)
 
-Install a reviewed GitHub commit and accept the Node dependency prompt from Hermes. Use your existing Hermes profile and choose a display name for the account, such as “Toko Utama”. [Installing plugins in Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
+The sales candidate lives on `work/whatsapp-control`. Check the [release evidence](docs/superpowers/plans/2026-12-19-sales-delivery.md) for the tested revision. The GitHub commands below apply once that revision has been published. Replace `FULL_COMMIT_SHA` with its published SHA. Install a reviewed GitHub commit and accept the Node dependency prompt from Hermes. Use your existing Hermes profile and choose a display name for the account, such as “Toko Utama”. [Installing plugins in Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
 
 ```sh
-hermes plugins install OWNER/REPO --ref FULL_COMMIT_SHA --enable
+hermes plugins install dhansxd/hermes-whatsapp-control --ref FULL_COMMIT_SHA --enable
 hermes whatsapp-control setup --account "Toko Utama"
 ```
 
@@ -50,7 +50,7 @@ While the gateway is running, temporary disconnects are retried using the existi
 
 ## Chatbot behavior
 
-Automatic replies are text even when a saved policy previously selected voice output. Owner actions can still send media and publish Voice Status.
+Ordinary chatbot replies use text even when a saved policy previously selected voice output. An enabled store can also send a payment QR or a purchased file. Owner actions can still send media and publish Voice Status.
 
 Ask Hermes in the owner DM to enable or disable automatic DM replies for one contact. Turning on one contact when DMs are off starts an allowlist for that contact alone. Changes to a contact’s DM replies leave group policy and other linked accounts intact. You can still ask Hermes to reply manually to a contact whose automatic replies are off.
 
@@ -65,6 +65,10 @@ By default, when you reply directly from the linked WhatsApp account in a DM, Co
 ### Layanan pelanggan dan iklan
 
 Lihat [panduan perintah DM untuk delapan fitur Control](docs/layanan-pelanggan.md). Pemilik bisa mengatur pengambilalihan, ritme balasan, profil gaya, antrean, produk, iklan, tindak lanjut dan rekap. Pemantauan pelanggan dan laporan harian dimulai hanya saat dipilih.
+
+### Penjualan
+
+Lihat [contoh perintah toko dan format integrasi](docs/penjualan.md). Pilih katalog privat atau bersama, harga per akun, sumber stok, cara bayar dan aturan pembelian. Pencarian Telegram yang tersedia hanya membaca katalog. Pembelian otomatis menggunakan tool pemasok yang mendukung saldo prabayar dan rekonsiliasi. Uji transaksi memakai simulasi.
 
 ### Persona chatbot
 
@@ -130,7 +134,7 @@ Use the picker's reset to **Auto** to follow the main model again. Hermes manage
 
 If purge reports `remote_unlinked: false`, remove the matching companion in **Linked Devices**. [Hermes durable plugin state](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins#store-durable-state) · [Unlink a WhatsApp device](https://faq.whatsapp.com/834124628020911/?helpref=hc_fnav)
 
-For an unpinned install, use `hermes plugins update hermes-whatsapp-control`. For a pinned install, use `hermes plugins install OWNER/REPO --force --ref NEW_FULL_COMMIT_SHA`. Follow Hermes's reload instructions for the gateway-hosted worker. For a standalone worker, run `hermes whatsapp-control serve` from the updated installation after the old worker stops. When upgrading from a version that used a terminal worker, stop that worker once before handing it to the gateway. [Hermes plugin management](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
+For an unpinned install, use `hermes plugins update hermes-whatsapp-control`. For a pinned install, use `hermes plugins install dhansxd/hermes-whatsapp-control --force --ref NEW_FULL_COMMIT_SHA`. Follow Hermes's reload instructions for the gateway-hosted worker. For a standalone worker, run `hermes whatsapp-control serve` from the updated installation after the old worker stops. When upgrading from a version that used a terminal worker, stop that worker once before handing it to the gateway. [Hermes plugin management](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
 
 **Pinned upgrades on Hermes 1.0.6.** A forced replacement of an enabled plugin can skip Node dependencies. If Control fails to start and the installed plugin has no `node_modules`, run `hermes plugins disable hermes-whatsapp-control`, then `hermes plugins install dhansxd/hermes-whatsapp-control --ref NEW_FULL_COMMIT_SHA --force --enable` in an interactive terminal. Accept the Node dependency prompt. Check `hermes whatsapp-control status` after the gateway reloads. This keeps the existing linked device.
 
@@ -139,6 +143,8 @@ The first v0.2.0 start associates an existing transport database with the profil
 ## Data handling
 
 Pairing creates WhatsApp credentials and Signal keys. Session state, account settings, handoff state, and configured chat history live under `plugin-data/hermes-whatsapp-control` in the Hermes profile. Keep that data, QR codes, and account IDs shown by `status` private.
+
+When a store is configured, the profile also contains product and supplier settings, order snapshots, payment references and fulfillment results. A proof image can go to the chatbot vision provider, or the selected document reader can receive the attachment. Keep the profile and backups private. Unlink removes the account’s order data. The shared catalogue and non-reversible transaction reference digests remain.
 
 For relative permissions, Control records the owner chat ID, message ID and send time in its profile data. Pending entries survive a gateway restart. When Hermes processes another observed owner message in that chat, Control drops the timing entry for the previously processed message. The timing records contain no message text.
 

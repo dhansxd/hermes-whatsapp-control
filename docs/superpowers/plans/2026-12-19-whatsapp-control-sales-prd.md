@@ -1,6 +1,6 @@
 # PRD — Penjualan otomatis di WhatsApp Control
 
-**19 Desember 2026 WIB · Usulan produk dan audit ulang · Belum diimplementasikan**
+**19 Desember 2026 WIB · PRD dan audit awal · [Implementasi, bukti pengujian dan batas simulasi](2026-12-19-sales-delivery.md)**
 
 [Rencana Control](2026-12-03-whatsapp-control.md) · [Persona per akun dan chat](2026-12-18-chatbot-persona-prd.md) · [PRD layanan pelanggan, bagian 6](2026-12-18-whatsapp-control-wacrew-prd.md#6-produk-dan-informasi-pelanggan) · [Fitur yang tersedia](../../layanan-pelanggan.md)
 
@@ -93,6 +93,8 @@ Cari berdasarkan kode produk (SKU), varian dan rujukan iklan yang cocok, lalu na
 **Batas integrasi yang perlu dibuktikan.** Panggilan model chatbot saat ini tidak menjalankan tugas Hermes. Uji dahulu jalur permintaan produk dari layanan Control ke kemampuan Hermes yang tersedia beserta pengembalian hasil ke pesanan yang benar. Pemasangan skill saja belum menyediakan jalur itu. Jika sumber tersebut sedang tidak tersedia, laporkan kendalanya dan biarkan katalog lokal serta percakapan lain tetap berjalan.
 
 ## 6. Audit ulang pada 19 Desember 2026
+
+Bagian ini menyimpan kondisi awal sebelum implementasi. Lihat [panduan penjualan](../../penjualan.md) untuk perilaku kandidat sekarang.
 
 **Versi.** Instalasi `5a80cef` dan cabang `work/whatsapp-control` pada `d0e59e9` memiliki kode identik. Hanya dua dokumen rencana yang berbeda. Saat audit, `main` pada `83e8e07` tertinggal 63 commit dan petunjuk instalasinya masih menyebut mode bot serta contoh label pribadi. Modul pelanggan dan katalog belum ada di revisi itu. Perbandingan ini berlaku sebelum penambahan PRD.
 

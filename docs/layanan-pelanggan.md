@@ -40,11 +40,13 @@ Analisis gaya memeriksa sampel manual yang tersedia dalam antrean terpilih serta
 
 ## Katalog dan iklan
 
-`save_product` memperbarui kolom yang dipilih pada `product_id`. `products` menampilkan katalog pemilik dan `delete_product` menghapus produk. Bidang publik meliputi `name`, `year`, `color`, `mileage`, `condition`, `location`, `price`, `availability` dan `description`. Simpan modal, margin, batas nego dan pemasok di `cost`, `margin`, `minimum` dan `private`. Hanya taruh informasi untuk pembeli dalam deskripsi publik, teks iklan dan kesepakatan.
+Lihat [panduan penjualan](penjualan.md) untuk katalog bersama, aturan harga per akun, pembacaan stok langsung, pembayaran, pesanan dan pemulihan setelah gangguan.
 
-- Pilih `product_ids` di `set_sales`. Pemilihan berdasarkan kutipan, nama, warna, tahun dan minat pembeli. Bila beberapa unit cocok, model diarahkan meminta detail. `notify_on` mengenali petunjuk COD, kedatangan dan pembayaran pada percakapan yang dilayani. Pernyataan pembeli tetap perlu dibedakan dari penerimaan uang.
+`save_product` memperbarui kolom yang dipilih pada `product_id`. `products` menampilkan katalog pemilik dan `delete_product` menghapus produk. Bidang publik meliputi `name`, `year`, `color`, `mileage`, `condition`, `location`, `price`, `availability` dan `description`. Simpan modal, margin, batas nego dan pemasok di `cost`, `margin`, `minimum` dan `supplier`. Kolom `private` dapat menampung catatan pemilik. Hanya taruh informasi untuk pembeli dalam deskripsi publik, teks iklan dan kesepakatan.
+
+- Pilih `product_ids` di `set_sales`. Pemilihan memperhitungkan kutipan iklan, SKU, varian, nama, alias, warna, tahun dan minat pembeli. Bila beberapa unit cocok, model diarahkan meminta detail. `notify_on` mengenali petunjuk COD, kedatangan dan pembayaran pada percakapan yang dilayani. Pernyataan pembeli tetap perlu dibedakan dari penerimaan uang.
 - Simpan materi di `ad` dan lokasi berkas lokal di `photo` atau `video`. Berkas harus tersedia saat membuat kiriman. Jadwal menyimpan salinan materi. `set_audience`, `audiences`, dan `delete_audience` mengelola kumpulan tujuan. Status memakai kontak saja. Pilih `send_text`, `send_media` atau `post_status` dengan ID produk.
-- Iklan ditautkan ke tanda terima akun, chat dan ID pesan. Kutipan langsung tetap bisa dikenali sesudah restart. `availability=sold` membatalkan jadwal iklan terkait yang masih mengantre. Materi yang telah dikirim tetap ada. `ad_stats` membedakan kutipan teramati, pembeli unik dan penjualan yang dicatat pemilik dengan `record_sale`, `source_id`, `chat` dan `sale_id`.
+- Iklan ditautkan ke tanda terima akun, chat dan ID pesan. Kutipan langsung tetap bisa dikenali sesudah restart. Stok nol atau `availability=sold` membatalkan jadwal iklan terkait yang masih mengantre. Materi yang telah dikirim tetap ada. `ad_stats` membedakan kutipan teramati, pembeli unik dan penjualan yang dicatat pemilik dengan `record_sale`, `source_id`, `chat` dan `sale_id`. Pembelian otomatis yang berasal dari kutipan iklan menambahkan penjualan satu kali.
 
 ## Tindak lanjut dan laporan
 

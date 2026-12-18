@@ -2,7 +2,7 @@
 
 > **For agentic workers:** Use superpowers:subagent-driven-development or superpowers:executing-plans when implementation starts. Check off steps as their verification passes.
 
-**Goal** Continue the existing Control plugin so its owner can manage WhatsApp and enable text-only guest replies, with a manual-reply handoff and a clean Hermes install.
+**Goal** Continue the existing Control plugin so its owner can manage WhatsApp and enable guest replies and optional sales workflows, with a manual-reply handoff and a clean Hermes install.
 
 **Architecture** Control runs its own Baileys companion for each QR-linked account. The worker can run standalone or under Hermes's `whatsapp_control` adapter. The optional verified-owner tool reads the host's authenticated DM context. Control owns its account policies, sessions and pause store. The stock WhatsApp gateway owns its configuration and credentials. WhatsApp Calling has its own plugin and release.
 
@@ -16,7 +16,7 @@
 
 [PRD — DM harian, layanan pelanggan, dan iklan grup](2026-12-18-whatsapp-control-wacrew-prd.md) collects eight topics. See the [delivery checklist](2026-12-18-control-delivery.md) and [owner guide](../../layanan-pelanggan.md) for implementation decisions. The scope stays within Control. No WACrew code or dependencies were imported.
 
-[PRD — Penjualan otomatis di WhatsApp Control](2026-12-19-whatsapp-control-sales-prd.md) records the follow-up audit, proposed shared catalogues, supplier checks, payment verification and order delivery. The eight completed stages below do not include automatic purchases.
+[PRD — Penjualan otomatis di WhatsApp Control](2026-12-19-whatsapp-control-sales-prd.md) records the follow-up audit. The [six-stage implementation and regression report](2026-12-19-sales-delivery.md) covers account targeting, shared catalogues, supplier checks, payment verification and order delivery. See the [owner guide](../../penjualan.md) for provider requirements and simulation boundaries.
 
 ## Control delivery
 

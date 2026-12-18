@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -60,3 +61,27 @@ class OwnerPathTest(ControlFixture):
             self.assertFalse(self.model.called)
             self.assertNotIn("dm_mode",self.service.accounts["shop"])
             self.assertEqual(self.service.accounts["other"],{})
+
+            # The registered owner tool can also run the new actions in an ordinary turn.
+            await invoke("rename_account",accounts=["shop"],name="Toko Utama")
+            await invoke("link_catalog",accounts=["Toko Utama","other"],catalog="Rumah")
+            await invoke("save_product",product_id="Rumah/M1",product={
+                "name":"Tas","sku":"M1","stock":2,"cost":26000})
+            await invoke("set_pricing",accounts=["Toko Utama"],catalog="Rumah",pricing={"add":10000})
+            await invoke("set_store",store={"recipient":"Toko A","transfer":"Bank A"})
+            self.assertEqual((await invoke("store"))["shop"]["recipient"],"Toko A")
+            self.assertNotIn("dm_mode",self.service.accounts["shop"])
+            self.assertFalse(self.model.called)
+            await invoke("set_sales",sales_scope="dm",product_ids=["Rumah/M1"])
+            await invoke("configure",policy={"dm_mode":"all"})
+            self.model.return_value=SimpleNamespace(parsed={"action":"order","text":"Pesananmu","quantity":2})
+            await self.receive("buy","Pesan 2 Tas",self.b)
+            order,=(await invoke("orders",chat=self.b))["shop"]
+            self.assertEqual(order["total"],72000)
+            await invoke("record_payment",order_id=order["id"],receipt={
+                "recipient":"Toko A","order_id":order["id"],"status":"paid","amount":72000,
+                "currency":"IDR","paid_at":time.time(),"reference":"test-transaction"})
+            await invoke("process_order",order_id=order["id"])
+            self.assertTrue((await invoke("orders",order_state="paid"))["shop"][0]["paid"])
+            self.assertFalse((await invoke("orders",accounts=["other"]))["other"])
+            self.assertEqual(self.model.await_count,1)

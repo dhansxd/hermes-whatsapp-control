@@ -84,6 +84,67 @@ class CustomerTest(ControlFixture):
         await self.call("send_text", chat=owner, text="private reminder")
         self.assertFalse(await self.call("search_inbox"))
 
+    async def test_inbox_outbound_lid_uses_verified_recipient_and_excludes_owner(self):
+        await self.call("set_inbox", inbox_scope="all")
+        phone = self.owner + "@s.whatsapp.net"
+
+        async def contacts(op, account, args=None):
+            if op == "contacts":
+                return [{"id": self.lid, "phone": phone}]
+            return await self.transport(op, account, args)
+
+        self.service.bridge.call = contacts
+        await self.call("send_text", chat=self.lid, text="owner-private")
+        phone = self.b
+        await self.call("send_text", chat=self.lid, text="customer")
+        self.assertEqual([args["chat"] for _, _, args in self.sent], [self.lid, self.lid])
+        messages = await self.call("search_inbox")
+        self.assertEqual([(row["chat"], row["text"]) for row in messages], [(self.b, "customer")])
+
+    async def test_inbox_paired_accounts_are_not_buyers_but_keep_normal_replies(self):
+        self.service.accounts["other"]["_identity"] = {"phone": self.a, "lid": self.lid}
+        await self.call("configure", policy={"dm_mode":"all", "group_mode":"all", "require_mention":False})
+        await self.call("set_inbox", inbox_scope="all")
+        await self.call("save_product", product_id="vh", product={"name":"Hitam", "ad":"Vario Hitam"})
+        await self.call("set_sales", sales_scope="all", product_ids=["vh"])
+        await self.call("send_text", chat=self.group, product_id="vh")
+        source = self.sent[-1][2]["message_id"]
+        await self.receive("paired", "Hitam?", self.lid, sender_alt=self.a)
+        await self.receive("quoted", "Hitam?", self.group, sender=self.a, quote_id=source)
+        await self.call("send_text", chat=self.a, text="internal")
+        await self.receive("normal", "Hitam?", self.b)
+        self.assertEqual([args["chat"] for _, _, args in self.sent],
+                         [self.group, self.lid, self.group, self.a, self.b])
+        self.assertEqual([row["chat"] for row in await self.call("search_inbox")], [self.b, self.b])
+        self.assertIsNone((await self.call("draft_context", chat=self.a))["product_id"])
+        self.assertEqual((await self.call("ad_stats"))[0]["buyers"], 0)
+
+    async def test_product_group_lid_never_inherits_dm_buyer(self):
+        await self.call("configure", policy={"dm_mode":"all", "group_mode":"all", "require_mention":False})
+        await self.receive("old", "Hello", self.lid, sender_alt=self.a)
+
+        async def moved(op, account, args=None):
+            if op == "contacts":
+                return [{"id": self.b, "lid": self.lid, "phone": self.b}]
+            return await self.transport(op, account, args)
+
+        self.service.bridge.call = moved
+        await self.call("set_inbox", chat=self.group)
+        await self.call("save_product", product_id="vh", product={"name":"Hitam", "ad":"Vario Hitam"})
+        await self.call("set_sales", chat=self.group, product_ids=["vh"])
+        await self.call("update_customer", chat=self.group, sender=self.a, product_id="vh", agreement="A only")
+        await self.call("send_text", chat=self.group, product_id="vh")
+        source = self.sent[-1][2]["message_id"]
+        await self.receive("a", "A history", self.group, sender=self.a, quote_id=source)
+        self.assertIn("A only", str(self.model.await_args))
+        await self.receive("unresolved", "Hitam?", self.group, sender=self.lid, quote_id=source)
+        message = json.loads(self.model.await_args.kwargs["input"][0]["text"])
+        self.assertNotIn("agreement", message["sales"])
+        self.assertEqual(message["prior_turns"], [])
+        messages = await self.call("search_inbox", chat=self.group)
+        self.assertCountEqual([row["sender"] for row in messages], [self.a, self.a, self.lid, self.lid])
+        self.assertEqual((await self.call("ad_stats"))[0]["buyers"], 2)
+
     async def test_product_group_buyer_identity_prefers_current_phone(self):
         await self.call("configure", policy={"dm_mode":"all","group_mode":"all","require_mention":False})
         await self.receive("verify", "hello", self.lid, sender_alt=self.a)

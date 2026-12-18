@@ -114,6 +114,19 @@ class ReplyFlowTest(ControlFixture):
         self.assertCountEqual([m["current_message"] for m in self.messages()], ["Mas\nVario hitam?", "COD?", "Other"])
         self.assertCountEqual([account for _, account, _ in self.sent], ["shop", "shop", "other"])
 
+    async def test_flow_group_lid_and_former_dm_owner_do_not_share_a_batch(self):
+        self.service.accounts["shop"].update(dm_mode="all", group_mode="all", require_mention=False)
+        await self.receive("dm", "Hello", self.lid, sender_alt=self.a)
+        self.model.reset_mock()
+        await self.call("set_flow", chat=self.group, batch_ms=10)
+        await self.burst(
+            self.event("1", "A", self.group, sender=self.a),
+            self.event("2", "Unknown", self.group, sender=self.lid),
+            self.event("3", "B", self.group, sender=self.lid, sender_alt=self.b),
+            self.event("4", "Again", self.group, sender=self.b),
+        )
+        self.assertCountEqual([m["current_message"] for m in self.messages()], ["A", "Unknown", "B\nAgain"])
+
     async def test_flow_photo_voice_and_text_share_a_turn_with_scoped_signals_and_fallback(self):
         self.service.accounts["shop"].update(dm_mode="all", image_enabled=True,
                                              stt_command=[sys.executable, "-c", "print('Masih ada?')", "{input_path}"])

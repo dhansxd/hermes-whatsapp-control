@@ -606,7 +606,9 @@ class Chatbot:
             return
         account = event["account"]
         chat = self._resolve_chat(account, event.get("chat"))
-        sender = self._resolve_chat(account, event.get("sender"))
+        sender = _jid(event.get("sender"))
+        if not chat.endswith("@g.us"):
+            sender = self._resolve_chat(account, sender)
         for (label, target, peer), batch in self._pending.items():
             if (label, target) != (account, chat):
                 continue
@@ -769,7 +771,7 @@ class Chatbot:
         if flow and interrupted is not None:
             if interrupted.is_set():
                 return
-            sender = self._resolve_chat(account, _chat_key(event, sender=True))
+            sender = _chat_key(event, sender=True)
         key = account, chat, sender
         active = self._pending.get(key)
         if active and active.generation == generation and active.options == flow and active.append(event):
@@ -970,7 +972,8 @@ class Chatbot:
             started = self._now()
             identifier = await self._deliver_text(account, event["chat"], part)
             if self.customers and settings.get("trackings"):
-                self.customers.sent(account, chat, _chat_key(event, sender=True), identifier, part, stamp=started)
+                self.customers.sent(account, chat, _chat_key(event, sender=True), identifier, part,
+                                    stamp=started, event=event)
             if self._pause_state(account, chat)[1] != generation:
                 return
             self._remember(account, history_chat, *turns, ("assistant", part))

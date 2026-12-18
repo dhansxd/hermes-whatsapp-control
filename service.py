@@ -199,7 +199,8 @@ class Service:
         self.bot = Chatbot(root / "chatbot.sqlite", llm, self.bot_transport, self.bot_settings,
                            self.is_active, managed_identities=self.identities, media_root=root / "bridge" / "media",
                            profile_home=root.parent.parent, persona_directory=self.inbound_persona_aliases)
-        self.customers = self.bot.customers = Customers(self.bot, self.db)
+        self.customers = self.bot.customers = Customers(
+            self.bot, self.db, lambda: (jid for label in self.accounts for jid in self.identities(label)))
         self.followups = Followups(self)
 
     def is_active(self):
@@ -1247,8 +1248,9 @@ class Service:
                         elif action in {"send_text", "send_media"} and result.get("status") == "accepted":
                             self.followups.activity(account, (target, job.get("_effect")), time.time())
                             if self.accounts.get(account, {}).get("trackings"):
-                                self.customers.sent(account, target, (payload.get("quote_key") or {}).get("participant"),
-                                                    result["message_id"], payload.get("text") or payload.get("caption"), "owner")
+                                peer = (payload.get("quote_key") or {}).get("participant") if target.endswith("@g.us") else target
+                                self.customers.sent(account, job.get("_effect") or target, peer, result["message_id"],
+                                                    payload.get("text") or payload.get("caption"), "owner")
             results = self.ledger.status(operation_id)
             if scheduled and not waiting:
                 if any(receipt["state"] in {"unconfirmed", "partial"} for receipt in results):

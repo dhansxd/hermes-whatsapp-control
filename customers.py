@@ -22,8 +22,9 @@ def customer_job(action, args, whatsapp_id):
 
 
 class Customers:
-    def __init__(self, bot, db):
+    def __init__(self, bot, db, paired_identities):
         self.bot = bot
+        self.paired_identities = paired_identities
         self.inbox = Inbox(db)
         self.products = Products(db)
         self.ads = Adverts(db)
@@ -34,7 +35,18 @@ class Customers:
         self.ads.forget(account)
 
     def key(self, account, chat, sender=""):
-        return account, self.bot._resolve_chat(account, chat), self.bot._resolve_chat(account, sender)
+        # A group participant's LID may have changed hands since the last DM.
+        return account, self.bot._resolve_chat(account, chat), _jid(sender)
+
+    def _excluded(self, account, chat, sender=None, event=None):
+        event = event or {}
+        peers = {sender}
+        if not event.get("manual_group"):
+            peers.update((event.get("sender"), event.get("sender_alt")))
+        ids = (_identities(peers) if chat.endswith("@g.us")
+               else self.bot.dm_identities(account, chat, *peers))
+        protected = _identities(self.bot._settings_for(account).get("_owner_exclusions"))
+        return bool(ids & (protected | _identities(event.get("self_ids")) | _identities(self.paired_identities())))
 
     def read(self, account, action, args, whatsapp_id):
         if action == "audiences":
@@ -97,14 +109,8 @@ class Customers:
             return
         chat = _chat_key(event)
         group = chat.endswith("@g.us")
-        sender = event.get("quote_author") if manual and group else event.get("sender")
-        if not sender:
-            return
-        if group and not manual and _jid(event.get("sender_alt")).endswith("@s.whatsapp.net"):
-            sender = event["sender_alt"]
-        peer = self.bot.dm_identities(account, sender, None if manual and group else event.get("sender_alt"))
-        if peer & (_identities(settings.get("_owner_exclusions")) | _identities(event.get("self_ids"))
-                   | _identities(self.bot._all_managed_identities())):
+        sender = event.get("quote_author") if manual and group else _chat_key(event, sender=True)
+        if not sender or self._excluded(account, chat, sender, event):
             return
         if not group and chat.endswith("@lid"):
             # A lone LID cannot prove that a previously linked phone is still its owner.
@@ -118,13 +124,12 @@ class Customers:
                           transcript or event.get("text", ""),
                           transcript=bool(transcript), limit=_limit(settings))
 
-    def sent(self, account, chat, sender, identifier, body, role="assistant", stamp=None):
+    def sent(self, account, chat, sender, identifier, body, role="assistant", stamp=None, event=None):
         if not chat or not self.rule(account, chat, "trackings").get("enabled"):
             return
         if chat.endswith("@g.us") and not sender:
             return
-        if self.bot.dm_identities(account, chat, sender) & _identities(
-                self.bot._settings_for(account).get("_owner_exclusions")):
+        if self._excluded(account, chat, sender, event):
             return
         key = self.key(account, chat, sender if chat.endswith("@g.us") else "")
         self.inbox.record(*key, identifier, stamp or time.time(), role, body,
@@ -142,7 +147,8 @@ class Customers:
         if not product:
             return not rule.get("ad_only")
         event["_ad"] = product
-        self.ads.record(account, chat, source, "reply", event["id"], _chat_key(event, sender=True))
+        if not self._excluded(account, chat, event=event):
+            self.ads.record(account, chat, source, "reply", event["id"], _chat_key(event, sender=True))
         return True
 
     def context(self, event, chat, body, *, retain=True):
@@ -151,15 +157,15 @@ class Customers:
         sender = _chat_key(event, sender=True) if chat.endswith("@g.us") else ""
         if event.get("_ad") and "product_ids" not in rule:
             rule["product_ids"] = [event["_ad"]]
-        return self.products.context(*self.key(account, chat, sender), rule, body, event.get("_ad"),
-                                     retain=retain and bool(_limit(self.bot._settings_for(account))))
+        retain = retain and bool(_limit(self.bot._settings_for(account))) and not self._excluded(account, chat, event=event)
+        return self.products.context(*self.key(account, chat, sender), rule, body, event.get("_ad"), retain=retain)
 
     async def notify(self, event, chat, body):
         account = event["account"]
         watched = self.rule(account, chat, "sales").get("notify_on", ())
         matches = [name for name in signals(body) if name in watched] if watched else []
         owner = self.bot._settings_for(account).get("_owner_dm")
-        if owner and matches:
+        if owner and matches and not self._excluded(account, chat, event=event):
             notice = (f"{account} · {chat} · {event['sender']} · {', '.join(matches)}. "
                       f"Pernyataan pelanggan, belum diverifikasi.\n“{body[:300]}”")
             await self.bot._deliver_text(account, owner, notice)

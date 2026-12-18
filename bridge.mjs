@@ -584,6 +584,17 @@ async function openSocket(entry) {
   socket.ev.on('messages.upsert', (data) => {
     if (boundSocket(entry, socket) && !entry.stagedAuth) handleMessages(entry, data);
   });
+  socket.ev.on('presence.update', ({ id, presences }) => {
+    if (!boundSocket(entry, socket) || entry.stagedAuth) return;
+    const chat = normalized(id);
+    if (!chat || chat === 'status@broadcast') return;
+    for (const [participant, info] of Object.entries(presences ?? {})) {
+      const sender = normalized(participant);
+      if (sender && info?.lastKnownPresence) {
+        output({ event: 'presence', account: entry.account, chat, sender, state: info.lastKnownPresence });
+      }
+    }
+  });
   socket.ev.on('connection.update', ({ connection, qr, lastDisconnect }) => {
     if (!boundSocket(entry, socket)) return;
     if (qr) {
@@ -1087,6 +1098,35 @@ async function execute({ op, account, args = {} }) {
   const entry = requireSocket(account);
   const socket = entry.socket;
   switch (op) {
+    case 'presence': {
+      if (!['composing', 'paused'].includes(args.state)) throw new Error('Unknown typing state');
+      await socket.sendPresenceUpdate(args.state, jid(args.chat));
+      return { state: args.state };
+    }
+    case 'mark_read':
+    case 'react':
+    case 'edit_text': {
+      const chat = jid(args.chat);
+      const original = storedMessage(entry, chat, textArgument(args.source_id, 'a message ID'));
+      if (!original || (chat.endsWith('@g.us') && !original.from_me && !original.participant)) {
+        throw new Error('The original message is not available in this chat');
+      }
+      const key = { remoteJid: chat, id: original.id, fromMe: original.from_me, participant: original.participant };
+      if (op === 'mark_read') {
+        if (!original.from_me) await socket.readMessages([key]);
+        return { id: original.id };
+      }
+      if (op === 'react') {
+        if (typeof args.text !== 'string') throw new Error('Supply a reaction or empty text to remove it');
+        return send(entry, chat, { react: { key, text: args.text } }, args.message_id);
+      }
+      if (!original.from_me || original.type !== 'text') throw new Error('Only your own text messages can be edited');
+      const text = textArgument(args.text, 'corrected text');
+      const result = await send(entry, chat, { edit: key, text }, args.message_id);
+      original.text = text.slice(0, 500);
+      original.message = { conversation: text };
+      return result;
+    }
     case 'send_text':
       return send(entry, jid(args.chat), { text: textArgument(args.text, 'message text') }, args.message_id,
         { quoteId: args.quote_id, quoteKey: args.quote_key, scheduleId: args.schedule_id });

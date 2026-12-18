@@ -142,6 +142,9 @@ export default function makeSocket({auth, version}) {
         ev.emit('messages.upsert',{type:'notify',messages:[ownMessage(saved,'OUTBOUND_A1')]});
       }
     }
+    if (process.env.WA_FIXTURE_FLOW) {
+      ev.emit('presence.update',{ id:group, presences:{ [quoteParticipant]:{lastKnownPresence:'recording'} } });
+    }
     if (process.env.WA_FIXTURE_NO_MESSAGES !== '1') ev.emit('messages.upsert',{type:'notify',messages:[
       message(group,'IMAGE_ID',{imageMessage:image}),
       message(group,'QUOTE_IMAGE_ID',{extendedTextMessage:{text:'what is this?', contextInfo:{stanzaId:'IMAGE_ID',quotedMessage:{imageMessage:image}}}}),
@@ -159,6 +162,13 @@ export default function makeSocket({auth, version}) {
     ]});
   });
   return {ev,ws,user,end:async()=>end(),logout:async()=>end(),
+    async readMessages([key]) {
+      if (key.id !== 'GROUP_QUOTE_ID' || key.remoteJid !== group || key.participant !== quoteParticipant || key.fromMe)
+        throw Error('Wrong key for read');
+    },
+    async sendPresenceUpdate(state, chat) {
+      if (chat !== group || !['composing','paused'].includes(state)) throw Error('Wrong chat presence');
+    },
     generateMessageTag: () => 'synthetic-stanza-' + (++stanzas),
     async query(node) {
       const id = node.attrs.id;
@@ -188,6 +198,19 @@ export default function makeSocket({auth, version}) {
     async sendMessage(chat, content, options) {
       const {messageId:id} = options;
       const attrs = {id,from:chat};
+      if (id === 'FLOW_REACTION' || id === 'FLOW_EDIT') {
+        const generated = await generateWAMessage(chat, content, { ...options, userJid:user.id });
+        const reaction = generated.message.reactionMessage;
+        const protocol = generated.message.protocolMessage;
+        const valid = id === 'FLOW_REACTION'
+          ? reaction?.text === '👍' && reaction.key.id === 'GROUP_QUOTE_ID' && reaction.key.participant === quoteParticipant
+            && reaction.key.remoteJid === group && !reaction.key.fromMe
+          : protocol?.key.id === 'FLOW_ORIGINAL' && protocol.key.fromMe && protocol.key.remoteJid === chat
+            && protocol.editedMessage?.extendedTextMessage?.text === 'Corrected';
+        if (!valid) attrs.error = '422';
+        ws.emit('CB:ack,class:message',{attrs});
+        return generated;
+      }
       if (process.env.WA_FIXTURE_SIGNAL_SESSION === '1') {
         const requireBaileys = createRequire(${JSON.stringify(import.meta.resolve('baileys'))});
         const SessionRecord = requireBaileys('libsignal/src/session_record.js');
@@ -591,6 +614,32 @@ test('re-pair, forward, quoted image, receipts, and copied-profile guard', { tim
     { message_id: 'REJECTED_A1', status: 'rejected', rejection_status: 403 });
   assert.equal((await restarted.request('send_result', 'shop', { message_id: 'FORWARD_A1' })).result.status, 'accepted');
   await restarted.close();
+});
+
+test('flow preserves sender presence and native keys for read, reaction and own message edit', async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'wa-flow-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const live = bridge(temp, { ...process.env, WA_FIXTURE_TEXT_QUOTES:'1', WA_FIXTURE_FLOW:'1' });
+  try {
+    assert.equal((await live.request('pair')).ok, true);
+    assert.ok(live.events.some(e => e.event === 'presence' && e.chat === group &&
+      e.sender === '4065@lid' && e.state === 'recording' && e.account === 'shop'));
+    const source = {chat:group, source_id:'GROUP_QUOTE_ID'};
+    assert.ok((await live.request('mark_read','shop',source)).ok);
+    for (const state of ['composing', 'paused']) {
+      assert.ok((await live.request('presence','shop',{chat:group, state})).ok);
+    }
+    assert.equal((await live.request('react','shop',{...source,text:'👍',message_id:'FLOW_REACTION'})).result?.status,'accepted');
+    assert.equal((await live.request('react','shop',{...source,chat:other,text:'👍'})).ok,false);
+    assert.equal((await live.request('edit_text','shop',{...source,text:'not mine'})).ok,false);
+    assert.ok((await live.request('send_text','shop',{chat:target,text:'Original',message_id:'FLOW_ORIGINAL'})).ok);
+    const edit = {chat:target,source_id:'FLOW_ORIGINAL',text:'Corrected',message_id:'FLOW_EDIT'};
+    assert.equal((await live.request('edit_text','shop',edit)).result?.status,'accepted');
+    const recent = await live.request('recent_messages','shop',{chat:target,message_id:'FLOW_ORIGINAL'});
+    assert.equal(recent.result[0].text,'Corrected');
+  } finally {
+    await live.close();
+  }
 });
 
 test('only live owner DM sends unknown to Control are marked as manual', { timeout: 20000 }, async (t) => {

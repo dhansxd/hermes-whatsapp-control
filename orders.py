@@ -88,6 +88,7 @@ class Orders:
         db.execute("""CREATE TABLE IF NOT EXISTS sales_orders(
             id TEXT PRIMARY KEY, account TEXT NOT NULL, chat TEXT NOT NULL, message_id TEXT NOT NULL,
             data TEXT NOT NULL, UNIQUE(account,chat,message_id))""")
+        db.execute("CREATE TABLE IF NOT EXISTS debit_sequence(id INTEGER PRIMARY KEY, number INTEGER NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS used_purchases(digest BLOB PRIMARY KEY)")
         db.execute("CREATE TABLE IF NOT EXISTS used_payments(digest BLOB PRIMARY KEY)")
         db.execute("""CREATE TABLE IF NOT EXISTS sales_proofs(
@@ -146,6 +147,14 @@ class Orders:
         """An external reference can only fulfill one order, even across accounts."""
         token = _digest(json.dumps([seller, reference.strip()]))
         return bool(self.db.execute("INSERT OR IGNORE INTO used_purchases VALUES(?)",(token,)).rowcount)
+
+    def reserve(self, account, order_id, **details):
+        # Sequence follows the debit request, independent of the wall clock or response order.
+        with self._edit(account,order_id) as order:
+            number, = self.db.execute("""INSERT INTO debit_sequence VALUES(1,1)
+                ON CONFLICT(id) DO UPDATE SET number=number+1 RETURNING number""").fetchone()
+            order.update(state="debit_unknown",issue=None,debit_number=number,**details)
+            return order
 
     def reserved(self, storage):
         return self.db.execute("""SELECT COALESCE(SUM(json_extract(data,'$.quantity')),0)

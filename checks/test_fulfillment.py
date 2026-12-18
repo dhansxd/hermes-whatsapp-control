@@ -519,3 +519,26 @@ class FulfillmentTest(CheckoutFixture):
         winner=next(iter(self.charged))
         self.assertEqual([(a,p["chat"]) for _,a,p in self.sent if "SECRET" in str(p)],
                          [("shop" if winner==self.order["id"] else "other",self.a)])
+
+    async def two_uncertain_purchases(self, *, reverse):
+        await self.prepare()
+        second=await self.make(self.b,"second")
+        self.lost=True
+        await self.pay()
+        await self.pay(second,"T2")
+        self.charged[self.order["id"]]["remaining_stock"]=3
+        self.charged[second["id"]]["remaining_stock"]=1
+        self.start()
+        self.service.customers.sources.dispatch=self.seller
+        pair=(self.order,second)
+        for target in reversed(pair) if reverse else pair:
+            await self.call("process_order",order_id=target["id"])
+        self.assertEqual((await self.call("products"))["mini"]["stock"],1)
+        self.assertEqual([op for op,oid in self.commands].count("purchase"),2)
+        self.assertEqual([o["state"] for o in await self.call("orders")],["accepted","accepted"])
+
+    async def test_lost_receipts_recover_newest_absolute_remainder(self):
+        await self.two_uncertain_purchases(reverse=False)
+
+    async def test_lost_receipts_recovered_backwards_preserve_latest_remainder(self):
+        await self.two_uncertain_purchases(reverse=True)

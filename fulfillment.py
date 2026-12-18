@@ -142,7 +142,7 @@ class Fulfillment:
                 current["stock"] = max(0,current["stock"] - held)
             if issue := quote_issue(order,current,quote):
                 return await self.issue(order,issue)
-            order = self.orders.update(account,oid,state="debit_unknown",issue=None,
+            order = self.orders.reserve(account,oid,
                 quoted_total=quote["total"],stock_check=current.get("provenance",{}).get("stock"),
                 storage=list(self.products.storage(account,key)))
             try:

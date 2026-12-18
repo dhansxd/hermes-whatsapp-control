@@ -271,12 +271,20 @@ class Products:
         base = (current or {}).get("base",current)
         if base != (checked or {}).get("base",checked):
             return
-        movement = {"source":"purchase","at":time.time()}
-        if current == checked and type(remaining) is int and remaining>=0:
+        # An absolute supplier count already includes earlier requests, regardless
+        # of the order in which their receipts reach us after a restart.
+        number = order.get("debit_number",0)
+        previous = (current or {}).get("latest_debit",0)
+        covered = (current or {}).get("counted_through",0)
+        if covered and number <= covered:
+            return
+        movement = {"source":"purchase","at":time.time(),"base":base,
+                    "latest_debit":max(number,previous),"counted_through":covered}
+        if number >= previous and type(remaining) is int and remaining>=0:
             item["stock"] = remaining
+            movement["counted_through"] = number
         elif type(item.get("stock")) is int:
             item["stock"] = max(0,item["stock"] - order["quantity"])
-            movement["base"] = base
         else:
             return
         item.setdefault("provenance",{})["stock"] = movement

@@ -226,3 +226,63 @@ class FulfillmentTest(CheckoutFixture):
         await self.pay(second)
         self.assertEqual((await self.call("products"))["mini"]["stock"],3)
         self.assertEqual((await self.call("ad_stats"))[0]["sales"],1)
+
+    async def test_disable_text_value_never_authorizes_a_purchase(self):
+        await self.prepare()
+        await self.call("set_store",store={"auto_buy":"false"})
+        await self.pay()
+        self.assertFalse(self.charged)
+
+    async def test_pending_debit_holds_shared_stock_through_restart(self):
+        await self.prepare()
+        await self.call("save_product",product_id="mini",product={"stock":2})
+        second=await self.make(self.b,"two")
+        self.lost=True
+        await self.pay()
+        self.start()
+        self.service.customers.sources.dispatch=self.seller
+        self.lost=False
+        self.quote.update(stock=3)
+        await self.pay(second,"T2")
+        self.assertEqual(len(self.charged),1)
+        await self.service.customers.shop.due()
+        self.assertEqual(len(self.charged),1)
+        self.assertEqual((await self.call("products"))["mini"]["stock"],0)
+
+    async def test_active_fulfillment_cannot_lose_receipt_to_unlink(self):
+        await self.prepare()
+        shop=self.service.customers.shop
+        shop.orders.payment("shop",self.order["id"],self.receipt(self.order))
+        entered,release=asyncio.Event(),asyncio.Event()
+        original=shop.tool
+        async def delayed(name,args):
+            result=await original(name,args)
+            if args["action"]=="purchase":
+                entered.set()
+                await release.wait()
+            return result
+        shop.tool=delayed
+        pending=asyncio.create_task(shop.due())
+        await asyncio.wait_for(entered.wait(),1)
+        try:
+            with self.assertRaisesRegex(ValueError,"active"):
+                await self.service.unlink("shop")
+        finally:
+            release.set()
+            await pending
+        self.assertEqual((await self.call("orders"))[0]["state"],"accepted")
+
+    async def test_owner_notice_failure_is_independent_and_recoverable(self):
+        await self.prepare()
+        self.quote["balance"]=0
+        async def outage(op,account,args=None):
+            if args["chat"]!=self.a:
+                raise BridgeError("offline","offline")
+            return await self.transport(op,account,args)
+        self.service.bridge.call=outage
+        await self.pay()
+        self.assertEqual([args["chat"] for _,_,args in self.sent],[self.a])
+        self.service.bridge.call=self.transport
+        await self.service.customers.shop.due()
+        await self.service.customers.shop.due()
+        self.assertEqual([args["chat"] for _,_,args in self.sent],[self.a,self.owner+"@s.whatsapp.net"])

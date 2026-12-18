@@ -138,6 +138,12 @@ class Orders:
             params.append(state)
         return [json.loads(row[0]) for row in self.db.execute(sql + " ORDER BY rowid DESC", params)]
 
+    def reserved(self, storage):
+        return self.db.execute("""SELECT COALESCE(SUM(json_extract(data,'$.quantity')),0)
+            FROM sales_orders WHERE json_extract(data,'$.state')='debit_unknown'
+            AND json_extract(data,'$.storage[0]')=? AND json_extract(data,'$.storage[1]')=?""",
+            storage).fetchone()[0]
+
     @contextmanager
     def _edit(self, account, order_id):
         with self.db:

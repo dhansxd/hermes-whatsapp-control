@@ -51,7 +51,7 @@ class Fulfillment:
     def allowed(self, order):
         account, chat = order["account"], order["chat"]
         store = self.shop.settings(account)
-        if (not order["store"].get("auto_buy") or not store.get("auto_buy")
+        if (order["store"].get("auto_buy") is not True or store.get("auto_buy") is not True
                 or not self.service.is_active() or account in self.service.removing
                 or self.service.ready.get(account,{}).get("status") != "connected"):
             return False
@@ -67,16 +67,21 @@ class Fulfillment:
         return bot._eligible(event,self.service.bot_settings(account))
 
     async def issue(self, order, code):
-        if order.get("issue")==code:
-            return order
         account, oid = order["account"],order["id"]
+        notified = dict(order.get("notified",{}))
         result = self.orders.update(account,oid,issue=code)
         owner = self.service.bot_settings(account).get("_owner_dm")
-        if owner and self.allowed(order):
-            await self.shop.bot._deliver_text(account,owner,f"{account} · {oid} · {code}")
-        if self.allowed(order):
-            await self.shop.bot._deliver_text(account,order["chat"],
-                f"Pembayaran pesanan {oid} sudah diterima. Pesanan masih perlu ditangani toko.")
+        messages = [(owner,code,f"{account} · {oid} · {code}"),
+                    (order["chat"],"pending",f"Pembayaran pesanan {oid} sudah diterima. Pesanan masih perlu ditangani toko.")]
+        for target, label, text in messages:
+            if not target or notified.get(target)==label or not self.allowed(order):
+                continue
+            try:
+                await self.shop.bot._deliver_text(account,target,text)
+            except (OSError,RuntimeError,TimeoutError):
+                continue
+            notified[target] = label
+            result = self.orders.update(account,oid,notified=notified)
         return result
 
     async def run(self, order):
@@ -121,6 +126,10 @@ class Fulfillment:
             if not self.allowed(order) or tool != self.shop.settings(account).get("supplier_tool"):
                 return order
             current = self.products.get(account,key)
+            storage = self.products.storage(account,key)
+            if type(current.get("stock")) is int:
+                held = self.orders.reserved(storage)
+                current["stock"] = max(0,current["stock"] - held)
             if issue := quote_issue(order,current,quote):
                 return await self.issue(order,issue)
             order = self.orders.update(account,oid,state="debit_unknown",issue=None,

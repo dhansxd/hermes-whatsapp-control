@@ -207,6 +207,18 @@ class Shop:
             await self.bot._deliver_text(account,chat,text)
 
     async def process(self, account, oid, receipt=None):
+        self.service.check_active()
+        if account in self.service.removing:
+            raise ValueError("Account removal is in progress.")
+        # Use the same protection as other in-flight WhatsApp operations.
+        token = object()
+        self.service.active_plans[token] = {account}
+        try:
+            return await self._process(account,oid,receipt)
+        finally:
+            self.service.active_plans.pop(token,None)
+
+    async def _process(self, account, oid, receipt):
         order = self.orders.get(account,oid)
         if not order:
             raise ValueError("No such order in this account.")
@@ -221,7 +233,7 @@ class Shop:
                 order = self.orders.get(account,oid)
                 if order and not order["paid"]:
                     order = self.orders.update(account,oid,issue="payment_not_verified")
-        if order["paid"] and order["store"].get("auto_buy"):
+        if order["paid"] and order["store"].get("auto_buy") is True:
             order = await self.fulfillment.run(order)
         return orders.public(order)
 
@@ -229,7 +241,7 @@ class Shop:
         pending = [self.process(account,o["id"]) for account in list(self.service.accounts)
                    if self.settings(account) for o in self.orders.list(account)
                    if (not o["paid"] and self.settings(account).get("payment_tool"))
-                   or (o["paid"] and o["store"].get("auto_buy") and o["state"]!="delivered")]
+                   or (o["paid"] and o["store"].get("auto_buy") is True and o["state"]!="delivered")]
         if pending:
             await asyncio.gather(*pending,return_exceptions=True)
 

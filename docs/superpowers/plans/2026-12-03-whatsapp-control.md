@@ -16,6 +16,8 @@
 
 [PRD — DM harian, layanan pelanggan, dan iklan grup](2026-12-18-whatsapp-control-wacrew-prd.md) collects eight topics. See the [delivery checklist](2026-12-18-control-delivery.md) and [owner guide](../../layanan-pelanggan.md) for implementation decisions. The scope stays within Control. No WACrew code or dependencies were imported.
 
+[PRD — Penjualan otomatis di WhatsApp Control](2026-12-19-whatsapp-control-sales-prd.md) records the follow-up audit, proposed shared catalogues, supplier checks, payment verification and order delivery. The eight completed stages below do not include automatic purchases.
+
 ## Control delivery
 
 18–19 December 2026 WIB on macOS 27.2.1 arm64, Python 3.12.15 and 3.14.9, SQLite 3.53.1 (3.12), Node 22.23.5, Baileys 7.0.0-rc14, Hermes 1.0.6 at `bfc3c81caa`. The installed baseline `5c60cc1` differs from the starting revision `22adb6b` only in documentation. Fresh Git archives used the lockfile with `npm ci`. Python tests used `python -m unittest discover -s checks -v` on each interpreter, with `-k` for focused cases. The bridge ran `npm run check` and `node --test checks/test_bridge.mjs`.

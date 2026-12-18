@@ -96,6 +96,8 @@ Pola yang dicatat di [tells.ts](https://github.com/sumioshi/wacrew/blob/bbbd9f91
 
 ## 6. Produk dan informasi pelanggan
 
+Rincian lanjutan ada di [PRD penjualan otomatis](2026-12-19-whatsapp-control-sales-prd.md). Audit tersebut membedakan fungsi katalog dan statistik iklan yang tersedia dari rencana verifikasi pembayaran, pembelian ke pemasok dan pengiriman hasil ke pembeli.
+
 **Usulan baru.** Pemilik bisa mengelola informasi produk lewat Hermes. Contoh untuk kendaraan meliputi nama, tahun, warna, jarak tempuh, kondisi, harga, lokasi, ketersediaan, foto, dan video. Pisahkan informasi yang boleh dipakai untuk menjawab pembeli dari harga modal, catatan pemasok, keuntungan, dan batas negosiasi internal.
 
 - Ingat produk yang diminati pelanggan serta kesepakatan yang relevan di chat itu. Catatan internal pemilik tetap terpisah dari konteks chatbot tamu.

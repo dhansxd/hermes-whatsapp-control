@@ -4,6 +4,8 @@
 
 Fitur ini belum diimplementasikan. [Kembali ke rencana WhatsApp Control](2026-12-03-whatsapp-control.md).
 
+Lihat juga [usulan mempelajari gaya tulis dari balasan manual](2026-12-18-whatsapp-control-wacrew-prd.md#4-gaya-tulis-dari-pesan-pemilik). Hubungannya dengan instruksi yang ditulis pemilik masih terbuka.
+
 ## Tujuan
 
 Pemilik bisa memberi instruksi kepada chatbot lewat Hermes agar cara membalas sesuai dengan percakapan. Misalnya, Rina mendapat jawaban dalam bahasa Jawa ngoko saat mengirim DM. Ketika Rina menulis di grup Toko, chatbot menjawab dengan gaya profesional yang dipilih untuk grup Toko.

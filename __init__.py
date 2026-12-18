@@ -123,7 +123,7 @@ SCHEMA = {
             "since": {"type":"number", "description":"Unix seconds, inclusive."},
             "before": {"type":"number", "description":"Unix seconds, exclusive."},
             "query": {"type":"string"},
-            "store": {"type":"object","description":"Store fields recipient, transfer, instructions, contact, qris image path, optional qris_tool, proof_tool, proof_ttl_seconds, payment_tool, auto_buy, supplier_tool. Use null to remove a field."},
+            "store": {"type":"object","description":"Store fields recipient, transfer, instructions, contact, qris image path, optional qris_tool, proof_tool, proof_ttl_seconds, payment_tool, delivery_text, auto_buy (boolean), supplier_tool. Use null to remove a field."},
             "order_id":{"type":"string"},
             "order_state":{"type":"string"},
             "receipt":{"type":"object","description":"Merchant transaction with order_id, amount (integer IDR), currency, recipient, paid_at (zoned ISO), status paid and unique reference."},

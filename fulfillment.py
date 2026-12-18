@@ -202,7 +202,7 @@ class Fulfillment:
         identifier = identifier or message_id()
         order = self.orders.update(account,oid,state="delivery_pending",delivery_id=identifier)
         goods = order["goods"]
-        intro = order["store"].get("delivery_text") or f"Pesanan {oid}"
+        intro = order["store"].get("delivery_text") or order.get("delivery_intro") or f"Pesanan {oid}"
         text = intro + ("\n" + goods["content"] if goods.get("content") else "")
         try:
             if goods.get("file_base64"):

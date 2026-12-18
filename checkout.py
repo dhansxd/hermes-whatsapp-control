@@ -110,7 +110,7 @@ class Shop:
             return await self.send(order,identifier,text,media={
                 **media,"path":str(path),"expected_sha256":hashlib.sha256(data).hexdigest()})
 
-    async def checkout(self, event, chat, body, quantity, can_reply):
+    async def checkout(self, event, chat, body, quantity, can_reply, *, caption=None):
         account = event["account"]
         offer = self.offer(event,chat,body)
         if not offer or not can_reply():
@@ -127,6 +127,8 @@ class Shop:
             return
         store = order["store"]
         oid = order["id"]
+        if isinstance(caption,str) and caption.strip():
+            self.orders.update(account,oid,delivery_intro=caption.strip())
         text, identifier = invoice(order), message_id()
         try:
             qr = store.get("qris")

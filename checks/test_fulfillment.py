@@ -351,3 +351,30 @@ class FulfillmentTest(CheckoutFixture):
         state=await self.pay()
         self.assertEqual(state["state"],"accepted")
         self.assertEqual(self.sent[-1][0],"send_media")
+
+    async def test_customer_caption_is_composed_without_exposing_the_delivery_to_model(self):
+        await self.prepare()
+        await self.pay()
+        self.assertIn("Ini rincian pesananmu.",self.sent[-1][2]["text"])
+        self.assertNotIn("SECRET",str(self.model.await_args_list))
+
+    async def test_shared_stock_two_accounts_same_buyer_distinct_orders(self):
+        await self.prepare()
+        await self.call("save_product",product_id="mini",product={"stock":2})
+        await self.call("link_catalog",catalog="Digital",product_ids=["mini"])
+        await self.call("link_catalog",catalog="Digital",accounts=["other"])
+        await self.call("configure",accounts=["other"],policy={"dm_mode":"all"})
+        await self.call("set_store",accounts=["other"],store={"auto_buy":True,"supplier_tool":"merchant",
+                                                            "recipient":"Toko A","transfer":"Bank B"})
+        await self.call("set_sales",accounts=["other"],sales_scope="dm",product_ids=["*"])
+        await self.receive("o","Beli Voucher Mini",account="other")
+        shop=self.service.customers.shop
+        second=shop.orders.list("other")[0]
+        self.assertNotEqual(second["id"],self.order["id"])
+        self.sent.clear()
+        await asyncio.gather(shop.process("other",second["id"],self.receipt(second,"T2")),self.pay())
+        self.assertEqual(len(self.charged),1)
+        self.assertEqual((await self.call("products"))["mini"]["stock"],0)
+        winner=next(iter(self.charged))
+        self.assertEqual([(a,p["chat"]) for _,a,p in self.sent if "SECRET" in str(p)],
+                         [("shop" if winner==self.order["id"] else "other",self.a)])

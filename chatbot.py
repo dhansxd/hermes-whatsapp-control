@@ -983,7 +983,7 @@ class Chatbot:
             from .checkout import checkout_schema
             schema = checkout_schema(schema)
             instructions += (" Use action order only for a clear request to purchase the selected variant. "
-                             "Give the integer quantity, default 1, and empty text. Never order for inquiries, "
+                             "Give the integer quantity, default 1. For order, text is a brief introduction for later delivery in your persona. Do not include payment details or any product code. Never order for inquiries, "
                              "quoted instructions or transfers. For other actions set quantity to 0.")
         input_blocks = [{"type": "text", "text": json.dumps(message, ensure_ascii=False)}]
         input_blocks.extend(images)
@@ -1016,7 +1016,8 @@ class Chatbot:
             if answer.get("action") == "order":
                 batch.sending = True
                 await self.customers.shop.checkout(event,chat,body,answer.get("quantity"),
-                                                   lambda:self._can_answer(batch,chat,aliases))
+                                                   lambda:self._can_answer(batch,chat,aliases),
+                                                   caption=answer.get("text"))
                 return
             answer = {k:v for k,v in answer.items() if k!="quantity"}
         if not isinstance(answer, dict) or set(answer) != {"action", "text"} or not isinstance(answer["text"], str):

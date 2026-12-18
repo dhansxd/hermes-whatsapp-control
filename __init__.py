@@ -48,6 +48,10 @@ SCHEMA = {
         "Use set_handoff for chat, chats or handoff_scope dm. Pass seconds or until_resumed to send one "
         "persona closing and pause when a guest asks for a human. Set manual_pause_seconds or manual_until_resumed "
         "for direct human replies. Use clear_handoff to restore broader defaults and policy to inspect rules. "
+        "Use set_flow for chat, chats or flow_scope. Choose batch_ms for same-sender messages, presence_ms "
+        "to wait for typing or recording, mark_read for receipts, typing for the composing indicator, "
+        "multipart for separate text bubbles, part_delay_ms between bubbles and allow_silent for completed "
+        "conversations. Use clear_flow to inherit broader rules. These settings do not enable replies. "
         "Use set_reply_schedule to make chatbot replies active only during a window, or to pause replies during "
         "a window and resume their existing policy afterward. Pass schedule_mode active or pause, and either "
         "chats with the selected group IDs or contact phones/LIDs, or schedule_scope for all groups, all DMs, or both. "
@@ -82,6 +86,14 @@ SCHEMA = {
             "enabled": {"type": "boolean", "description": "For set_dm_reply, enable or disable automatic replies for the selected contact."},
             "persona_scope": {"type": "string", "enum": ["dm", "group", "all"],
                               "description": "All DMs, all groups, or the account, including future chats."},
+            "flow_scope": {"type": "string", "enum": ["dm", "group", "all"]},
+            "batch_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
+            "presence_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
+            "part_delay_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
+            "mark_read": {"type": "boolean"},
+            "typing": {"type": "boolean"},
+            "multipart": {"type": "boolean"},
+            "allow_silent": {"type": "boolean"},
             "days": {"type": "number", "description": "Requested lookback for learn_style."},
             "instructions": {"type": "string", "description": "Owner instructions for set_persona or style cues for set_style."},
             "persona_mode": {"type": "string", "enum": ["inherit", "only", "append"],

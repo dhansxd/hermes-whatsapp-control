@@ -1,9 +1,37 @@
+import asyncio
 import json
+import sys
+import time
+from types import SimpleNamespace
 
 from control_fixture import ControlFixture
+from test_chatbot import _OPUS, _PNG
 
 
 class ReplyFlowTest(ControlFixture):
+    def setUp(self):
+        super().setUp()
+        self.signals = []
+        self.downloaded = []
+
+    async def transport(self, op, account, args=None):
+        if op in {"mark_read", "presence"}:
+            self.signals.append((op, account, args))
+            return {}
+        if op == "download_media":
+            path = self.root / "bridge" / "media" / args["id"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(_PNG if args["id"] == "photo" else _OPUS)
+            self.downloaded.append(path)
+            return {"path": str(path)}
+        return await super().transport(op, account, args)
+
+    async def burst(self, *events):
+        for event in events:
+            self.service.on_event(event)
+        while self.service.jobs:
+            await asyncio.gather(*list(self.service.jobs))
+
     def messages(self):
         return [json.loads(call.kwargs["input"][0]["text"]) for call in self.model.await_args_list]
 
@@ -36,3 +64,173 @@ class ReplyFlowTest(ControlFixture):
         await self.call("resume", chat=self.a)
         await self.receive("new", "Jadi berapa?")
         self.assertEqual(self.messages()[-1]["prior_turns"][-1], {"role": "human", "text": "Deal 14,5"})
+
+    async def test_flow_options_restore_by_account_scope_and_alias_without_opening_access(self):
+        await self.call("set_flow", flow_scope="all", allow_silent=True, typing=True)
+        await self.call("set_flow", flow_scope="dm", mark_read=True)
+        await self.call("set_flow", chats=[self.a, self.group], batch_ms=100, multipart=True)
+        await self.call("set_flow", chat=self.lid, part_delay_ms=70, presence_ms=1000, typing=False)
+        self.start()
+        rules = (await self.call("policy"))["flows"]
+        self.assertEqual(rules["all"], {"allow_silent": True, "typing": True})
+        self.assertEqual(rules["dm"], {"mark_read": True})
+        self.assertEqual(rules[self.group], {"batch_ms": 100, "multipart": True})
+        self.assertEqual(rules[self.lid], rules[self.a])
+        self.assertEqual(rules[self.a], {"contact": self.a, "batch_ms": 100, "part_delay_ms": 70,
+                                       "presence_ms": 1000, "typing": False, "multipart": True})
+        self.assertNotIn("flows", await self.call("policy", accounts=["other"]))
+        await self.receive("dm", "Hello")
+        await self.receive("group", "Hello", self.group)
+        self.assertFalse(self.messages())
+        await self.call("clear_flow", chat=self.lid)
+        self.assertEqual(set((await self.call("policy"))["flows"]), {"all", "dm", self.group})
+
+    async def test_flow_lid_reassignment_during_generation_stops_sending_and_handoff(self):
+        self.service.accounts["shop"].update(dm_mode="all")
+        await self.call("set_handoff", handoff_scope="dm", seconds=30)
+        for action in ("reply", "handoff"):
+            async def change_phone(**kwargs):
+                await self.service.bot.handle_event(self.event(action + "-move", "", self.lid, sender_alt=self.b))
+                return SimpleNamespace(parsed={"action": action, "text": "Private"})
+
+            self.model.side_effect = change_phone
+            await self.receive(action, "Request", self.lid, sender_alt=self.a)
+            self.assertFalse(self.sent)
+            self.assertEqual(await self.call("pauses"), {})
+
+    async def test_flow_burst_separates_group_senders_accounts_and_ignores_ineligible_parts(self):
+        for settings in self.service.accounts.values():
+            settings.update(group_mode="all", require_mention=True)
+        await self.call("set_flow", flow_scope="group", batch_ms=10, accounts=["*"])
+        mention = {"self_ids": ["01@lid"], "mentions": ["01@lid"]}
+        await self.burst(
+            self.event("m1", "Mas", self.group, **mention),
+            self.event("m2", "COD?", self.group, sender=self.b, **mention),
+            self.event("m1", "Other", self.group, account="other", **mention),
+            self.event("hidden", "Not mentioned", self.group),
+            self.event("m3", "Vario hitam?", self.group, **mention),
+            self.event("m3", "Replay", self.group, **mention),
+        )
+        self.assertCountEqual([m["current_message"] for m in self.messages()], ["Mas\nVario hitam?", "COD?", "Other"])
+        self.assertCountEqual([account for _, account, _ in self.sent], ["shop", "shop", "other"])
+
+    async def test_flow_photo_voice_and_text_share_a_turn_with_scoped_signals_and_fallback(self):
+        self.service.accounts["shop"].update(dm_mode="all", image_enabled=True,
+                                             stt_command=[sys.executable, "-c", "print('Masih ada?')", "{input_path}"])
+        await self.call("set_flow", flow_scope="all", batch_ms=15, typing=True, mark_read=True)
+        await self.call("set_persona", chat=self.a, instructions="Ngoko.")
+        self.model.side_effect = [ValueError("text-only model"), self.model.return_value]
+        await self.burst(
+            self.event("hello", "Mas", self.lid),
+            self.event("photo", "Vario", media={"type": "image"}),
+            self.event("hidden", "Private", media={"type": "image", "view_once": True}),
+            self.event("voice", "", media={"type": "voice"}),
+        )
+        self.assertEqual([m["current_message"] for m in self.messages()], ["Mas\nVario\nMasih ada?"] * 2)
+        image_call, fallback = [c.kwargs for c in self.model.await_args_list]
+        self.assertEqual(image_call["input"][1]["data"], _PNG)
+        self.assertEqual(len(fallback["input"]), 1)
+        self.assertIn("Do not infer", fallback["instructions"])
+        self.assertEqual(fallback["system_prompt"], "Ngoko.")
+        self.assertEqual(len(self.downloaded), 2)
+        self.assertFalse(any(path.exists() for path in self.downloaded))
+        self.assertEqual([(args["chat"], args["source_id"]) for op, _, args in self.signals if op == "mark_read"],
+                         [(self.lid, "hello"), (self.a, "photo"), (self.a, "voice")])
+        self.assertEqual([args["state"] for op, _, args in self.signals if op == "presence"], ["composing", "paused"])
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_flow_replaces_stale_answer_only_for_changed_sender(self):
+        self.service.accounts["shop"].update(group_mode="all", require_mention=False)
+        await self.call("set_flow", chat=self.group, batch_ms=5)
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def delayed(**kwargs):
+            message = json.loads(kwargs["input"][0]["text"])["current_message"]
+            if message == "Mas":
+                started.set()
+                await finish.wait()
+            return SimpleNamespace(parsed={"action": "reply", "text": message + "!"})
+
+        self.model.side_effect = delayed
+        self.service.on_event(self.event("initial", "Mas", self.group))
+        await asyncio.wait_for(started.wait(), 1)
+        self.service.on_event(self.event("second", "Yang hitam", self.group))
+        self.service.on_event(self.event("another", "Harga?", self.group, sender=self.b))
+        await asyncio.sleep(0)
+        finish.set()
+        await self.burst()
+        self.assertCountEqual([args["text"] for _, _, args in self.sent], ["Mas\nYang hitam!", "Harga?!"])
+
+    async def test_flow_presence_waits_only_for_same_sender_until_timeout_or_available(self):
+        self.service.accounts["shop"].update(group_mode="all", require_mention=False)
+        await self.call("set_flow", chat=self.group, batch_ms=5, presence_ms=100)
+        for state in ("recording", "composing"):
+            signal = {"event": "presence", "account": "shop", "chat": self.group, "sender": self.a}
+            self.service.on_event(self.event(state, "Question", self.group))
+            await asyncio.sleep(0)
+            self.service.on_event({**signal, "state": state})
+            self.service.on_event(self.event(state + "-b", "Other", self.group, sender=self.b))
+            await asyncio.sleep(0.03)
+            self.assertEqual([m["current_message"] for m in self.messages()], ["Other"])
+            if state == "composing":
+                self.service.on_event({**signal, "state": "available"})
+                await asyncio.wait_for(self.burst(), 0.05)
+            else:
+                await asyncio.wait_for(self.burst(), 0.5)
+            self.assertEqual([m["current_message"] for m in self.messages()], ["Other", "Question"])
+            self.model.reset_mock()
+
+    async def test_flow_manual_group_reply_interrupts_suffix_and_replay_after_restart(self):
+        self.service.accounts["shop"].update(group_mode="all", require_mention=False)
+        await self.call("set_flow", flow_scope="group", multipart=True, part_delay_ms=20)
+        self.model.return_value.parsed["text"] = "One\n\nTwo"
+        original = self.event("guest", "Question", self.group)
+
+        async def manual(op, account, args=None):
+            result = await self.transport(op, account, args)
+            if op == "send_text" and len(self.sent) == 1:
+                self.service.on_event(self.event("manual", "Handled", self.group, manual_group=True, from_me=True))
+            return result
+
+        self.service.bridge.call = manual
+        await self.burst(original)
+        self.assertEqual([args["text"] for _, _, args in self.sent], ["One"])
+        self.start()
+        await self.burst(original)
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(await self.call("pauses"))
+        started = time.monotonic()
+        await self.receive("fresh", "Next", self.group)
+        self.assertGreaterEqual(time.monotonic() - started, 0.018)
+        self.assertEqual([args["text"] for _, _, args in self.sent], ["One", "One", "Two"])
+
+    async def test_flow_rechecks_eligibility_before_every_part_and_pauses_indicator(self):
+        self.service.accounts["shop"].update(dm_mode="all")
+        await self.call("set_flow", chat=self.a, typing=True, multipart=True)
+        self.model.return_value.parsed["text"] = "One\n\nTwo"
+
+        async def disable(op, account, args=None):
+            result = await self.transport(op, account, args)
+            if op == "send_text":
+                self.service.accounts[account]["dm_mode"] = "off"
+            return result
+
+        self.service.bridge.call = disable
+        await self.receive("guest", "Question")
+        self.assertEqual([args["text"] for _, _, args in self.sent], ["One"])
+        self.assertEqual([args["state"] for _, _, args in self.signals], ["composing", "paused"])
+
+    async def test_flow_silent_is_a_scoped_model_action_and_never_an_automatic_reaction(self):
+        self.service.accounts["shop"].update(dm_mode="all")
+        await self.call("set_flow", flow_scope="all", allow_silent=True)
+        await self.call("set_flow", chat=self.b, allow_silent=False)
+        self.model.return_value.parsed = {"action": "silent", "text": ""}
+        await self.receive("thanks", "Makasih 👍")
+        await self.receive("thanks", "Replay")
+        self.assertFalse(self.sent)
+        self.model.return_value.parsed = {"action": "reply", "text": "One\n\nTwo"}
+        await self.receive("thanks", "Makasih", self.b)
+        choices = [call.kwargs["json_schema"]["properties"]["action"]["enum"] for call in self.model.await_args_list]
+        self.assertIn("silent", choices[0])
+        self.assertNotIn("silent", choices[1])
+        self.assertEqual([args["text"] for _, _, args in self.sent], ["One\n\nTwo"])

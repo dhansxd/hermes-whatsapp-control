@@ -11,8 +11,11 @@ SCHEDULE_ACTIONS = {"set_reply_schedule", "clear_reply_schedule"}
 PERSONA_ACTIONS = {"set_persona", "clear_persona"}
 HANDOFF_ACTIONS = {"set_handoff", "clear_handoff"}
 STYLE_ACTIONS = {"set_style", "clear_style"}
+FLOW_ACTIONS = {"set_flow", "clear_flow"}
+FLOW_TIMINGS = {"batch_ms", "presence_ms", "part_delay_ms"}
+FLOW_FLAGS = {"mark_read", "typing", "multipart", "allow_silent"}
 CHAT_RULES = {action: rule for rule, actions in (("persona", PERSONA_ACTIONS), ("handoff", HANDOFF_ACTIONS),
-                                                 ("style", STYLE_ACTIONS)) for action in actions}
+                                                 ("style", STYLE_ACTIONS), ("flow", FLOW_ACTIONS)) for action in actions}
 ACCOUNT = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 PHONE = re.compile(r"[1-9][0-9]{5,14}\Z")
 JID = re.compile(r"[0-9]+(?:-[0-9]+)?@(?:s\.whatsapp\.net|lid|g\.us)\Z")
@@ -106,6 +109,18 @@ def handoff_patch(args):
         rule["notify_owner"] = args["notify_owner"]
     if not rule:
         raise ValueError("Select the DM handoff or manual pause settings.")
+    return rule
+
+
+def flow_patch(args):
+    rule = {key: args[key] for key in (FLOW_TIMINGS | FLOW_FLAGS) & args.keys()}
+    for key, value in rule.items():
+        if key in FLOW_TIMINGS and (type(value) is not int or value < 0 or value > 60000):
+            raise ValueError(f"Use 0 to 60000 milliseconds for {key}.")
+        if key in FLOW_FLAGS and type(value) is not bool:
+            raise ValueError(f"Use true or false for {key}.")
+    if not rule:
+        raise ValueError("Select the reply flow settings.")
     return rule
 
 

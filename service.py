@@ -21,8 +21,9 @@ from .reply_schedule import get_local_time, make_run_time, make_schedule
 from .runtime import Bridge, BridgeError, MAX_FRAME, encode_frame, socket_dir
 from .scheduled_media import remove_scheduled_attachment, stage_attachment
 from .settings import (
-    CHAT_RULES, HANDOFF_ACTIONS, JID, PERSONA_ACTIONS, SCHEDULE_ACTIONS, STYLE_ACTIONS, account_id, control_configured, effective_default_account,
-    handoff_patch, pause_duration, phone_number, policy_patch, private_dir, read_json, write_json,
+    CHAT_RULES, FLOW_ACTIONS, HANDOFF_ACTIONS, JID, PERSONA_ACTIONS, SCHEDULE_ACTIONS, STYLE_ACTIONS,
+    account_id, control_configured, effective_default_account, flow_patch, handoff_patch,
+    pause_duration, phone_number, policy_patch, private_dir, read_json, write_json,
 )
 
 
@@ -214,7 +215,7 @@ class Service:
         self.check_active()
         if account not in self.accounts or account in self.removing:
             raise RuntimeError("This WhatsApp account is unavailable.")
-        if op not in {"send_text", "download_media", "discard_media"}:
+        if op not in {"send_text", "download_media", "discard_media", "mark_read", "presence"}:
             raise ValueError("Unsupported chatbot operation.")
         return await self.bridge.call(op, account, args)
 
@@ -232,9 +233,12 @@ class Service:
             writer = self.qr_writer[account]
             if not writer.is_closing() and event.get("terminal"):
                 writer.write(encode_frame({"event": "qr", "terminal": event["terminal"]}))
-        elif (event.get("event") == "message" and self.is_active()
+        elif (event.get("event") in {"message", "presence"} and self.is_active()
               and account in self.accounts and account not in self.removing):
-            if event.get("manual_outbound") is True:
+            if event["event"] == "presence":
+                self.bot.handle_presence(event)
+                return
+            if event.get("manual_outbound") is True or event.get("manual_group") is True:
                 # Commit the pause before a ready model task can admit its reply.
                 try:
                     self.bot.handle_manual_reply(event)
@@ -533,6 +537,9 @@ class Service:
             return [{"policy": policy_patch(args.get("policy"))}]
         if action == "set_default":
             return [{}]
+        if action in FLOW_ACTIONS:
+            return [{"flow_targets": scoped_targets(args, "flow_scope"),
+                     "flow": flow_patch(args) if action == "set_flow" else {}}]
         if action in STYLE_ACTIONS:
             text = args.get("instructions") if action == "set_style" else ""
             if not isinstance(text, str) or (action == "set_style" and not text.strip()):
@@ -802,9 +809,9 @@ class Service:
     async def inbound_persona_aliases(self, account, target, has_alternate):
         settings = self.accounts.get(account, {})
         needs_phone = target.endswith("@lid") and not has_alternate
-        if not (needs_phone and settings.get("handoffs")) and not any(
+        if not (needs_phone and (settings.get("handoffs") or settings.get("flows"))) and not any(
                 key.endswith("@lid") and rule.get("contact") == key or needs_phone and key.endswith("@s.whatsapp.net")
-                   for name in ("personas", "handoffs", "styles") for key, rule in settings.get(name, {}).items()):
+                   for name in ("personas", "handoffs", "styles", "flows") for key, rule in settings.get(name, {}).items()):
             return ()
         # The bridge can receive a single ID before it has a reverse contact record.
         targets = [] if has_alternate else [target]
@@ -819,7 +826,7 @@ class Service:
         # Bind initially LID-only rules once, before a future owner of the LID can inherit them.
         directory = recipient_aliases(contact_lists.get(account, ()))
         updates = {}
-        for name in ("personas", "handoffs", "styles"):
+        for name in ("personas", "handoffs", "styles", "flows"):
             rules = settings.get(name, {})
             bound = dict(rules)
             for lid, rule in rules.items():
@@ -866,10 +873,8 @@ class Service:
             targets.update(jid for job in jobs for field in ("participants", "audience", "aliases") for jid in job.get(field, []))
             if action in SCHEDULE_ACTIONS:
                 targets.update(chat for chat in jobs[0]["schedule_targets"] if "@" in chat)
-            if action in PERSONA_ACTIONS:
-                targets.update(chat for chat in jobs[0]["persona_targets"] if "@" in chat)
-            if action in HANDOFF_ACTIONS:
-                targets.update(chat for chat in jobs[0]["handoff_targets"] if "@" in chat)
+            if action in CHAT_RULES:
+                targets.update(chat for chat in jobs[0][CHAT_RULES[action] + "_targets"] if "@" in chat)
             if all_contacts:
                 targets = {job["source_chat"] for job in jobs if "source_chat" in job}
             if action == "configure":
@@ -1259,8 +1264,8 @@ class Service:
                 updates["instructions"] = text
                 continue
             rule = {}
-            if name == "handoff" and payload["handoff"]:
-                rule = {**previous, **payload["handoff"]}
+            if name in {"handoff", "flow"} and payload[name]:
+                rule = {**previous, **payload[name]}
             elif text:
                 if mode == "append" and previous:
                     text = previous["instructions"] + "\n\n" + text

@@ -32,7 +32,9 @@ SCHEMA = {
         "Use set_inbox to retain selected customer messages within history_limit, inbox for waiting times and topic hints, "
         "search_inbox for source messages and transcripts (omit query to interpret by meaning). "
         "Use update_customer for state, notes, labels and product agreements. With draft_context write the draft only in this owner DM. "
-        "Use save_product to merge catalogue fields. Only selected public facts reach buyers via set_sales. "
+        "Use link_catalog with catalog to share a named catalogue across chosen accounts, unlink_catalog to detach, "
+        "catalogs to list links. To share old private items pass product_ids when linking their original account. Other accounts see Catalog/ID. set_pricing with pricing targets product_id, catalog "
+        "or the account. Use save_product to merge catalogue fields. Only selected public facts reach buyers via set_sales. "
         "set_inbox and set_sales use chat, chats or their scope. Neither grants replies. "
         "For saved ads add product_id to send_text, send_media or post_status and optional audience_name instead of chats. "
         "set_audience saves chats. set_sales with ad_only limits group replies to direct ad quotes. "
@@ -119,6 +121,8 @@ SCHEMA = {
             "before": {"type":"number", "description":"Unix seconds, exclusive."},
             "query": {"type":"string"},
             "product_id": {"type":"string"},
+            "catalog": {"type":"string", "description":"Shared catalogue name. Use Catalog/ID for linked products."},
+            "pricing": {"type":"object","description":"One unit rule: fixed rupiah, add rupiah or percent on cost plus fee. Empty object clears. link_catalog sets base price rule."},
             "audience_name": {"type":"string"},
             "sale_id": {"type":"string"},
             "ad_only": {"type":"boolean"},
@@ -126,7 +130,7 @@ SCHEMA = {
             "report_time": {"type":"string", "description":"Daily HH:MM."},
             "temporary": {"type":"boolean", "description":"For an active schedule, restore prior policy outside this interval."},
             "product_ids": {"type":"array", "items":{"type":"string"}, "description":"Products available for this chat. ['*'] selects all."},
-            "product": {"type":"object", "description":"Public fields name, year, color, mileage, condition, price, location, availability (sold for sold units), description. Owner-only cost, private, margin, minimum. Reusable ad text, photo and video file paths."},
+            "product": {"type":"object", "description":"Public fields name, sku, variant, stock, unit, quality, warranty, specs (public attributes), year, color, mileage, condition, price, location, availability (sold for sold units), description. Owner-only cost, fee, pricing, private, margin, minimum, supplier, aliases. Reusable ad text, photo and video file paths."},
             "agreement": {"type":"string", "description":"Public agreement with this buyer about product_id."},
             "notify_on": {"type":"array", "items":{"type":"string","enum":["cod","arrival","payment"]}},
             "batch_ms": {"type": "integer", "minimum": 0, "maximum": 60000},

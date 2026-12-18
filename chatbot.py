@@ -868,6 +868,14 @@ class Chatbot:
                 await self._signal(first, "presence", state="paused")
 
     async def _answer(self, batch, chat, aliases, settings, contents):
+        # Regenerate only before the first bubble, within the normal response time budget.
+        deadline = time.monotonic() + 45
+        while await self._compose(batch, chat, aliases, settings, contents):
+            settings = self._settings_for(batch.events[0]["account"])
+            if not self._can_answer(batch, chat, aliases) or time.monotonic() >= deadline:
+                return
+
+    async def _compose(self, batch, chat, aliases, settings, contents):
         generation, flow = batch.generation, batch.options
         event = batch.events[-1]
         account = event["account"]
@@ -919,7 +927,7 @@ class Chatbot:
         if self.customers and settings.get("sales"):
             context = self.customers.context(event, chat, body)
             if context:
-                instructions += (" Use current product facts over old messages. Clarify ambiguous products. "
+                instructions += (" Use current product facts over old messages. Zero stock or sold means unavailable. Clarify ambiguous products. "
                                  "Do not invent missing facts or confirm a payment from buyer claims.")
                 message["sales"] = context
             for source, (text, _, _) in zip(batch.events, contents):
@@ -951,6 +959,8 @@ class Chatbot:
             await batch.wait()
         if len(contents) != len(batch.events) or not self._can_answer(batch, chat, aliases):
             return
+        if "sales" in message and self.customers.context(event, chat, body, retain=False) != message["sales"]:
+            return True
         answer = result.parsed
         if not isinstance(answer, dict) or set(answer) != {"action", "text"} or not isinstance(answer["text"], str):
             return

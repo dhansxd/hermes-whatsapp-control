@@ -1409,8 +1409,14 @@ class Service:
             return {"daily_report":settings.get("daily_report")}
         if action in CUSTOMER_WRITE:
             result = self.customers.apply(account, action, payload)
-            if action == "save_product" and payload["product"].get("availability") == "sold":
-                result["cancelled"] = await self.cancel_product_ads(account, payload["product_id"])
+            if action == "save_product":
+                key = payload["product_id"]
+                products = self.customers.products
+                if products.get(account,key).get("availability") in {"sold","out_of_stock"}:
+                    cancelled = []
+                    for reader, local_key in products.readers(account, key):
+                        cancelled.extend(await self.cancel_product_ads(reader, local_key))
+                    result["cancelled"] = list(dict.fromkeys(cancelled))
             return result
         if action == "configure":
             return self.configure([account], payload["policy"], local=False)

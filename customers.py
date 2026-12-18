@@ -17,6 +17,8 @@ def customer_job(action, args, whatsapp_id):
         sender = whatsapp_id(args.get("sender"), groups=False) if chat.endswith("@g.us") else ""
         return {"chat": chat, "sender": sender, **{k: args[k] for k in (
             "labels", "note", "state", "open_topics", "product_id", "agreement") if k in args}}
+    if action in {"link_catalog","unlink_catalog","set_pricing"}:
+        return {k:args[k] for k in ("catalog","product_id","product_ids","pricing") if k in args}
     if action in ("save_product", "delete_product"):
         return {"product_id": args["product_id"], "product": args.get("product", {})}
 
@@ -53,6 +55,8 @@ class Customers:
             return self.ads.audiences(account)
         if action == "ad_stats":
             return self.ads.stats(account)
+        if action == "catalogs":
+            return self.products.catalogs(account)
         if action == "products":
             return self.products.list(account)
         chat = whatsapp_id(args["chat"]) if args.get("chat") else None
@@ -84,6 +88,11 @@ class Customers:
                 product = payload.get("product_id", previous)
                 self.products.remember(*key, product, payload.get("agreement", terms if product == previous else None))
             return self.inbox.annotate(*key, payload)
+        if action in {"link_catalog", "unlink_catalog"}:
+            return self.products.link(account, payload.get("catalog"), remove=action=="unlink_catalog",
+                                      pricing=payload.get("pricing"),share=payload.get("product_ids", ()))
+        if action == "set_pricing":
+            return self.products.price(account, payload)
         identifier = payload["product_id"]
         if action == "save_product":
             self.products.save(account, identifier, payload["product"])

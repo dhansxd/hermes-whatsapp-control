@@ -1,8 +1,11 @@
 """Account catalogue and chat-local public sales context. Private fields stay with the owner."""
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import re
+import time
 
-PUBLIC = ("name", "year", "color", "mileage", "condition", "location", "price", "availability", "description")
+PUBLIC = ("name", "year", "color", "mileage", "condition", "location", "price", "availability", "description",
+          "sku", "variant", "stock", "unit", "warranty", "quality", "specs")
 _SIGNALS = {
     "cod": r"\b(cod|cash on delivery|bayar di tempat)\b",
     "arrival": r"\b((sudah|udah|sdh|wis|sampun|baru) (sampai|nyampe|samp[eé]|tekan|tiba)|arrived|i.m here)\b",
@@ -14,9 +17,59 @@ def signals(text):
     return [key for key, pattern in _SIGNALS.items() if re.search(pattern, text, re.I)]
 
 
-def _score(product, words):
-    return len(words & set(re.findall(r"\w+", " ".join(str(product.get(field, ""))
-                                                       for field in ("name", "color", "year")).casefold())))
+def _money(value):
+    if isinstance(value, bool):
+        raise ValueError("Expected a rupiah amount.")
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        raise ValueError("Expected a rupiah amount.") from None
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("Invalid amount.")
+    return amount
+
+
+def selling_price(item, rule):
+    """Compute a unit price once from supplier cost and applicable fee."""
+    if set(rule) == {"fixed"}:
+        price = _money(rule["fixed"])
+    elif set(rule) in ({"add"}, {"percent"}):
+        if item.get("cost") is None:
+            return None
+        base = _money(item["cost"]) + _money(item.get("fee") or 0)
+        price = base + (_money(rule["add"]) if "add" in rule else base * _money(rule["percent"]) / 100)
+    else:
+        raise ValueError("Choose one of fixed, add or percent.")
+    return int(price.to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _public(item):
+    data = {k: item[k] for k in PUBLIC if isinstance(item.get(k), (str, int, float))}
+    if isinstance(item.get("specs"), dict):
+        data["specs"] = {k:v for k,v in item["specs"].items() if isinstance(v, (str, int, float))}
+    return data
+
+
+def _words(text):
+    return re.findall(r"\w+", str(text).casefold())
+
+
+def _score(item, words, body):
+    sku = str(item.get("sku") or "").strip().casefold()
+    exact = bool(sku and re.search(r"(?<![\w-])" + re.escape(sku) + r"(?![\w-])", body.casefold()))
+    fields = [item.get(k, "") for k in ("name", "variant", "color", "year")]
+    aliases = item.get("aliases", [])
+    fields.extend(aliases if isinstance(aliases, list) else [aliases])
+    variant = str(item.get("variant") or "").strip().casefold()
+    length = len(variant) if variant and re.search(r"(?<!\w)" + re.escape(variant) + r"(?!\w)",body.casefold()) else 0
+    return len(sku) if exact else 0, length, len(words.intersection(word for field in fields for word in _words(field)))
+
+
+# A short elliptical question can refer to the last item. Never treat an
+# unrecognised product name as evidence for a previously selected product.
+_FOLLOWUP = set(_words("masih ada ready stok stock berapa harga harganya garansi garansinya deal "
+                       "yang itu ini nya kak bang ya bisa beli pesan mau saya ambil order bayar "
+                       "gimana kalau tersisa sisa apa untuk dong berapa hargane piro is it available price how much"))
 
 
 class Products:
@@ -25,6 +78,12 @@ class Products:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS products(
                 account TEXT, id TEXT, data TEXT NOT NULL, PRIMARY KEY(account,id));
+            CREATE TABLE IF NOT EXISTS catalog_links(
+                account TEXT, catalog TEXT, PRIMARY KEY(account,catalog));
+            CREATE TABLE IF NOT EXISTS product_origins(
+                account TEXT, id TEXT, catalog TEXT, PRIMARY KEY(account,id));
+            CREATE TABLE IF NOT EXISTS price_rules(
+                account TEXT, scope TEXT, rule TEXT, PRIMARY KEY(account,scope));
             CREATE TABLE IF NOT EXISTS interests(
                 account TEXT, chat TEXT, sender TEXT, product TEXT,
                 PRIMARY KEY(account,chat,sender));
@@ -34,30 +93,150 @@ class Products:
         """)
 
     def forget(self, account):
-        self.db.execute("DELETE FROM products WHERE account=?", (account,))
-        self.db.execute("DELETE FROM interests WHERE account=?", (account,))
-        self.db.execute("DELETE FROM agreements WHERE account=?", (account,))
+        for table in ("catalog_links", "product_origins", "price_rules", "products", "interests", "agreements"):
+            self.db.execute(f"DELETE FROM {table} WHERE account=?", (account,))
+
+    def catalogs(self, account):
+        return [r[0] for r in self.db.execute("SELECT catalog FROM catalog_links WHERE account=?", (account,))]
+
+    def link(self, account, catalog, *, remove=False, pricing=None, share=()):
+        if not isinstance(catalog, str) or not catalog.strip() or "/" in catalog:
+            raise ValueError("Use a catalogue name without a slash.")
+        with self.db:
+            if remove:
+                removed = self.db.execute("DELETE FROM catalog_links WHERE account=? AND catalog=?", (account,catalog))
+                if not removed.rowcount:
+                    return {"catalogs":self.catalogs(account)}
+                for key, in self.db.execute("SELECT id FROM product_origins WHERE account=? AND catalog=?",
+                                            (account,catalog)).fetchall():
+                    self._forget_item(account,key)
+                for table, column in (("interests","product"),("agreements","product"),("price_rules","scope")):
+                    self.db.execute(f"DELETE FROM {table} WHERE account=? AND instr({column},?)=1",
+                                    (account, catalog + "/"))
+            else:
+                if self.db.execute("SELECT 1 FROM products WHERE account=? AND instr(id,?)=1",
+                                   (account,catalog + "/")).fetchone():
+                    raise ValueError("This prefix is already used by a private product.")
+                self.db.execute("INSERT OR IGNORE INTO catalog_links VALUES(?,?)", (account,catalog))
+                for key in share:
+                    if self.db.execute("SELECT 1 FROM product_origins WHERE account=? AND id=? AND catalog=?",
+                                       (account,key,catalog)).fetchone():
+                        continue
+                    if self.db.execute("SELECT 1 FROM products WHERE account=? AND id=?",
+                                       (":"+catalog,catalog+"/"+key)).fetchone():
+                        raise ValueError("A product with this ID already exists in the selected catalogue.")
+                    moved = self.db.execute("UPDATE products SET account=?, id=? WHERE account=? AND id=?",
+                                            (":"+catalog,catalog+"/"+key,account,key))
+                    if not moved.rowcount:
+                        raise ValueError("Select private products on their original account.")
+                    self.db.execute("INSERT INTO product_origins VALUES(?,?,?)",(account,key,catalog))
+                if pricing is not None:
+                    self._rule(":"+catalog, "", pricing)
+        return {"catalogs":self.catalogs(account)}
+
+    def _rule(self, account, scope, pricing):
+        if pricing:
+            selling_price({"cost":0}, pricing)
+            self.db.execute("INSERT OR REPLACE INTO price_rules VALUES(?,?,?)",
+                            (account, scope, json.dumps(pricing)))
+        else:
+            self.db.execute("DELETE FROM price_rules WHERE account=? AND scope=?", (account,scope))
+
+    def price(self, account, payload):
+        catalog = payload.get("catalog")
+        if catalog and catalog not in self.catalogs(account):
+            raise ValueError("Catalogue not linked to this account.")
+        scope = payload.get("product_id") or (catalog + "/" if catalog else "")
+        with self.db:
+            self._rule(account, scope, payload["pricing"])
+        return {"scope":scope, "pricing":payload["pricing"]}
+
+    def origins(self, account):
+        return dict(self.db.execute("SELECT id,catalog FROM product_origins WHERE account=?", (account,)))
+
+    def storage(self, account, identifier):
+        origin = self.origins(account).get(identifier)
+        if origin:
+            return ":"+origin, origin+"/"+identifier
+        prefix, sep, _ = identifier.partition("/")
+        if sep and prefix in self.catalogs(account):
+            return ":"+prefix, identifier
+        return account, identifier
+
+    def readers(self, account, identifier):
+        store, key = self.storage(account,identifier)
+        if store == account:
+            return [(account, identifier)]
+        readers = []
+        for reader, in self.db.execute("SELECT account FROM catalog_links WHERE catalog=?", (store[1:],)):
+            suffix = key.partition("/")[2]
+            local = suffix if self.origins(reader).get(suffix) == store[1:] else key
+            readers.append((reader,local))
+        return readers
 
     def list(self, account):
-        return {key: json.loads(data) for key, data in self.db.execute(
-            "SELECT id,data FROM products WHERE account=?", (account,))}
+        stores = [account] + [":"+key for key in self.catalogs(account)]
+        rules = {(a,k): json.loads(v) for store in stores for a,k,v in self.db.execute(
+            "SELECT account,scope,rule FROM price_rules WHERE account=?", (store,))}
+        result = {}
+        origins = {catalog+"/"+key:key for key,catalog in self.origins(account).items()}
+        for store in stores:
+            for key, data in self.db.execute("SELECT id,data FROM products WHERE account=?", (store,)):
+                key = origins.get(key,key)
+                item = json.loads(data)
+                candidates = [("product", rules.get((account,key)))]
+                if store != account:
+                    candidates.append(("account_catalog", rules.get((account,store[1:]+"/"))))
+                candidates.extend([("account",rules.get((account,""))), ("item",item.get("pricing")),
+                                   ("catalog",rules.get((store,"")))])
+                for source, rule in candidates:
+                    if rule:
+                        try:
+                            item["price"] = selling_price(item, rule)
+                        except (ValueError, ArithmeticError, TypeError):
+                            # Old catalogues may contain a free-form cost like "ask".
+                            item["price"] = None
+                        item["price_source"] = source
+                        item["applied_pricing"] = rule
+                        break
+                if item.get("stock") == 0 and item.get("availability") != "sold":
+                    item["availability"] = "out_of_stock"
+                result[key] = item
+        return result
 
     def get(self, account, identifier):
-        row = self.db.execute("SELECT data FROM products WHERE account=? AND id=?", (account, identifier)).fetchone()
-        return json.loads(row[0]) if row else {}
+        return self.list(account).get(identifier, {})
 
-    def save(self, account, identifier, updates):
-        data = {**self.get(account, identifier), **updates}
+    def save(self, account, identifier, updates, *, source="owner", checked=None):
+        store, identifier = self.storage(account, identifier)
+        row = self.db.execute("SELECT data FROM products WHERE account=? AND id=?", (store, identifier)).fetchone()
+        previous = json.loads(row[0]) if row else {}
+        facts = dict(previous.get("provenance", {}))
+        when = time.time() if checked is None else checked
+        for name in updates.keys() & {"stock","cost","price","availability","fee","warranty","variant",
+                                      "name","sku","specs","quality","description","condition","unit"}:
+            facts[name] = {"source":source, "at":when}
+        data = {**previous, **updates, "provenance":facts}
+        if data.get("pricing"):
+            selling_price(data, data["pricing"])
+        for key in ("cost", "fee", "stock"):
+            if data.get(key) is not None:
+                data[key] = int(_money(data[key]))
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO products VALUES(?,?,?)",
-                            (account, identifier, json.dumps(data, ensure_ascii=False)))
+                            (store, identifier, json.dumps(data, ensure_ascii=False)))
         return data
+
+    def _forget_item(self, account, identifier):
+        for table, column in (("interests","product"), ("agreements","product"),
+                              ("price_rules","scope"), ("product_origins","id")):
+            self.db.execute(f"DELETE FROM {table} WHERE account=? AND {column}=?", (account, identifier))
 
     def remove(self, account, identifier):
         with self.db:
-            self.db.execute("DELETE FROM products WHERE account=? AND id=?", (account, identifier))
-            self.db.execute("DELETE FROM interests WHERE account=? AND product=?", (account, identifier))
-            self.db.execute("DELETE FROM agreements WHERE account=? AND product=?", (account, identifier))
+            self.db.execute("DELETE FROM products WHERE account=? AND id=?", self.storage(account,identifier))
+            for reader, key in self.readers(account, identifier):
+                self._forget_item(reader, key)
 
     def remember(self, account, chat, sender, identifier, agreement=None):
         with self.db:
@@ -76,7 +255,7 @@ class Products:
                                USING(account,chat,sender,product) WHERE account=? AND chat=? AND sender=?""",
                                (account, chat, sender)).fetchone() or (None, None)
 
-    def context(self, account, chat, sender, rule, body, quoted=None, *, retain=True):
+    def select(self, account, chat, sender, rule, body, quoted=None):
         ids = rule.get("product_ids", [])
         if not ids and not quoted:
             return {}
@@ -87,22 +266,31 @@ class Products:
             items = {quoted: items[quoted]} if quoted in items else {}
         if not items:
             return {}
-        key = account, chat, sender
-        previous, _ = self.interest(*key)
-        words = set(re.findall(r"\w+", body.casefold()))
-        scores = {name: _score(value, words) for name, value in items.items()}
+        if quoted:
+            return items
+        words = set(_words(body))
+        scores = {name: _score(value, words, body) for name, value in items.items()}
         best = max(scores.values())
-        selected = [name for name in items if scores[name] == best]
-        if not best and previous in selected:
-            selected = [previous]
-        result = {"products": [{k: items[name][k] for k in PUBLIC
-                                if isinstance(items[name].get(k), (str, int, float))} for name in selected]}
+        if not any(best):
+            if words - _FOLLOWUP:
+                return {}
+            previous, _ = self.interest(account, chat, sender)
+            return {previous:items[previous]} if previous in items else items
+        return {name:items[name] for name in items if scores[name] == best}
+
+    def context(self, account, chat, sender, rule, body, quoted=None, *, retain=True):
+        key = account, chat, sender
+        items = self.select(*key, rule, body, quoted)
+        if not items:
+            return {}
+        selected = list(items)
+        result = {"products": [_public(item) for item in items.values()]}
         if len(selected) == 1:
             product = selected[0]
             terms = self.db.execute("SELECT agreement FROM agreements WHERE account=? AND chat=? AND sender=? AND product=?",
                                     (*key, product)).fetchone()
             if terms and terms[0]:
                 result["agreement"] = terms[0]
-            if retain and previous != product and (best or quoted):
+            if retain and self.interest(*key)[0] != product:
                 self.remember(*key, product)
         return result

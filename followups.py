@@ -71,7 +71,7 @@ class Followups:
             return "Customer conversation closed."
         if rule.get("product"):
             item = customers.products.get(account,rule["product"])
-            if not item or item.get("availability") in {"sold","unavailable"}:
+            if not item or item.get("availability") in {"sold","unavailable","out_of_stock"}:
                 return "Product no longer available."
 
     def report(self, account, now, timezone):

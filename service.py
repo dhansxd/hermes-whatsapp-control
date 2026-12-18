@@ -21,7 +21,7 @@ from .reply_schedule import get_local_time, make_run_time, make_schedule
 from .runtime import Bridge, BridgeError, MAX_FRAME, encode_frame, socket_dir
 from .scheduled_media import remove_scheduled_attachment, stage_attachment
 from .settings import (
-    HANDOFF_ACTIONS, JID, PERSONA_ACTIONS, SCHEDULE_ACTIONS, account_id, control_configured, effective_default_account,
+    CHAT_RULES, HANDOFF_ACTIONS, JID, PERSONA_ACTIONS, SCHEDULE_ACTIONS, STYLE_ACTIONS, account_id, control_configured, effective_default_account,
     handoff_patch, pause_duration, phone_number, policy_patch, private_dir, read_json, write_json,
 )
 
@@ -29,9 +29,9 @@ from .settings import (
 SEND = {"send_text", "send_media", "forward_message"}
 CORRECTIONS = {"react", "edit_text"}
 MUTATIONS = SEND | CORRECTIONS | {"post_status", "group_create", "group_members", "group_settings"}
-READS = {"group_metadata", "group_list", "contacts", "recent_messages", "pauses", "policy", "get_persona"}
+READS = {"group_metadata", "group_list", "contacts", "recent_messages", "pauses", "policy", "get_persona", "learn_style"}
 SETTINGS = ({"configure", "set_default", "pause", "extend_pause", "resume", "set_dm_reply"}
-            | SCHEDULE_ACTIONS | PERSONA_ACTIONS | HANDOFF_ACTIONS)
+            | SCHEDULE_ACTIONS | set(CHAT_RULES))
 logger = logging.getLogger(__name__)
 
 
@@ -486,6 +486,18 @@ class Service:
         return {"accounts": accounts, "updated": sorted(normalized)}
 
     async def account_read(self, account, action, args):
+        if action == "learn_style":
+            from .style import describe_style
+            targets = scoped_targets(args, "source_scope")
+            now = time.time()
+            start = now - args["days"] * 86400 if args.get("days") else 0
+            if self.accounts[account].get("history_limit") == 0:
+                return {target: describe_style([], start, now) for target in targets}
+            aliases = await self.resolve_dm_targets(account, targets, {})
+            selected = {target: set(aliases.get(target, [target])) for target in targets}
+            rows = await self.bridge.call("style_samples", account, {"chats": sorted(set.union(*selected.values()))})
+            return {target: describe_style((row for row in rows if row["chat"] in ids), start, now)
+                    for target, ids in selected.items()}
         if action == "get_persona":
             settings = self.accounts[account]
             if not args.keys() & {"chat", "chats", "persona_scope"}:
@@ -493,6 +505,8 @@ class Service:
                          if rule.get("contact", key) == key}
                 if settings.get("instructions"):
                     saved["all"] = {"instructions": settings["instructions"]}
+                saved.update({"style/" + key: rule for key, rule in settings.get("styles", {}).items()
+                              if rule.get("contact", key) == key})
                 return saved
             targets = scoped_targets(args, "persona_scope")
             aliases = await self.resolve_persona_targets(account, targets, {})
@@ -519,6 +533,11 @@ class Service:
             return [{"policy": policy_patch(args.get("policy"))}]
         if action == "set_default":
             return [{}]
+        if action in STYLE_ACTIONS:
+            text = args.get("instructions") if action == "set_style" else ""
+            if not isinstance(text, str) or (action == "set_style" and not text.strip()):
+                raise ValueError("Supply the style description.")
+            return [{"style_targets": scoped_targets(args, "persona_scope"), "instructions": text}]
         if action in HANDOFF_ACTIONS:
             selected = scoped_targets(args, "handoff_scope")
             if any(target != "dm" and not target.endswith(("@lid", "@s.whatsapp.net")) for target in selected):
@@ -682,7 +701,7 @@ class Service:
         all_contacts = targets == ["*"] and destination_scope != "groups"
         operations, contact_lists = {}, {}
         for account in accounts:
-            if action in SCHEDULE_ACTIONS | PERSONA_ACTIONS | HANDOFF_ACTIONS:
+            if action in SCHEDULE_ACTIONS or action in CHAT_RULES:
                 job = dict(jobs[0])
                 if action in SCHEDULE_ACTIONS:
                     aliases = await self.resolve_dm_targets(account, job["schedule_targets"], contact_lists,
@@ -690,7 +709,7 @@ class Service:
                     if aliases:
                         job["schedule_aliases"] = aliases
                 else:
-                    name = "handoff" if action in HANDOFF_ACTIONS else "persona"
+                    name = CHAT_RULES[action]
                     source = job.get("source_chat")
                     selected = job[name + "_targets"] + ([source] if source else [])
                     aliases = await self.resolve_persona_targets(account, selected, contact_lists)
@@ -785,7 +804,7 @@ class Service:
         needs_phone = target.endswith("@lid") and not has_alternate
         if not (needs_phone and settings.get("handoffs")) and not any(
                 key.endswith("@lid") and rule.get("contact") == key or needs_phone and key.endswith("@s.whatsapp.net")
-                for name in ("personas", "handoffs") for key, rule in settings.get(name, {}).items()):
+                   for name in ("personas", "handoffs", "styles") for key, rule in settings.get(name, {}).items()):
             return ()
         # The bridge can receive a single ID before it has a reverse contact record.
         targets = [] if has_alternate else [target]
@@ -800,7 +819,7 @@ class Service:
         # Bind initially LID-only rules once, before a future owner of the LID can inherit them.
         directory = recipient_aliases(contact_lists.get(account, ()))
         updates = {}
-        for name in ("personas", "handoffs"):
+        for name in ("personas", "handoffs", "styles"):
             rules = settings.get(name, {})
             bound = dict(rules)
             for lid, rule in rules.items():
@@ -1163,8 +1182,8 @@ class Service:
             return {"default_account": account}
         if action in SCHEDULE_ACTIONS:
             return self.apply_schedule(account, payload)
-        if action in PERSONA_ACTIONS | HANDOFF_ACTIONS:
-            return self.apply_chat_rules(account, payload, "handoff" if action in HANDOFF_ACTIONS else "persona")
+        if action in CHAT_RULES:
+            return self.apply_chat_rules(account, payload, CHAT_RULES[action])
         if action == "set_dm_reply":
             settings = self.accounts[account]
             enabled, chat = payload["enabled"], payload["chat"]
@@ -1234,7 +1253,7 @@ class Service:
             seen.add(canonical)
             text = payload.get("instructions", "")
             mode = payload.get("persona_mode")
-            if target == "all":
+            if target == "all" and name == "persona":
                 if mode == "append" and settings.get("instructions"):
                     text = settings["instructions"] + "\n\n" + text
                 updates["instructions"] = text

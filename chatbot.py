@@ -356,27 +356,34 @@ class Chatbot:
         ids = self.dm_identities(account, target, *aliases)
         return {**rules.get("dm", {}), **self.contact_persona(account, ids, rules)}
 
+    def chat_rules(self, account, rules, target, aliases=()):
+        if not rules:
+            return
+        if "all" in rules:
+            yield "all", rules["all"]
+        if target == "all":
+            return
+        kind = "group" if target == "group" or target.endswith("@g.us") else "dm"
+        if kind in rules:
+            yield kind, rules[kind]
+        if target == kind:
+            return
+        if kind == "group":
+            rule = rules.get(target)
+        else:
+            rule = self.contact_persona(account, self.dm_identities(account, target, *aliases), rules)
+        if rule:
+            yield rule.get("contact", target), rule
+
     def effective_persona(self, account, settings, target, aliases=()):
-        rules = settings.get("personas", {})
-        layers = {}
+        layers = {"style/" + key: rule["instructions"]
+                  for key, rule in self.chat_rules(account, settings.get("styles"), target, aliases)}
         if settings.get("instructions"):
             layers["all"] = settings["instructions"]
-        if target in ("all", "dm", "group"):
-            selected = [] if target == "all" else [target]
-        elif target.endswith("@g.us"):
-            selected = ["group", target]
-        else:
-            selected = ["dm"]
-            if rules:
-                ids = self.dm_identities(account, target, *aliases)
-                rule = self.contact_persona(account, ids, rules)
-                if rule:
-                    selected.append(rule.get("contact", target))
-        for key in selected:
-            if rule := rules.get(key):
-                if rule.get("only"):
-                    layers.clear()
-                layers[key] = rule["instructions"]
+        for key, rule in self.chat_rules(account, settings.get("personas"), target, aliases):
+            if rule.get("only"):
+                layers.clear()
+            layers[key] = rule["instructions"]
         return {"sources": list(layers) or ["default"],
                 "system_prompt": "\n\n".join(layers.values()) or "You are a helpful WhatsApp chatbot."}
 
@@ -629,7 +636,7 @@ class Chatbot:
         stamp = event.get("timestamp") or self._now()
         aliases = ()
         if (self._persona_directory and event.get("chat_type") == "dm"
-                and (settings.get("personas") or settings.get("handoffs"))):
+                and (settings.get("personas") or settings.get("handoffs") or settings.get("styles"))):
             raw = _jid(event["chat"])
             try:
                 aliases = await self._persona_directory(account, raw, bool(event.get("sender_alt")))

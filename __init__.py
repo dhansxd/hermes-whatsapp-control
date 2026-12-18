@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 
 from .settings import (
-    HANDOFF_ACTIONS, JID, PERSONA_ACTIONS, PLUGIN, SCHEDULE_ACTIONS, control_configured, phone_number, read_json,
+    CHAT_RULES, JID, PLUGIN, SCHEDULE_ACTIONS, control_configured, phone_number, read_json,
 )
 from .owner_request import OwnerTurns
 
@@ -18,9 +18,10 @@ OWNER_ACTIONS = {
     "group_create", "group_members", "group_metadata", "group_list", "group_settings", "contacts",
     "operation_status", "retry_operation", "set_dm_reply", "local_time", "scheduled_operations", "cancel_scheduled",
     "get_persona", "react", "edit_text",
-} | SCHEDULE_ACTIONS | PERSONA_ACTIONS | HANDOFF_ACTIONS
+    "learn_style",
+} | SCHEDULE_ACTIONS | set(CHAT_RULES)
 READ_ACTIONS = {"status", "policy", "pauses", "recent_messages", "group_metadata", "group_list", "contacts",
-                "operation_status", "local_time", "scheduled_operations", "get_persona"}
+                "operation_status", "local_time", "scheduled_operations", "get_persona", "learn_style"}
 SCHEMA = {
     "name": "whatsapp_control",
     "description": (
@@ -36,6 +37,9 @@ SCHEMA = {
         "asks to enable or disable automatic replies for that contact. For a timed permission pass the "
         "requested start delay and/or duration in seconds. Tomorrow means 86400 seconds after the "
         "owner's message. "
+        "Use learn_style with chat or chats and optional days to inspect available owner samples. "
+        "Report actual coverage. Apply or correct a profile with set_style and instructions, or clear_style, "
+        "using the same targets as set_persona. Manual persona takes priority. "
         "Use set_persona with instructions to change chatbot style without enabling replies. "
         "Target chat, chats (DMs and groups together allowed), or persona_scope. More specific rules take priority. "
         "To copy a chat's effective persona once, pass source_chat instead of instructions. "
@@ -78,7 +82,8 @@ SCHEMA = {
             "enabled": {"type": "boolean", "description": "For set_dm_reply, enable or disable automatic replies for the selected contact."},
             "persona_scope": {"type": "string", "enum": ["dm", "group", "all"],
                               "description": "All DMs, all groups, or the account, including future chats."},
-            "instructions": {"type": "string", "description": "Owner's free-form chatbot persona for set_persona."},
+            "days": {"type": "number", "description": "Requested lookback for learn_style."},
+            "instructions": {"type": "string", "description": "Owner instructions for set_persona or style cues for set_style."},
             "persona_mode": {"type": "string", "enum": ["inherit", "only", "append"],
                              "description": "By default replace the selected rule and inherit broader rules. Use only for standalone instructions, append to add to the existing rule."},
             "start_after_seconds": {"type": "integer",

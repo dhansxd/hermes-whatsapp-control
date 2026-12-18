@@ -182,7 +182,7 @@ class Service:
                 id TEXT PRIMARY KEY, run_at INTEGER NOT NULL, state TEXT NOT NULL, error TEXT)""")
         self.bot = Chatbot(root / "chatbot.sqlite", llm, self.bot_transport, self.bot_settings,
                            self.is_active, managed_identities=self.identities, media_root=root / "bridge" / "media",
-                           profile_home=root.parent.parent)
+                           profile_home=root.parent.parent, persona_directory=self.inbound_persona_aliases)
 
     def is_active(self):
         return not self.stop.is_set() and not self.purging and self.active()
@@ -488,7 +488,7 @@ class Service:
                     saved["all"] = {"instructions": settings["instructions"]}
                 return saved
             targets = scoped_targets(args, "persona_scope")
-            aliases = await self.resolve_dm_targets(account, targets, {})
+            aliases = await self.resolve_persona_targets(account, targets, {})
             return {target: self.bot.effective_persona(account, settings, target, aliases.get(target, ()))
                     for target in targets}
         if action == "pauses":
@@ -679,7 +679,7 @@ class Service:
                 else:
                     source = job.get("source_chat")
                     selected = job["persona_targets"] + ([source] if source else [])
-                    aliases = await self.resolve_dm_targets(account, selected, contact_lists)
+                    aliases = await self.resolve_persona_targets(account, selected, contact_lists)
                     job["persona_aliases"] = aliases
                     if source:
                         snapshot = self.bot.effective_persona(account, self.accounts[account], source,
@@ -765,6 +765,36 @@ class Service:
         if saved.get("scope_changed"):
             raise ValueError("An account from this operation was unlinked. Use a new request to send again.")
         return self.preview(operation_id, saved)
+
+    async def inbound_persona_aliases(self, account, target, has_alternate):
+        rules = self.accounts.get(account, {}).get("personas", {})
+        needs_phone = target.endswith("@lid") and not has_alternate
+        if not any(key.endswith("@lid") and rule.get("contact") == key
+                   or needs_phone and key.endswith("@s.whatsapp.net") for key, rule in rules.items()):
+            return ()
+        # The bridge can receive a single ID before it has a reverse contact record.
+        targets = [] if has_alternate else [target]
+        aliases = await self.resolve_persona_targets(account, targets, {})
+        return aliases.get(target, ())
+
+    async def resolve_persona_targets(self, account, targets, contact_lists):
+        settings = self.accounts[account]
+        aliases = await self.resolve_dm_targets(account, targets, contact_lists)
+        rules = settings.get("personas", {})
+        pending = [key for key, rule in rules.items() if key.endswith("@lid") and rule.get("contact") == key]
+        if pending and self.accounts.get(account) is settings and account not in self.removing:
+            # Bind an initially LID-only rule once. A future owner of the LID
+            # must neither inherit nor overwrite the original phone's persona.
+            directory = recipient_aliases(contact_lists.get(account, ()))
+            bound = dict(rules)
+            for lid in pending:
+                phone = self.bot.first_phone(account, lid) or directory.get(lid)
+                if phone:
+                    bound[lid] = bound.setdefault(phone, {**rules[lid], "contact": phone})
+            if bound != rules:
+                write_json(self.root / "accounts.json", {**self.accounts, account: {**settings, "personas": bound}})
+                settings["personas"] = bound
+        return aliases
 
     async def resolve_dm_targets(self, account, targets, contact_lists, schedules=None):
         dm_targets = [target for target in targets

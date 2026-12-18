@@ -187,9 +187,40 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         await self.message("three", self.a_lid, alternative=self.b)
         self.assertEqual([c.kwargs["system_prompt"] for c in self.llm.acomplete_structured.await_args_list],
                          ["Private.", "Private.", "You are a helpful WhatsApp chatbot."])
+        await self.message("original", self.a)
+        self.assertEqual(self.llm.acomplete_structured.await_args.kwargs["system_prompt"], "Private.")
         await self.persona("new-owner", "Public.", chat=self.b, persona_mode="append")
         await self.message("four", self.b)
         self.assertEqual(self.llm.acomplete_structured.await_args.kwargs["system_prompt"], "Public.")
+        await self.message("after-edit", self.a)
+        self.assertEqual(self.llm.acomplete_structured.await_args.kwargs["system_prompt"], "Private.")
+
+    async def test_persona_directory_sync_with_a_new_phone_and_no_alternate_in_message(self):
+        self.service.accounts["shop"]["dm_mode"] = "all"
+        self.llm.acomplete_structured = AsyncMock(side_effect=self.chat_reply)
+        self.contact_records.clear()
+        await self.persona("unknown-phone", "Private.", chat=self.a_lid)
+        self.contact_records.append({"id": self.a_lid, "phone": self.a, "name": "A"})
+        await self.message("phone-only", self.a)
+        self.assertEqual(self.llm.acomplete_structured.await_args.kwargs["system_prompt"], "Private.")
+        output = await self.service.owner("view", "get_persona", {"chat": self.a})
+        self.assertEqual(output["shop"][self.a]["system_prompt"], "Private.")
+        self.contact_records[:] = [{"id": self.b, "lid": self.a_lid, "name": "B"}]
+        await self.message("moved", self.a_lid)
+        self.assertEqual(self.llm.acomplete_structured.await_args.kwargs["system_prompt"],
+                         "You are a helpful WhatsApp chatbot.")
+
+    async def test_persona_moved_lid_does_not_reuse_stale_directory_entry(self):
+        self.service.accounts["shop"]["dm_mode"] = "all"
+        self.llm.acomplete_structured = AsyncMock(side_effect=self.chat_reply)
+        await self.persona("original", "Private.", chat=self.a)
+        self.contact_records[:] = [{"id": self.a, "lid": "4100@lid", "name": "A"},
+                                   {"id": self.b, "lid": self.a_lid, "name": "B"}]
+        output = await self.service.owner("view", "get_persona", {"chat": self.a_lid})
+        self.assertEqual(output["shop"][self.a_lid]["sources"], ["default"])
+        await self.message("lid-only", self.a_lid)
+        self.assertEqual(self.llm.acomplete_structured.await_args.kwargs["system_prompt"],
+                         output["shop"][self.a_lid]["system_prompt"])
 
     async def test_persona_retains_old_phone_rule_when_an_alias_moves(self):
         self.service.accounts["shop"]["dm_mode"] = "all"

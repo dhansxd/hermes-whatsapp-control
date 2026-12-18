@@ -122,11 +122,12 @@ async def _run(argv, *, output_limit=0, timeout=45):
 class Chatbot:
     def __init__(self, db_path, llm, transport, settings_for, is_active,
                  managed_identities=None, *, media_root=None,
-                 all_managed_identities=None, profile_home=None, now=time.time):
+                 all_managed_identities=None, profile_home=None, now=time.time, persona_directory=None):
         self._llm = llm
         self._profile_home = profile_home
         self._transport = transport
         self._settings_for = settings_for
+        self._persona_directory = persona_directory
         self._is_active = is_active
         self._managed_identities = managed_identities or (lambda _account: ())
         self._all_managed_identities = all_managed_identities or (lambda: ())
@@ -306,6 +307,13 @@ class Chatbot:
                 (account, limit),
             )
 
+    def first_phone(self, account, lid):
+        row = self._db.execute(
+            "SELECT COALESCE(first_phone, phone) FROM dm_aliases WHERE account = ? AND lid = ?",
+            (account, lid),
+        ).fetchone()
+        return row[0] if row else None
+
     def _matching_contact_rules(self, account, targets, rules):
         matching = targets.intersection(rules)
         if not matching:
@@ -319,12 +327,7 @@ class Chatbot:
             contact = rule.get("contact", target)
             if contact.endswith("@lid") and phones:
                 # An initially LID-only grant belongs to the first phone learned for it.
-                row = self._db.execute(
-                    "SELECT COALESCE(first_phone, phone) FROM dm_aliases WHERE account = ? AND lid = ?",
-                    (account, contact),
-                ).fetchone()
-                if row:
-                    contact = row[0]
+                contact = self.first_phone(account, contact) or contact
             if phones and contact.endswith("@s.whatsapp.net") and contact not in phones:
                 continue
             resolved.append(rule)
@@ -644,6 +647,16 @@ class Chatbot:
                 media_note = "The attachment could not be processed. Do not infer its contents. Ask for text or a resend if needed."
         if not body and image is None and not media_note:
             return
+        persona_target = chat
+        persona_aliases = ()
+        if self._persona_directory and settings.get("personas") and event.get("chat_type") == "dm":
+            raw = _jid(event["chat"])
+            try:
+                persona_aliases = await self._persona_directory(account, raw, bool(event.get("sender_alt")))
+            except ValueError:
+                # A conflicting identity must not inherit either contact's private instructions.
+                persona_target = "dm"
+            settings = self._settings_for(account) or {}
         if not self._can_reply(event, chat, generation):
             return
 
@@ -670,7 +683,7 @@ class Chatbot:
             input_blocks.append(image)
         options = dict(
             json_schema=_REPLY_SCHEMA, timeout=45, max_tokens=550,
-            system_prompt=self.effective_persona(account, settings, chat)["system_prompt"],
+            system_prompt=self.effective_persona(account, settings, persona_target, persona_aliases)["system_prompt"],
             schema_name="whatsapp_chatbot_reply", purpose="whatsapp_control.chatbot", task=CHATBOT_LLM_TASK,
         )
         try:

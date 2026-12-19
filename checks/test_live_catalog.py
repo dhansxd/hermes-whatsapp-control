@@ -1,11 +1,45 @@
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from pathlib import Path
+import subprocess
+from unittest.mock import AsyncMock, patch
 
 from control_fixture import ControlFixture
 
 
 class LiveCatalogTest(ControlFixture):
+    async def test_whatsapp_question_goes_to_profile_agent_before_chatbot_answers(self):
+        source = {"kind":"telegram", "bot":"@CatalogBot", "query":"ChatGPT Plus",
+                  "match":{"seller":"Toko", "title":"ChatGPT Plus", "variant":"Monthly"},
+                  "fields":{"stock":"stock","cost":"price"}}
+        await self.setup_sales({"supplier":source})
+        await self.call("save_product",product_id="shop/1",product={"name":"ChatGPT Plus"})
+
+        def dyra(argv, **options):
+            self.assertEqual(Path(argv[0]).name, "hermes")
+            self.assertEqual(argv[1], "chat")
+            self.assertEqual(options["env"]["HERMES_HOME"], str(self.root.parent.parent))
+            self.assertIn("--query-file", argv)
+            self.assertIn("ChatGPT Plus", options["input"])
+            self.assertNotIn("secret-buyer", options["input"])
+            self.assertNotIn(self.a, options["input"])
+            self.assertFalse(self.model.called)
+            self.assertEqual(self.sent, [])
+            facts = {"bot":"CatalogBot","rows":[{**source["match"],"stock":4,"price":35000}]}
+            events = [{"type":"tool_result","name":"terminal","is_error":False,
+                       "output":json.dumps({"exit_code":0,"output":json.dumps(facts)})},
+                      {"type":"result","exit_code":0,"text":json.dumps(facts)}]
+            return subprocess.CompletedProcess(argv, 0, "\n".join(map(json.dumps, events)), "")
+
+        with patch("subprocess.run", side_effect=dyra) as run:
+            await self.receive("q","ChatGPT Plus ready? secret-buyer")
+        run.assert_called_once()
+        public = self.facts()[0]["products"][0]
+        self.assertEqual((public["stock"], public["price"]), (4,45000))
+        self.assertNotRegex(str(self.model.await_args), "35000|CatalogBot|Toko")
+        self.assertEqual([(op,a,d["chat"],d["text"]) for op,a,d in self.sent],
+                         [("send_text","shop",self.a,"Ready.")])
+
     async def setup_sales(self, sources=None):
         await self.call("configure", accounts=["*"],policy={"dm_mode":"all"})
         await self.call("link_catalog",accounts=["*"],catalog="shop")

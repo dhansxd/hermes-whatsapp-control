@@ -41,7 +41,7 @@ For `kind: hermes`, set `tool` to the name of a read-only supplier lookup tool a
 
 ## Telegram active catalog
 
-For `kind: telegram`, set `bot` to the bot username served by the installed `bwr-tele-shop` skill and `query` to a fixed catalog search term. Include the seller, full product title, and variant in `match`. Use `stock` and `price` as source field names for the ready quantity and supplier price.
+For `kind: telegram`, set `bot` to the supplier bot served by the profile's Hermes shopping skill and `query` to a fixed catalog search term. Include the seller, full product title, and variant in `match`. Use `stock` and `price` as source field names for the ready quantity and supplier price.
 
 ```json
 {
@@ -53,7 +53,11 @@ For `kind: telegram`, set `bot` to the bot username served by the installed `bwr
 }
 ```
 
-The reader uses the skill from the current Hermes profile and the local Telegram shop Python environment. It accepts the fixed bot declared by the skill and runs its active catalog lookup. A missing variant means it was absent from the search of the active catalog. A busy shop or a rate limit yields a busy error.
+When a buyer asks about a matching product, the chatbot requests a lookup before composing its answer. Control starts a one-shot `hermes chat` task in the same profile using the main agent and its model. The request contains the owner's product selectors and requested columns. The buyer's message, phone number and history stay out of the request. Manual and periodic refreshes use the same route.
+
+Hermes uses its supplier skill to look up the item and returns the bot and matching rows as JSON. Only Hermes accesses Telegram. Control applies the account's pricing and returns public facts to the chatbot. Only the chatbot sends a WhatsApp reply. A lookup does not authorize any purchase or top-up.
+
+This path uses the Hermes CLI's `--source tool`, `--query-file -` and `--format stream-json` support. The profile needs a working supplier skill that can perform the read through Hermes's terminal tool. If the agent cannot complete the lookup, the result is missing or ambiguous, or the supplier is busy, check `source_status`. The affected facts remain unverified. Control has no direct Telegram fallback.
 
 ## Lookup failures
 

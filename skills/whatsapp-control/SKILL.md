@@ -39,6 +39,12 @@ For “Di Toko B, balas grup Pelanggan selama dua jam”, resolve the group on T
 {"action":"set_reply_schedule","accounts":["Toko B"],"chats":["102@g.us"],"schedule_mode":"active","duration_seconds":7200}
 ```
 
+## Live product questions
+
+For a product with a live Telegram source, the WhatsApp chatbot requests a stock check from the main Hermes agent in this profile. Hermes uses its supplier skill, checks the seller, title and variant, and returns fresh facts to the chatbot through Control. Control applies the account's pricing. Only the chatbot replies to the buyer in the original WhatsApp chat. Keep supplier details and cost private. A failed or incomplete check means stock is unverified. Never claim availability or reuse an old quote.
+
+To configure this route, use `save_product` with a named source under `product.sources` containing `kind: telegram`, `bot`, `query`, `match` (seller, title, variant) and `fields` (e.g. `{"stock":"stock","cost":"price"}`). Use `set_sales` to select products and chats. For diagnosis, check `products`, the chat's sales scope and `source_status`. Control never runs Telegram scripts. A stock inquiry grants no permission to buy or top up.
+
 ## Model and troubleshooting
 
 The profile shares one chatbot model across all Control accounts. In `hermes model` → **Configure auxiliary models** → **WhatsApp Control Chatbot**, choose a separate provider and model or **Auto** to follow the main model. This leaves the owner's chat model unchanged.

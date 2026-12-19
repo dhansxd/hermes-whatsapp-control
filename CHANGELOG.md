@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Route Telegram catalog checks through the profile's main Hermes agent and its supplier skill. Return public facts to the WhatsApp chatbot for the buyer's reply. Remove the plugin's direct Telegram script invocation.
 - Manage the same linked accounts from any Hermes session with tool access. Use the original command time for relative schedules. WhatsApp commands keep the owner DM checks and guest replies stay separate.
 
 - Bundle the WhatsApp Control owner guide with the plugin. Hermes discovers the skill on enable and reads the version shipped with each update.

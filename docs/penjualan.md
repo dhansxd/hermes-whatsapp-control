@@ -60,6 +60,7 @@ Contoh pengaturan satu produk bersama melalui tool pemilik.
 }
 ```
 
+- Untuk sumber `telegram`, chatbot meminta agen utama Hermes di profil yang sama mengecek pemasok melalui skill milik Hermes. Contohnya, saat pembeli bertanya “ChatGPT Plus ready?”, Hermes mengecek produk dan varian yang cocok. Control menghitung harga jual dari hasil itu. Chatbot membalas pembeli di chat asal. Jika pencarian gagal, stok tetap belum terverifikasi. Plugin tidak mengakses Telegram secara langsung.
 - Tanpa interval, sumber dibaca saat ada pertanyaan produk yang cocok. Dengan `interval_seconds`, pembacaan berlangsung berkala ketika worker aktif. Tambahkan `live: true` jika juga harus dibaca saat ditanya. `live: false` tanpa interval berarti pembaruan manual. `refresh_products` menyegarkan `product_ids` yang dipilih.
 - Isi `primary_sources` dengan pemetaan seperti `{"stock":"gudang"}` jika dua sumber memasok stok. Lihat `source_status`, `provenance` dan `unverified_fields` saat ada konflik atau kegagalan. Stok nol berbeda dari hasil yang belum diketahui.
 - [Format berkas, Google Sheets, Drive, Telegram dan tool Hermes](catalog-sources.md) menjelaskan cara menentukan sumber. Tool pencarian memakai argumen tetap milik pemilik. Hasil usang atau parsial ditandai belum terverifikasi. Untuk `checked_at` pada tool Hermes, gunakan detik Unix atau ISO dengan zona waktu. `max_age_seconds` menentukan usia yang diizinkan sebelum awal pencarian, dengan nilai awal nol.

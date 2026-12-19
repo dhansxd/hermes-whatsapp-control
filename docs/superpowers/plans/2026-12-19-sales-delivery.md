@@ -15,6 +15,7 @@ Acuan [PRD penjualan](2026-12-19-whatsapp-control-sales-prd.md) §7. Titik awal 
 
 ### Task 3. Sumber dinamis
 
+- [x] Koreksi jalur Telegram setelah `8b05f57`. Versi lama menguji pemanggilan skrip pemasok oleh plugin. Uji pengganti harus melewati agen utama Hermes sebelum chatbot mendapat data publik dan mengirim satu balasan. Cakupan meliputi kegagalan agen, penjual dan varian yang berbeda, serta ketiadaan hasil pencarian. Pembacaan langsung melalui skrip Telegram di plugin tidak diperbolehkan.
 - [x] Hubungkan permintaan produk sesuai sumber yang dipilih ke kemampuan Hermes. Uji sumber Telegram dengan simulasi antrean, kegagalan, pemeriksaan waktu dan hasil per varian. Sambungkan berkas lokal dan cloud dengan pemetaan atribut, penyegaran langsung dan berkala. Buktikan lewat event DM dan uji tidak ada pembelian.
 
 ### Task 4. Pesanan dan pembayaran

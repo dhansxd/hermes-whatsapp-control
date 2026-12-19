@@ -39,6 +39,7 @@ SCHEMA = {
         "Use link_catalog with catalog to share a named catalogue across chosen accounts, unlink_catalog to detach, "
         "catalogs to list links. To share old private items pass product_ids when linking their original account. Other accounts see Catalog/ID. set_pricing with pricing targets product_id, catalog "
         "or the account. Use save_product to merge catalogue fields. Map product.sources by name to kind, fields, match and optional interval_seconds/live. primary_sources maps field to preferred name. refresh_products checks selected product_ids now. Only selected public facts reach buyers via set_sales. "
+        "For kind telegram the chatbot asks the main Hermes agent to check supplier stock through its skill. Only the chatbot replies to the buyer. "
         "set_inbox and set_sales use chat, chats or their scope. Neither grants replies. "
         "For saved ads add product_id to send_text, send_media or post_status and optional audience_name instead of chats. "
         "set_audience saves chats. set_sales with ad_only limits group replies to direct ad quotes. "

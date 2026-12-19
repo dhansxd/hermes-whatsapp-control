@@ -76,7 +76,7 @@ Lihat [panduan perintah DM untuk delapan fitur Control](docs/layanan-pelanggan.m
 
 ### Penjualan
 
-Lihat [contoh perintah toko dan format integrasi](docs/penjualan.md). Pilih katalog privat atau bersama, harga per akun, sumber stok, cara bayar dan aturan pembelian. Pencarian Telegram yang tersedia hanya membaca katalog. Pembelian otomatis menggunakan tool pemasok yang mendukung saldo prabayar dan rekonsiliasi. Uji transaksi memakai simulasi.
+Lihat [contoh perintah toko dan format integrasi](docs/penjualan.md). Pilih katalog privat atau bersama, harga per akun, sumber stok, cara bayar dan aturan pembelian. Untuk produk dengan sumber Telegram, chatbot meminta agen utama Hermes mengecek pemasok melalui skill di profil yang sama. Chatbot menerima fakta produk dan harga jual, lalu membalas pembeli. Hanya Hermes yang mengakses Telegram. Pembelian otomatis menggunakan tool pemasok yang mendukung saldo prabayar dan rekonsiliasi. Uji transaksi memakai simulasi.
 
 ### Persona chatbot
 

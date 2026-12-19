@@ -176,33 +176,36 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         dispatch.assert_called_once_with("get_inventory", {"catalog": "north"})
 
     async def test_telegram_verifies_product_seller_and_variant_with_catalog_only(self):
-        script = self.home / "skills/productivity/bwr-tele-shop/scripts/shop.py"
-        script.parent.mkdir(parents=True)
-        script.write_text("BOT = 'SampleCatalogBot'\n")
         match = {"seller": "Store A", "title": "Example product", "variant": "Mini"}
         options = dict(bot="@SampleCatalogBot", query="Example", match=match, fields={"stock": "stock", "cost": "price"})
-
-        listing = {"coverage": "active_catalogue", "products": [
-            {"seller": "Store B", "title": "Example product", "variants": [{"name": "Mini", "stock": 2, "price": 1}]},
-            {"seller": "Store A", "title": "Example products", "variants": [{"name": "Mini", "stock": 3, "price": 1}]},
-            {"seller": "Store A", "title": "Example product", "variants": [
-                {"name": "Mini Plus", "stock": 4, "price": 1}, {"name": "Mini", "stock": 5, "price": 24000}
-            ]},
+        exact = {**match, "stock": 5, "price": 24000}
+        listing = {"bot": "SampleCatalogBot", "rows": [
+            {**exact, "seller": "Store B", "price": 1},
+            {**exact, "title": "Example products", "price": 1},
+            {**exact, "variant": "Mini Plus", "price": 1}, exact,
         ]}
-        with patch("subprocess.run") as run:
-            run.return_value = subprocess.CompletedProcess([], 0, json.dumps(listing), "")
-            facts = await self.read("telegram", **options)
-            self.assertEqual(facts, {"stock": 5, "cost": 24000})
-            args = run.call_args.args[0]
-            self.assertEqual(args[1:], [str(script), "catalog", "--query", "Example", "--all"])
 
+        def response(data, *, lookup=True, failed=False, exit_code=0):
+            events = [{"type":"tool_result", "name":"terminal", "is_error":failed,
+                       "output":json.dumps({"exit_code":exit_code,"output":"fixture"})}] if lookup else []
+            events.append({"type":"result", "exit_code":0, "text":json.dumps(data)})
+            return subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, events)), "")
+
+        with patch("subprocess.run", return_value=response(listing)) as run:
+            self.assertEqual(await self.read("telegram", **options), {"stock": 5, "cost": 24000})
+            command = run.call_args.args[0]
+            self.assertEqual(Path(command[0]).name, "hermes")
+            self.assertNotIn("shop.py", str(run.call_args))
             with self.assertRaisesRegex(ValueError, "not found"):
                 await self.read("telegram", **{**options, "match": {**match, "variant": "Large"}})
-
-            run.return_value = subprocess.CompletedProcess([], 1, '{"error":"rate limited","retry_after_s":5}', "")
-            with self.assertRaisesRegex(ValueError, "busy"):
-                await self.read("telegram", **options)
-
             with self.assertRaisesRegex(ValueError, "bot"):
                 await self.read("telegram", **{**options, "bot": "OtherCatalogBot"})
-            self.assertEqual(run.call_count, 3)
+            run.return_value = response({"error":"busy"})
+            with self.assertRaisesRegex(ValueError, "busy"):
+                await self.read("telegram", **options)
+            for missing in (response(listing, lookup=False), response(listing, failed=True), response(listing, exit_code=1),
+                            response({**listing, "partial":True}), response({**listing, "stale":True}),
+                            subprocess.CompletedProcess([], 1, "", "private supplier error")):
+                run.return_value = missing
+                with self.assertRaises((RuntimeError, ValueError)):
+                    await self.read("telegram", **options)

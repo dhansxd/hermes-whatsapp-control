@@ -44,7 +44,7 @@ def _local_timestamp(value, zone):
 def _command_time(args):
     sent = args.get("_command_sent_at")
     if type(sent) is not int or sent <= 0:
-        raise ValueError("A relative schedule needs the original WhatsApp message time.")
+        raise ValueError("A relative schedule needs the original command time.")
     return sent
 
 

@@ -1,12 +1,12 @@
 # WhatsApp Control for Hermes Agent
 
-Manage separately paired WhatsApp accounts from Hermes and configure an optional chatbot per account. From the owner DM, select one or more accounts by name to send text or files to contacts or groups, publish text, photo, video, or voice Status, or create and administer groups. Guest replies use the chatbot's own instructions and recent context from the current chat. Guest model calls have no tools or owner memory.
+Manage separately paired WhatsApp accounts from Hermes and configure an optional chatbot per account. From any Hermes session with access to `whatsapp_control`, select one or more accounts by name to send text or files to contacts or groups, publish text, photo, video, or voice Status, or create and administer groups. Guest replies use the chatbot's own instructions and recent context from the current chat. Guest model calls have no tools or owner memory.
 
 This is a development candidate. Review the compatibility and phone test checklist before using it with production accounts. The plugin uses [Baileys](https://github.com/WhiskeySockets/Baileys), an unofficial WhatsApp Web library. WhatsApp may change or restrict this connection. Pair accounts you are authorized to manage and message people who expect to hear from you. [WhatsApp Messaging Guidelines](https://www.whatsapp.com/legal/messaging-guidelines)
 
 ## Project direction
 
-This repository owns WhatsApp Control. Calling is developed and released as a separate plugin. Control manages linked WhatsApp accounts from the verified owner DM. The owner can send or reply on request, manage chats and groups, and publish Status.
+This repository owns WhatsApp Control. Calling is developed and released as a separate plugin. Control manages accounts linked to the active Hermes profile. The owner can send or reply on request, manage chats and groups, and publish Status.
 
 - Control shows each account's display name and stable ID. Each QR creates a separate WhatsApp linked device with its own credentials in the active Hermes profile's Control data directory. Pairing, repair, unlink and purge apply only to Control devices. A phone number already used by the built-in WhatsApp gateway can scan a Control QR just like any other number.
 - The built-in WhatsApp gateway keeps its own session, access settings and reply policy. Control works with that gateway configured or unconfigured. WhatsApp synchronizes account activity between linked devices, so if you explicitly enable automatic replies in both clients for the same chat, both clients may answer.
@@ -30,11 +30,17 @@ The plugin bundles the [WhatsApp Control skill](skills/whatsapp-control/SKILL.md
 
 Scan the setup QR from the account you want to control in **WhatsApp → Settings → Linked Devices → Link a Device**. Run `hermes whatsapp-control pair "Cabang"` for another account. Each pairing terminal identifies the account for its QR. WhatsApp's linked-device limit applies to each account. [WhatsApp Linked Devices](https://faq.whatsapp.com/378279804439436/)
 
-To give natural-language commands from an existing Hermes WhatsApp DM, run `hermes whatsapp-control setup --owner OWNER_NUMBER` using the sender's international number. You can also pass `--owner` during the first setup. The optional `--owner-chat` identifies an exact owner DM. This grants the sender access to the Control tool. The gateway keeps its existing settings and device session. Existing owner and account configurations carry over. Control ignores the former `--command-account` setting. If a contact should stay silent on an account, use that account's reply policy.
+## Where to give commands
+
+Use the current Hermes conversation in the terminal, desktop or mobile app, Telegram, Discord or another channel where Hermes offers `whatsapp_control`. The same profile shares the same linked accounts across clients. The result returns to the requesting conversation. For example, from Telegram ask “Show the WhatsApp accounts in this profile” or “Send ‘Ready’ to Rina on WhatsApp from Toko Utama in two hours.” Switching clients requires no extra QR.
+
+Hermes controls access to the tool on those channels. Anyone granted tool access there can manage the profile's WhatsApp accounts. The bundled `whatsapp-control` skill explains how to select the account and recipient. Incoming customer chats handled by the Control chatbot have no tool access.
+
+For commands arriving through the built-in Hermes WhatsApp gateway, run `hermes whatsapp-control setup --owner OWNER_NUMBER` using the sender's international number. You can also pass `--owner` during the first setup. The optional `--owner-chat` identifies an exact owner DM. This setting applies to WhatsApp commands and the destination of owner alerts. Other Hermes channels need no WhatsApp owner number. The gateway keeps its existing settings and device session. Existing owner and account configurations carry over. Control ignores the former `--command-account` setting. If a contact should stay silent on an account, use that account's reply policy.
 
 Use `hermes whatsapp-control status` to check the worker. A running Hermes gateway can host Control under its own adapter, `whatsapp_control`. For standalone use, run `hermes whatsapp-control serve` in a terminal while the Control worker is stopped. This starts only Control. When you use the native plugin manager, follow Hermes's reload instructions for the installed version.
 
-Send commands from the configured owner DM. For example, “Post a text Status from Toko Utama and share it with these two contacts,” or “Make Toko Utama my default account and turn off its group replies.” Hermes interprets the conversation. Control executes the tool call from the authenticated owner turn and returns the result directly. With one linked account, Control uses and shows it as the default automatically. After linking a second account, you can name the sender in a request or set a default. Ask Hermes to rename an account to update its display name while keeping the linked device, settings and history. A request to send to all contacts uses the contacts synced for the selected accounts and reports the size of that selection in the result. Group changes follow the account's WhatsApp admin permissions. Open a new Hermes conversation if the tool list has not refreshed.
+Other examples include “Post a text Status from Toko Utama and share it with these two contacts,” or “Make Toko Utama my default account and turn off its group replies.” Hermes interprets your request and Control executes the tool call in that turn. With one linked account, Control uses and shows it as the default automatically. After linking a second account, you can name the sender in a request or set a default. Ask Hermes to rename an account to update its display name while keeping the linked device, settings and history. A request to send to all contacts uses the contacts synced for the selected accounts and reports the size of that selection in the result. Group changes follow the account's WhatsApp admin permissions. Open a new Hermes conversation if the tool list has not refreshed.
 
 Voice Status takes a selected local mono Ogg/Opus file and an audience. “All contacts” and group sends use explicit recipients resolved in the selected account. WhatsApp's native saved broadcast lists are outside that workflow. [Baileys Status support](https://github.com/WhiskeySockets/Baileys/blob/v7.0.0-rc14/README.md#broadcast-lists--stories)
 
@@ -54,11 +60,11 @@ While the gateway is running, temporary disconnects are retried using the existi
 
 Ordinary chatbot replies use text even when a saved policy previously selected voice output. An enabled store can also send a payment QR or a purchased file. Owner actions can still send media and publish Voice Status.
 
-Ask Hermes in the owner DM to enable or disable automatic DM replies for one contact. Turning on one contact when DMs are off starts an allowlist for that contact alone. Changes to a contact’s DM replies leave group policy and other linked accounts intact. You can still ask Hermes to reply manually to a contact whose automatic replies are off.
+Ask Hermes to enable or disable automatic DM replies for one contact. Turning on one contact when DMs are off starts an allowlist for that contact alone. Changes to a contact’s DM replies leave group policy and other linked accounts intact. You can still ask Hermes to reply manually to a contact whose automatic replies are off.
 
 You can give one linked account permission to reply to a contact for a limited time. For example, “Di akun shop, balas Rina selama tiga jam” starts a three-hour window when you send the command. “Mulai dua hari lagi, balas Rina selama lima hari” starts 48 hours after you send it and ends 120 hours after that. “Mulai besok” means 24 hours from the command. A start without a duration stays in effect until you change it. If you just say “hari ini saja”, specify how long you want replies to run.
 
-The window uses elapsed time. Control reads the send time from the WhatsApp message that Hermes received. When that time is unavailable, the owner can send the command again. Processing delays, retries, midnight and worker restarts keep the original deadline. Only new DMs sent within the window qualify. After it ends, automatic replies to that contact stay off, including on an account that replies to everyone. You can enable the contact again from the owner DM.
+The window uses elapsed time. Control uses the timestamp Hermes assigned to the original user message. For WhatsApp commands it uses the original WhatsApp send time. When that time is unavailable, the owner can send the command again. Processing delays, retries, midnight and worker restarts keep the original deadline. Only new DMs sent within the window qualify. After it ends, automatic replies to that contact stay off, including on an account that replies to everyone. You can ask Hermes to enable the contact again.
 
 DM and group replies start disabled. Set each account's instructions for a personal auto-reply, community FAQ, or store chatbot. DMs and groups can each be set to `off`, `allowlist`, or `all`. The chatbot excludes configured owner identities. Group replies can require a WhatsApp mention or respond to eligible messages directly.
 
@@ -76,7 +82,7 @@ Lihat [contoh perintah toko dan format integrasi](docs/penjualan.md). Pilih kata
 
 Dalam satu perintah, kamu bisa menetapkan instruksi untuk Rina di Toko Utama dan Budi di Cabang. Hermes memilih kontak dari daftar masing-masing akun. Pilihan per akun juga berlaku untuk izin balas DM, jadwal balasan dan daftar DM atau grup yang boleh dibalas.
 
-Atur gaya balasan lewat DM pemilik di Hermes. Pilih satu atau beberapa kontak, satu atau beberapa grup, atau gabungkan keduanya dalam satu perintah. Pengaturan seluruh DM, seluruh grup, dan seluruh akun juga berlaku untuk chat baru.
+Atur gaya balasan dari sesi Hermes yang sedang kamu gunakan. Pilih satu atau beberapa kontak, satu atau beberapa grup, atau gabungkan keduanya dalam satu perintah. Pengaturan seluruh DM, seluruh grup, dan seluruh akun juga berlaku untuk chat baru.
 
 - “Untuk semua chat, jawab singkat tanpa emoji. Di DM Rina, pakai bahasa Jawa ngoko.”
 - “Kalau di grup Toko dan Gudang, jawab sebagai admin yang profesional.”
@@ -89,7 +95,7 @@ Chatbot membaca profil gaya yang diterapkan, instruksi akun, lalu jenis chat, la
 
 ### Jadwal WhatsApp
 
-Kirim perintah jadwal dari DM pemilik. Zona waktu mengikuti pengaturan Hermes atau jam sistem Mac jika profil memakai waktu lokal. Waktu relatif dihitung dari saat pesan WhatsApp dikirim.
+Kirim perintah jadwal lewat kanal Hermes mana pun yang menyediakan `whatsapp_control`. Zona waktu mengikuti pengaturan Hermes atau jam sistem Mac jika profil memakai waktu lokal. Waktu relatif dihitung dari waktu perintah asli di Hermes. Untuk perintah lewat WhatsApp, acuannya waktu kirim pesan WhatsApp.
 
 - “Aktifkan chatbot di grup Proyek selama dua jam.” Balasan berhenti saat interval berakhir. Kamu bisa memilih satu atau beberapa grup/kontak, seluruh grup, seluruh DM, atau keduanya.
 - “Jeda balasan DM Rina hari ini pukul 19.30 sampai 21.00.” Di akhir jeda, pesan baru mengikuti pengaturan biasa. Jadwal mingguan seperti “Senin sampai Jumat pukul 08.00–17.00” juga bisa dipakai.
@@ -148,7 +154,7 @@ Pairing creates WhatsApp credentials and Signal keys. Session state, account set
 
 When a store is configured, the profile also contains product and supplier settings, order snapshots, payment references and fulfillment results. A proof image can go to the chatbot vision provider, or the selected document reader can receive the attachment. Keep the profile and backups private. Unlink removes the account’s order data. The shared catalogue and non-reversible transaction reference digests remain.
 
-For relative permissions, Control records the owner chat ID, message ID and send time in its profile data. Pending entries survive a gateway restart. When Hermes processes another observed owner message in that chat, Control drops the timing entry for the previously processed message. The timing records contain no message text.
+For commands received over WhatsApp, Control records the owner chat ID, message ID and send time in its profile data. Pending entries survive a gateway restart. When Hermes processes another observed owner message in that chat, Control drops the timing entry for the previously processed message. The timing records contain no message text.
 
 Owner messages follow the normal Hermes conversation and model settings. When chatbot replies are enabled, Hermes sends the chatbot instructions and eligible conversation input to the provider selected for the chatbot task. Image input can include the original attachment. Configured transcription services may receive the incoming recordings. Use synthetic data when reporting failures.
 
@@ -161,7 +167,7 @@ Owner messages follow the normal Hermes conversation and model settings. When ch
 
 ## Hermes compatibility checks
 
-The owner tool binds the incoming request and execution using the documented `turn_id` from `pre_llm_call` and `tool_execution`. Session identity comes through `get_session_env`. Read and write actions also require the current user row in the `pre_llm_call` history to have a `platform_message_id` and no synthetic `display_kind`. This uses the current event when Hermes retains the opening message's routing context for a queued turn. Hermes exposes both documented transcript fields in that hook on the versions tested below. Owner actions stop before contacting the worker if the evidence is absent. [Event hooks](https://hermes-agent.nousresearch.com/docs/user-guide/features/hooks#plugin-hooks) · [Transcript metadata](https://hermes-agent.nousresearch.com/docs/developer-guide/session-storage#messages-table) · [Middleware](https://hermes-agent.nousresearch.com/docs/developer-guide/middleware)
+The owner tool binds the incoming request and execution using the documented `turn_id` from `pre_llm_call` and `tool_execution`. Session identity comes through `get_session_env`. The tool uses the current user row in the `pre_llm_call` history and excludes synthetic rows with a `display_kind`. Native clients and other channels use the Hermes session ID and any channel, chat, thread and actor context supplied by Hermes. WhatsApp commands also require the verified owner DM and `platform_message_id`. This uses the current event when Hermes retains the opening message's routing context for a queued turn. Hermes exposes both documented transcript fields in that hook on the versions tested below. Owner actions stop before contacting the worker if the evidence is absent. [Event hooks](https://hermes-agent.nousresearch.com/docs/user-guide/features/hooks#plugin-hooks) · [Transcript metadata](https://hermes-agent.nousresearch.com/docs/developer-guide/session-storage#messages-table) · [Middleware](https://hermes-agent.nousresearch.com/docs/developer-guide/middleware)
 
 Model calls use the plugin LLM API. CI checks runtime imports against a pinned copy of the upstream public API manifest. [Public plugin API](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/public-api)
 

@@ -733,7 +733,7 @@ class Service:
                 delay = args.get("start_after_seconds", 0)
                 duration = args.get("duration_seconds")
                 if not enabled or type(sent) is not int or sent <= 0:
-                    raise ValueError("A timed reply permission requires its original WhatsApp message time.")
+                    raise ValueError("A timed reply permission requires its original command time.")
                 if type(delay) is not int or delay < 0:
                     raise ValueError("The start delay must be a nonnegative whole number of seconds.")
                 if "duration_seconds" in args and (type(duration) is not int or duration <= 0):

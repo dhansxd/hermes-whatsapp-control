@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Manage the same linked accounts from any Hermes session with tool access. Use the original command time for relative schedules. WhatsApp commands keep the owner DM checks and guest replies stay separate.
+
 - Bundle the WhatsApp Control owner guide with the plugin. Hermes discovers the skill on enable and reads the version shipped with each update.
 - Name and rename linked accounts, run independent QR requests and sends, and scope different chat targets to each account.
 - Share selected catalogues, calculate account-specific prices and refresh product facts from files, Google, Telegram catalogues or selected Hermes tools.
@@ -23,7 +25,7 @@
 - Schedule chatbot availability and temporary pauses for selected WhatsApp contacts, selected groups, all chats of a type, or both. Set relative, one-time local, or weekly intervals.
 - Queue one-time messages, media, forwards, Status posts, and supported group changes. Keep the selected accounts and recipients, staged inputs, and existing operation receipts across gateway restarts.
 
-- Support delayed and time-limited automatic DM replies for a selected contact on a linked account. A day is 24 hours from the owner's WhatsApp message. The chatbot keeps the last 20 messages per account and chat when no history limit is set.
+- Support delayed and time-limited automatic DM replies for a selected contact on a linked account. A day is 24 hours from the owner's command. The chatbot keeps the last 20 messages per account and chat when no history limit is set.
 
 - Pair and reconnect QR-linked Control accounts independently of the stock WhatsApp gateway. Owner DM authorization is optional during setup. The former `--command-account` setting no longer affects which contacts receive Control replies.
 - Require an actual inbound owner message for tool reads and writes, including when an internal queued turn inherits the opening DM's routing context.

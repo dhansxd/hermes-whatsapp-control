@@ -1,7 +1,8 @@
-"""Track authenticated owner turns and their original WhatsApp send times."""
+"""Track current Hermes turns and their original command times."""
 
 from collections import OrderedDict
 from contextlib import closing
+from math import isfinite
 from pathlib import Path
 import sqlite3
 from threading import Lock
@@ -53,13 +54,18 @@ class OwnerTurns:
             pass
         return None
 
-    def record(self, route, task, turn_id, *, authenticated, message_id=None):
+    def record(self, route, task, turn_id, *, authenticated, message_id=None, sent_at=None):
         if not (route and task and turn_id):
             return
         key = (route, task, turn_id)
         with self._lock:
             if key not in self._turns:
-                sent_at = self._stage_time(route, message_id) if authenticated and message_id else None
+                if authenticated and message_id:
+                    sent_at = self._stage_time(route, message_id)
+                elif type(sent_at) in (float, int) and isfinite(sent_at) and sent_at > 0:
+                    sent_at = int(sent_at)
+                else:
+                    sent_at = None
                 self._turns[key] = (authenticated, sent_at)
             while len(self._turns) > 32:
                 self._turns.popitem(last=False)

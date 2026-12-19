@@ -1,11 +1,13 @@
 ---
 name: whatsapp-control
-description: Use when linking or managing WhatsApp Control accounts, chats, groups, Status, chatbot replies, schedules, catalogs or orders.
+description: Use from any Hermes session to link or manage WhatsApp Control accounts, chats, groups, Status, chatbot replies, schedules, catalogs or orders.
 ---
 
 # WhatsApp Control
 
-Use `whatsapp_control` in the authenticated owner's WhatsApp DM. Answer in the owner's language. Resolve references from the conversation and the tool's lookups. Execute a clear request in the same turn without another confirmation. Fix argument errors directly. Ask only for missing details that still affect the action.
+Use `whatsapp_control` directly in the current Hermes session, including Telegram, Discord, CLI, desktop, mobile and other channels that offer the tool. Return the result here. Use the linked WhatsApp accounts in this profile, regardless of where the request came from. Switching clients needs no new QR or WhatsApp DM. A request arriving via WhatsApp itself uses the configured owner DM. Scheduled owner alerts still go to that WhatsApp DM.
+
+Answer in the owner's language. Resolve references from the conversation and the tool's lookups. Execute a clear request in the same turn without another confirmation. Fix argument errors directly. Ask only for missing details that still affect the action.
 
 ## Accounts and pairing
 
@@ -23,9 +25,11 @@ Use `whatsapp_control` in the authenticated owner's WhatsApp DM. Answer in the o
 | Automatic replies | Use `set_dm_reply` with `chat` and `enabled` for one contact. Inspect `policy` before replacing a list. Preserve unrelated chats and accounts. |
 | Persona and style | Use `set_persona` with `instructions` and `chat`, `chats` or `persona_scope` (`dm`, `group`, `all`). Use `account_chats` instead of shared selectors when each account has different targets. Inspect with `get_persona`. Persona changes leave reply permissions intact. |
 | Human takeover | Use `set_handoff` for a human request or a manual DM reply. Use `pauses`, `pause` and `resume` for current pauses. |
-| Reply hours | Use `local_time` and `set_reply_schedule` with `schedule_mode` of `active` or `pause`. Use `chats` or `schedule_scope`. Relative time starts at the owner's message. For weekly windows use `weekdays`, `start_time` and `end_time`. |
+| Reply hours | Use `local_time` and `set_reply_schedule` with `schedule_mode` of `active` or `pause`. Use `chats` or `schedule_scope`. For weekly windows use `weekdays`, `start_time` and `end_time`. |
 | Scheduled posts and messages | Pass `run_at_local` or `run_after_seconds` on the send action. Check `scheduled_operations` or `cancel_scheduled` by operation ID. |
 | Catalogs and sales | Use `save_product`, `link_catalog` for sharing, `set_pricing` and `refresh_products`. Select public product facts with `set_sales`. Reply permissions are separate. Check `orders` for payment and delivery. A buyer's screenshot alone does not establish payment. |
+
+For all relative schedules, pass the requested delay in seconds. Control counts from the original command time recorded by Hermes, using the original WhatsApp send time for WhatsApp commands.
 
 For different targets, map each account name or ID to its own list of contacts or group IDs. For example, `"account_chats":{"Toko A":["15550100101"],"Toko B":["15550100102"]}` applies the same instruction separately to one DM per account.
 

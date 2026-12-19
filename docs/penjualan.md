@@ -1,10 +1,10 @@
 # Penjualan lewat WhatsApp Control
 
-Pemilik mengatur toko dari DM Hermes. Pembeli tetap berbicara dengan chatbot akun yang mereka hubungi. Pemasangan katalog tidak mengaktifkan balasan. Pembelian otomatis baru berjalan untuk pesanan yang dibuat dengan aturan pembelian aktif, setelah transaksi penerima terverifikasi dan ketika akun mengizinkan pemrosesan.
+Pemilik mengatur toko dari sesi Hermes yang menyediakan `whatsapp_control`. Pembeli tetap berbicara dengan chatbot akun yang mereka hubungi. Pemasangan katalog tidak mengaktifkan balasan. Pembelian otomatis baru berjalan untuk pesanan yang dibuat dengan aturan pembelian aktif, setelah transaksi penerima terverifikasi dan ketika akun mengizinkan pemrosesan.
 
 **Status pengujian.** Alur pemesanan, pembayaran, debit dan pengiriman sudah diuji dengan simulasi. Tidak ada akun pembayaran atau pemasok nyata bawaan. Pembaca Telegram yang diperiksa mendukung pencarian katalog. Pembelian memerlukan kemampuan terpisah untuk memeriksa saldo, membeli dan mencari transaksi lewat ID pesanan. Lihat [bukti pengujian](superpowers/plans/2026-12-19-sales-delivery.md).
 
-## Contoh instruksi di DM pemilik
+## Contoh instruksi di Hermes
 
 > Ganti nama akun Cabang menjadi Toko Surabaya. Aktifkan chatbot hanya di semua DM akun ini. Matikan grup. Untuk Rina gunakan bahasa Jawa.
 

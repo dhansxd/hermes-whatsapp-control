@@ -1,6 +1,6 @@
 # Mengelola chatbot dan pelanggan lewat DM Hermes
 
-Pakai DM pemilik Hermes yang sudah terhubung. Sebut akun bila ada beberapa akun tanpa pilihan bawaan. Semua contoh di sini memakai data rekaan. Pemasangan versi ini mempertahankan izin, persona, model, jadwal, dan tautan yang ada. Fitur tambahan aktif saat pemilik memilihnya.
+Gunakan sesi Hermes mana pun yang menyediakan `whatsapp_control` di profil yang sama. Sebut akun bila ada beberapa akun tanpa pilihan bawaan. Semua contoh di sini memakai data rekaan. Pemasangan versi ini mempertahankan izin, persona, model, jadwal, dan tautan yang ada. Fitur tambahan aktif saat pemilik memilihnya.
 
 ## Cara memberi perintah
 
@@ -14,7 +14,7 @@ Pakai DM pemilik Hermes yang sudah terhubung. Sebut akun bila ada beberapa akun 
 | “Catat Rina nego Vario hitam. Kami sepakat DP dua juta. Catatan pribadiku, cek berkas.” | `update_customer` dengan `product_id`, `agreement`, `labels` dan `note`. |
 | “Kirim foto Vario hitam ke grup jual beli Jember besok jam sembilan.” | `send_media` dengan `product_id`, `type=image`, `audience_name` dan `run_at_local`. |
 | “Di grup ini layani hanya kutipan langsung iklanku.” | `set_sales` dengan `ad_only=true`. Izin, jam aktif dan ketentuan mention tetap berlaku. |
-| “Buatkan draf untuk Rina, aku sendiri yang kirim.” | `draft_context` memberi bahan ke Hermes. Draf muncul di DM pemilik. |
+| “Buatkan draf untuk Rina, aku sendiri yang kirim.” | `draft_context` memberi bahan ke Hermes. Draf muncul di sesi Hermes tempat kamu meminta draf. |
 | “Besok jam empat sore hubungi Rina kalau dia belum membalas.” | `send_text` dengan `if_unanswered=true` dan waktu kirim. |
 | “Ingatkan aku satu jam sebelum janji pukul sembilan. Tiap malam kirim rekap jam delapan.” | `remind_owner` memakai waktu pengingat. `set_report` memakai `report_time=20:00`. |
 

@@ -28,13 +28,14 @@ READ_ACTIONS |= CUSTOMER_READ | {"report"}
 SCHEMA = {
     "name": "whatsapp_control",
     "description": (
-        "Run explicit WhatsApp owner commands without asking again. "
+        "Control linked WhatsApp accounts from the current Hermes session on any platform. "
+        "Run explicit owner commands without asking again. "
         "Use set_inbox to retain selected customer messages within history_limit, inbox for waiting times and topic hints, "
         "search_inbox for source messages and transcripts (omit query to interpret by meaning). "
         "Use set_store with store to merge checkout settings, clear_store to stop and store to inspect. "
         "Use orders with optional order_id, chat and order_state. record_payment takes order_id and receipt from the owner or merchant only. "
         "process_order checks the payment or resumes a specific fulfillment. "
-        "Use update_customer for state, notes, labels and product agreements. With draft_context write the draft only in this owner DM. "
+        "Use update_customer for state, notes, labels and product agreements. With draft_context show the draft only in the requesting Hermes session. "
         "Use link_catalog with catalog to share a named catalogue across chosen accounts, unlink_catalog to detach, "
         "catalogs to list links. To share old private items pass product_ids when linking their original account. Other accounts see Catalog/ID. set_pricing with pricing targets product_id, catalog "
         "or the account. Use save_product to merge catalogue fields. Map product.sources by name to kind, fields, match and optional interval_seconds/live. primary_sources maps field to preferred name. refresh_products checks selected product_ids now. Only selected public facts reach buyers via set_sales. "
@@ -82,7 +83,7 @@ SCHEMA = {
         "one-time clock dates, or weekdays with start_time and end_time for weekly hours. "
         "Use clear_reply_schedule on the same scope to remove a schedule. "
         "To schedule a WhatsApp send, forward, Status, or group change, use that action with either "
-        "run_at_local for a local date/time or run_after_seconds for a delay from the owner's WhatsApp message. "
+        "run_at_local for a local date/time or run_after_seconds for a delay from the owner's original command. "
         "For sends to all groups use destination_scope groups. For synced contacts and groups use all_chats. "
         "A queued result means it will run at the scheduled time. Use scheduled_operations to list the queue "
         "and cancel_scheduled with an operation_id to cancel a queued action. "
@@ -168,7 +169,7 @@ SCHEMA = {
             "timezone": {"type": "string", "description": "IANA time zone if the owner specifies one. Otherwise use the Hermes or Mac time zone."},
             "run_at_local": {"type": "string", "description": "One-time local date/time for an outbound action, e.g. 2026-12-05T08:30."},
             "run_after_seconds": {"type": "integer", "minimum": 0,
-                                  "description": "Delay the outbound action by these seconds from the owner's original WhatsApp message."},
+                                  "description": "Delay the outbound action by these seconds from the owner's original command."},
             "text": {"type": "string"},
             "type": {"type": "string", "enum": ["text", "image", "video", "audio", "voice", "document"],
                      "description": "For Status, use text, image, video, or voice. Voice uses a mono Ogg/Opus file."},
@@ -212,6 +213,7 @@ def session_value(session_env, name):
 
 
 def owner_turn(setup_file, session_env, expected_profile):
+    """Verify a command received by the built-in WhatsApp gateway."""
     def value(name):
         return session_value(session_env, name)
 
@@ -297,7 +299,7 @@ def register(ctx):
 
     ctx.register_skill(
         "whatsapp-control", Path(entry).parent / "skills" / "whatsapp-control" / "SKILL.md",
-        description="Use when linking or managing WhatsApp Control accounts, chats, groups, Status, chatbot replies, schedules, catalogs or orders.",
+        description="Use from any Hermes session to link or manage WhatsApp Control accounts, chats, groups, Status, chatbot replies, schedules, catalogs or orders.",
     )
     ctx.register_auxiliary_task(
         CHATBOT_LLM_TASK,
@@ -320,11 +322,21 @@ def register(ctx):
     owner_turns = OwnerTurns()
     tool_turn = ContextVar("whatsapp_control_tool_turn", default="")
 
-    def origin():
+    def origin(session_id):
         root = runtime_path(get_hermes_home())
-        if owner_turn(root / "setup.json", get_session_env, ctx.profile_name):
-            return root, session_value(get_session_env, "CHAT_ID")
-        return root, ""
+        platform = get_session_env("HERMES_SESSION_PLATFORM") or get_session_env("HERMES_SESSION_SOURCE")
+        if platform == "whatsapp_control" or get_session_env("HERMES_CRON_SESSION") == "1":
+            return root, None
+        if platform == "whatsapp":
+            if owner_turn(root / "setup.json", get_session_env, ctx.profile_name):
+                return root, session_value(get_session_env, "CHAT_ID")
+            return root, None
+        # Hermes admits users and selects tools for each session. Native clients
+        # (including the CLI) need neither a messaging actor nor a WhatsApp DM.
+        if not session_id or session_value(get_session_env, "PROFILE") not in {"", ctx.profile_name}:
+            return root, None
+        return root, (platform, session_id, session_value(get_session_env, "CHAT_ID"),
+                      session_value(get_session_env, "THREAD_ID"), session_value(get_session_env, "ACTOR_ID"))
 
     def observe_whatsapp_time(event=None, **_):
         source = getattr(event, "source", None)
@@ -346,20 +358,28 @@ def register(ctx):
         ):
             owner_turns.observe((str(root), chat), message_id, raw.get("timestamp"))
 
-    def record_owner_turn(conversation_history=None, task_id=None, turn_id=None, parent_session_id=None, **_):
+    def record_owner_turn(conversation_history=None, task_id=None, turn_id=None, parent_session_id=None,
+                          session_id=None, platform=None, **_):
         if parent_session_id:
             return
-        root, chat = origin()
-        if not chat or not isinstance(turn_id, str):
+        root, route = origin(session_id)
+        if not route or not isinstance(turn_id, str):
             return
         # The staged user row identifies this inbound event even when Hermes
         # retains the opening DM's routing context for a queued follow-up.
         row = conversation_history[-1] if isinstance(conversation_history, list) and conversation_history else None
-        message_id = row.get("platform_message_id") if isinstance(row, dict) else None
-        authenticated = (isinstance(message_id, str) and bool(message_id.strip())
-                         and row.get("role") == "user" and isinstance(row.get("content"), (str, list))
+        authenticated = (isinstance(row, dict) and row.get("role") == "user" and isinstance(row.get("content"), (str, list))
                          and row.get("display_kind") is None)
-        owner_turns.record((str(root), chat), task_id, turn_id, authenticated=authenticated, message_id=message_id)
+        message_id = sent_at = None
+        if get_session_env("HERMES_SESSION_PLATFORM") == "whatsapp":
+            message_id = row.get("platform_message_id") if authenticated else None
+            authenticated = isinstance(message_id, str) and bool(message_id.strip())
+        elif platform in {"whatsapp", "whatsapp_control"}:
+            return
+        elif authenticated:
+            sent_at = row.get("timestamp")
+        owner_turns.record((str(root), route), task_id, turn_id, authenticated=authenticated,
+                           message_id=message_id, sent_at=sent_at)
 
     def bind_tool_turn(tool_name, args, next_call, turn_id=None, **_):
         if tool_name != "whatsapp_control":
@@ -370,18 +390,20 @@ def register(ctx):
         finally:
             tool_turn.reset(token)
 
-    async def handle(args, task_id=None, turn_origin=None, **_):
+    async def handle(args, task_id=None, turn_origin=None, session_id=None, **_):
         try:
-            root, chat = origin()
-            if not chat or turn_origin:
-                return json.dumps({"error": "This operation requires a verified WhatsApp owner DM with Hermes actor context."})
+            root, route = origin(session_id)
+            if not route or turn_origin:
+                if get_session_env("HERMES_SESSION_PLATFORM") == "whatsapp":
+                    raise ValueError("This operation requires a verified WhatsApp owner DM with Hermes actor context.")
+                raise ValueError("This tool requires the current Hermes user session.")
             if not active_install(entry, ctx.plugin_id):
                 return json.dumps({"error": "WhatsApp Control is disabled."})
             action = args.get("action")
             if action not in OWNER_ACTIONS:
                 return json.dumps({"error": "Unknown WhatsApp operation."})
             host_turn = tool_turn.get()
-            turn_key = ((str(root), chat), task_id, host_turn)
+            turn_key = ((str(root), route), task_id, host_turn)
             if not owner_turns.is_current(*turn_key):
                 raise ValueError("This tool requires the current authenticated owner turn.")
             args = {key: val for key, val in args.items() if key != "_command_sent_at"}
@@ -389,7 +411,7 @@ def register(ctx):
             if relative_reply or "run_after_seconds" in args:
                 sent_at = owner_turns.sent_at(*turn_key)
                 if sent_at is None:
-                    raise ValueError("The original WhatsApp message time is unavailable. Please send the timed request again.")
+                    raise ValueError("The original command time is unavailable. Please send the timed request again.")
                 args["_command_sent_at"] = sent_at
             elif action == "set_reply_schedule" and "ends_at_local" in args and "starts_at_local" not in args:
                 args["_command_sent_at"] = owner_turns.sent_at(*turn_key)
@@ -419,7 +441,7 @@ def register(ctx):
                         raise ValueError("All accounts from this operation were unlinked.")
                 else:
                     prepared = await worker("prepare", args)
-                if (origin() != (root, chat) or not owner_turns.is_current(*turn_key)
+                if (origin(session_id) != (root, route) or not owner_turns.is_current(*turn_key)
                         or not active_install(entry, ctx.plugin_id)):
                     raise ValueError("The owner turn or plugin activation changed before execution.")
                 result = await worker("execute", {"operation_id": prepared["operation_id"], "retry": retry})

@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from weakref import WeakValueDictionary
 
 from .catalog_sources import read_source, via_agent
-from .products import _public, selling_price
+from .products import PUBLIC, _public, selling_price
 
 
 def requested_fields(body, item):
@@ -28,9 +28,11 @@ def requested_fields(body, item):
         return None
     if "stock" in needed:
         needed.add("availability")
-        if item.get("applied_pricing"):
-            needed.add("price")
-    if "price" in needed and "fixed" not in item.get("applied_pricing", {}):
+
+    pricing = item.get("applied_pricing", {})
+    if "fixed" in pricing:
+        needed.discard("price")
+    elif "price" in needed and pricing:
         needed.update(("cost", "fee"))
     return needed
 
@@ -78,7 +80,9 @@ class LiveCatalog:
         values, status = await self.lookup(spec)
         if status != "ok":
             return {"lookup_status": status, "products": []}
-        item = {"name": name, **values, **rule.get("public", {})}
+        public = rule.get("public", {})
+        item = {"name": name, **values, **{k:v for k,v in public.items() if k in PUBLIC},
+                "public": {k:v for k,v in public.items() if k not in PUBLIC}}
         if rule.get("pricing"):
             item["price"] = selling_price(item, rule["pricing"])
         # An unlisted offer lives only on the original inbound event and its order.
@@ -107,6 +111,12 @@ class LiveCatalog:
             interval = spec.get("interval_seconds",0)
             last = item.get("source_status", {}).get(name, {})
             fields = {}
+            wanted = needed
+            # A stock row can include the cost for the same quote without opening a second source.
+            if (needed and "stock" in needed and "stock" in spec["fields"]
+                    and item.get("applied_pricing") and "fixed" not in item["applied_pricing"]
+                    and item.get("primary_sources", {}).get("stock", name) == name):
+                wanted = needed | {"cost", "fee"}
             for field, column in spec["fields"].items():
                 checked = last.get("checked", {}).get(field, 0) if "checked" in last else last.get("at", 0)
                 due = interval and now >= checked + interval
@@ -114,7 +124,7 @@ class LiveCatalog:
                     continue
                 if mode == "live" and not spec.get("live", not interval) and not due:
                     continue
-                if needed is not None and field not in needed:
+                if wanted is not None and field not in wanted:
                     continue
                 preferred = item.get("primary_sources", {}).get(field)
                 if preferred and preferred not in owners[field] or not preferred and len(owners[field]) > 1:

@@ -398,7 +398,9 @@ class Products:
             if (not words and not retain_empty) or (words and words <= {"kak","bang","ya","dong"}) or words - _FOLLOWUP - {w for w in words if w.isdecimal()}:
                 return {}
             previous, _ = self.interest(account, chat, sender)
-            return {previous:items[previous]} if previous in items else items
+            if previous in items:
+                return {previous:items[previous]}
+            return {} if rule.get("lookup") else items
         return {name:items[name] for name in items if scores[name] == best}
 
     def context(self, account, chat, sender, rule, body, quoted=None, *, retain=True):

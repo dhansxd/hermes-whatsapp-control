@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
 
-from catalog_sources import read_source
+from test_contact_access import PLUGIN  # load the plugin as a package, as Hermes does
+from wa_contact_access_test.catalog_sources import read_source
 
 
 class SourceTests(unittest.IsolatedAsyncioTestCase):

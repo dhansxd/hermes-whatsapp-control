@@ -267,3 +267,22 @@ class CheckoutTest(CheckoutFixture):
         self.assertTrue(self.model.called)
         self.assertFalse(self.tasks)
         self.assertEqual(await self.call("orders"),[])
+
+    async def test_lookup_follow_up_orders_the_product_discussed_in_this_chat(self):
+        await self.shop()
+        await self.call("set_sales",sales_scope="all",product_ids=["*"],
+                        lookup={"fields":{"price":"price"},"public":{"retur":"7 hari"}})
+        self.service.customers.sources.reader=AsyncMock(side_effect=[{"price":9000},{"price":10000}])
+        def answer(**kwargs):
+            request=json.loads(kwargs["input"][0]["text"])
+            if "sales" not in request:
+                return response("lookup","",product="Buku")
+            if request["current_message"] == "Buku ready?":
+                return response("reply","Ready.")
+            return response(quantity=1)
+        self.model.side_effect=answer
+        await self.receive("ask","Buku ready?")
+        await self.receive("buy","Beli 1")
+        self.assertEqual(self.tasks[-1][1]["product"]["name"],"Buku")
+        self.assertEqual((await self.call("orders"))[0]["total"],10000)
+        self.assertIn("7 hari",str(self.model.await_args))

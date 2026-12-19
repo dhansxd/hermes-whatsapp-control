@@ -44,15 +44,25 @@ def _enabled(value):
 
 
 def _platform(home):
-    # The read-only counterpart to load_gateway_config, which updates the process environment.
+    # Outside a live adapter, read the profile without loading or mutating the gateway.
+    legacy = read_json(home / "gateway.json").get("platforms", {}).get("whatsapp") or {}
+    settings = {**legacy, **(legacy.get("extra") or {})}
+    path = home / "config.yaml"
+    if not path.is_file():
+        return settings
     try:
-        from gateway.config_loader import platform_blocks
-    except ImportError:
-        platforms = read_json(home / "gateway.json").get("platforms", {})
-    else:
-        platforms = platform_blocks(home, also=frozenset({"whatsapp"}))
-    block = platforms.get("whatsapp") or {}
-    return {**block, **(block.get("extra") or {})}
+        from hermes_yaml import safe_load
+        cfg = safe_load(path.read_text(encoding="utf-8-sig")) or {}
+    except (OSError, ImportError, ValueError):
+        return settings
+    gateway = cfg.get("gateway") or {}
+    for block in ((gateway.get("platforms") or {}).get("whatsapp"),
+                  (cfg.get("platforms") or {}).get("whatsapp"),
+                  gateway.get("whatsapp"), cfg.get("whatsapp")):
+        if isinstance(block, dict):
+            settings.update(block)
+            settings.update(block.get("extra") or {})
+    return settings
 
 
 def _mapped(session, jid):

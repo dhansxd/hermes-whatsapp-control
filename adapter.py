@@ -31,6 +31,8 @@ class ControlAdapter(BasePlatformAdapter):
             native = adapters.get(Platform("whatsapp"))
             if native is not None:
                 return native.config
+            config = getattr(self.gateway_runner, "config", None)
+            return getattr(config, "platforms", {}).get(Platform("whatsapp"))
 
     async def connect(self, *, is_reconnect=False):
         if self.worker is None or self.worker.done():

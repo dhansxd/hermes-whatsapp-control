@@ -192,3 +192,16 @@ class DynamicFactsTest(ControlFixture):
         with patch("subprocess.run",return_value=stream({"rows":[{"qty":8}]},{"output":"qty 8"},"terminal")):
             with self.assertRaises(ValueError):
                 await read_source(spec,home=self.root,dispatch=None)
+
+    async def test_read_only_necessary_source_for_stock_or_fixed_price(self):
+        await self.shop(pricing={"add":20000},sources={
+            "s":{"kind":"file","path":"stock","fields":{"stock":"qty"}},
+            "p":{"kind":"file","path":"cost","fields":{"cost":"cost"}}})
+        reader=self.service.customers.sources.reader=AsyncMock(return_value={"stock":4,"cost":10000})
+        await self.receive("s","Kemeja ready?")
+        self.assertEqual([args.args[0]["path"] for args in reader.await_args_list],["stock"])
+        reader.reset_mock()
+        await self.call("set_pricing",product_id="A",pricing={"fixed":22000})
+        await self.receive("p","Harga Kemeja?")
+        reader.assert_not_called()
+        self.assertEqual(self.products()[0]["price"],22000)

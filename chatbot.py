@@ -1000,7 +1000,8 @@ class Chatbot:
                           "properties":{**props, "product":{"type":"string"},
                                         "action":{"type":"string", "enum":[*props["action"]["enum"],"lookup"]}}}
                 instructions += (" For a product question or order missing from the available facts, use action lookup "
-                                 "with only the product name from the message in product. Leave product empty for "
+                                 "with only the product name in product. For a follow-up use the name from the "
+                                 "buyer's prior question in this chat. Leave product empty for "
                                  "ordinary replies and handoff. Never request lookup for a greeting.")
             if context or discovered is not None:
                 instructions += (" Use current product facts over old messages. Zero stock or sold means unavailable. Unverified means the check did not confirm availability, never assume available or sold. Clarify ambiguous products. "
@@ -1063,7 +1064,8 @@ class Chatbot:
             name = str(answer.get("product") or "").strip()
             if answer.get("action") == "lookup":
                 facts = {"lookup_status":"unverified", "products":[]}
-                if name and name.casefold() in body.casefold():
+                mentions = [body, *(turn["text"] for turn in history if turn["role"] == "user")]
+                if name and any(name.casefold() in text.casefold() for text in mentions):
                     facts = await self.customers.sources.discover(lookup, name, event, sales_rule)
                 if len(contents) != len(batch.events) or not self._can_answer(batch, chat, aliases):
                     return

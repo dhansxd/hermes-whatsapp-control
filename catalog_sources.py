@@ -19,10 +19,7 @@ import xml.etree.ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
 
-if __package__:
-    from . import dyra
-else:
-    import dyra
+from . import dyra
 
 
 class SourceNotFound(ValueError):

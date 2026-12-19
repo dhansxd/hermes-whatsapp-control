@@ -19,12 +19,14 @@ The [implementation plan](docs/superpowers/plans/2026-12-03-whatsapp-control.md)
 
 Use Hermes Agent 0.23.1 or later for natural-language owner commands from a WhatsApp DM. Hermes 0.22.7 or later can run the local CLI, service, and guest chatbot. Use a Hermes profile with `plugins.isolation: in_process`, Node.js 22.13 or later with npm, and one available Linked Devices slot on each account you plan to pair. [Hermes 0.23.1 sender context](https://github.com/NousResearch/hermes-agent/blob/v0.23.1/gateway/session_context.py)
 
-The sales candidate lives on `work/whatsapp-control`. Check the [release evidence](docs/superpowers/plans/2026-12-19-sales-delivery.md) for the tested revision. The GitHub commands below apply once that revision has been published. Replace `FULL_COMMIT_SHA` with its published SHA. Install a reviewed GitHub commit and accept the Node dependency prompt from Hermes. Use your existing Hermes profile and choose a display name for the account, such as “Toko Utama”. [Installing plugins in Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins)
+Install from GitHub in your existing Hermes profile and accept the Node dependency prompt. To pin a reviewed commit, add `--ref FULL_COMMIT_SHA` to the install command. See [installing plugins in Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins#managing-plugins) and the [sales test results](docs/superpowers/plans/2026-12-19-sales-delivery.md).
 
 ```sh
-hermes plugins install dhansxd/hermes-whatsapp-control --ref FULL_COMMIT_SHA --enable
+hermes plugins install dhansxd/hermes-whatsapp-control --enable
 hermes whatsapp-control setup --account "Toko Utama"
 ```
+
+The plugin bundles the [WhatsApp Control skill](skills/whatsapp-control/SKILL.md). Hermes lists it as `hermes-whatsapp-control:whatsapp-control` when the plugin is enabled. Installing or updating the plugin brings the matching guide. Disabling or removing the plugin also removes the guide from discovery. No separate skill installation or copy in your profile is needed.
 
 Scan the setup QR from the account you want to control in **WhatsApp → Settings → Linked Devices → Link a Device**. Run `hermes whatsapp-control pair "Cabang"` for another account. Each pairing terminal identifies the account for its QR. WhatsApp's linked-device limit applies to each account. [WhatsApp Linked Devices](https://faq.whatsapp.com/378279804439436/)
 

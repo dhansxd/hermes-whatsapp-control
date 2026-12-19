@@ -885,6 +885,7 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
             register_middleware=lambda name, handler: registered.update(middleware=handler),
             register_cli_command=lambda *args: None,
             register_platform=lambda **kwargs: None,
+            register_skill=lambda *args, **kwargs: None,
             register_auxiliary_task=lambda *args, **kwargs: None,
         )
         session = {"PLATFORM": "whatsapp", "CHAT_TYPE": "dm", "CHAT_ID": self.owner,

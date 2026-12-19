@@ -295,6 +295,10 @@ def register(ctx):
     install = Path(entry).stat()
     generation = (install.st_dev, install.st_ino)
 
+    ctx.register_skill(
+        "whatsapp-control", Path(entry).parent / "skills" / "whatsapp-control" / "SKILL.md",
+        description="Use when linking or managing WhatsApp Control accounts, chats, groups, Status, chatbot replies, schedules, catalogs or orders.",
+    )
     ctx.register_auxiliary_task(
         CHATBOT_LLM_TASK,
         display_name="WhatsApp Control Chatbot",

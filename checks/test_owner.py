@@ -24,6 +24,28 @@ from whatsapp_control_test.settings import write_json
 
 
 class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
+    def test_owner_skill_is_available_from_the_install_before_pairing(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        modules = {
+            "gateway.session_context": SimpleNamespace(get_session_env=lambda key: None),
+            "hermes_constants": SimpleNamespace(get_hermes_home=lambda: home),
+        }
+        skills = {}
+
+        def register_skill(name, path, description=""):
+            skills[name] = (Path(path).resolve(), description)
+
+        ctx = MagicMock(plugin_id="hermes-whatsapp-control", register_skill=register_skill)
+        with patch.dict(sys.modules, modules):
+            PLUGIN.register(ctx)
+
+        self.assertIn("whatsapp-control", skills)
+        path, description = skills["whatsapp-control"]
+        self.assertTrue(description.strip())
+        self.assertTrue(path.is_relative_to(ROOT))
+        self.assertTrue(path.read_text(encoding="utf-8").strip())
+        self.assertFalse((home / "skills").exists())
+
     async def test_control_setup_is_independent_of_owner_chat(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -180,6 +202,7 @@ class RegisteredToolTest(unittest.IsolatedAsyncioTestCase):
                 register_middleware=lambda name, handler: registered.update(middleware=handler),
                 register_cli_command=lambda *args: None,
                 register_platform=lambda **kwargs: None,
+                register_skill=lambda *args, **kwargs: None,
                 register_auxiliary_task=lambda *args, **kwargs: None,
             )
             after_prepare = None

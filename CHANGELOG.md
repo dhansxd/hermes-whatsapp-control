@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bundle the WhatsApp Control owner guide with the plugin. Hermes discovers the skill on enable and reads the version shipped with each update.
 - Name and rename linked accounts, run independent QR requests and sends, and scope different chat targets to each account.
 - Share selected catalogues, calculate account-specific prices and refresh product facts from files, Google, Telegram catalogues or selected Hermes tools.
 - Support DM checkout, owner-selected QRIS, payment evidence and matching merchant transactions. Reconcile prepaid supplier orders, separate server acceptance from device receipts and resume delivery. See the [sales guide](docs/penjualan.md) for simulation boundaries.

@@ -342,10 +342,30 @@ def _agent_rows(spec, home):
     for row in rows:
         if not all(_equal(row.get(k), v) for k,v in match.items()):
             continue
-        values = [*match.values(), *(row.get(k) for k in request["columns"])]
-        if not any(all(_observed(v, output) for v in values) for output in evidence):
+        expected = {**match, **{k: row.get(k) for k in request["columns"]}}
+        product = spec.get("product", {})
+        if not any(_supports_row(output, expected, product) for output in evidence):
             raise SourceIncomplete("The requested facts were not present in a lookup result.")
     return rows
+
+
+def _supports_row(output, expected, product):
+    """Require the facts to occur together, including in multi-item tool output."""
+    if isinstance(output, str):
+        try:
+            parsed = json.loads(output)
+        except ValueError:
+            return any(all(_observed(v, line) for v in expected.values()) for line in output.splitlines())
+        return _supports_row(parsed, expected, product)
+    if isinstance(output, list):
+        return any(_supports_row(row, expected, product) for row in output)
+    if not isinstance(output, dict) or output.get("partial") or output.get("stale"):
+        return False
+    if expected.keys() <= output.keys():
+        return (all(_equal(output[k], v) for k,v in expected.items())
+                and all(_equal(output[k], v) for k,v in product.items() if k in output and k not in expected))
+    return any(_supports_row(value, expected, product) for value in output.values()
+               if isinstance(value, (dict,list)) or isinstance(value,str) and value.strip().startswith(("{","[")))
 
 
 def _observed(value, output):

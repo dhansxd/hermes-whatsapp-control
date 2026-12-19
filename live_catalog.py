@@ -1,6 +1,7 @@
 """Refresh only owner-mapped fields. Conversations never supply tool arguments."""
 
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -83,7 +84,6 @@ class LiveCatalog:
         # An unlisted offer lives only on the original inbound event and its order.
         # Never give the customer model the private product record.
         if "price" in item:
-            import hashlib
             key = "lookup-" + hashlib.sha256(name.casefold().encode()).hexdigest()
             event["_catalog_offer"] = (key, {**item, "_discovered": True})
             event["_catalog_rule"] = sales_rule
@@ -105,14 +105,15 @@ class LiveCatalog:
         now = time.time()
         for name, spec in sources.items():
             interval = spec.get("interval_seconds",0)
-            checked = item.get("source_status",{}).get(name,{}).get("at",0)
-            due = interval and now >= checked + interval
-            if mode == "schedule" and not due:
-                continue
-            if mode == "live" and not spec.get("live",not interval) and not due:
-                continue
+            last = item.get("source_status", {}).get(name, {})
             fields = {}
             for field, column in spec["fields"].items():
+                checked = last.get("checked", {}).get(field, 0) if "checked" in last else last.get("at", 0)
+                due = interval and now >= checked + interval
+                if mode == "schedule" and not due:
+                    continue
+                if mode == "live" and not spec.get("live", not interval) and not due:
+                    continue
                 if needed is not None and field not in needed:
                     continue
                 preferred = item.get("primary_sources", {}).get(field)
@@ -145,7 +146,10 @@ class LiveCatalog:
             for name in owners[field]:
                 statuses[name] = {"status":"source_conflict","at":now}
         for name, (values, status) in zip(selected, results):
-            statuses[name] = {"status":status,"at":time.time()}
+            checked = dict(statuses.get(name, {}).get("checked", {}))
+            stamp = time.time()
+            checked.update(dict.fromkeys(selected[name]["fields"], stamp))
+            statuses[name] = {"status":status,"at":stamp,"checked":checked}
             for field in selected[name]["fields"]:
                 if field in edited:
                     continue

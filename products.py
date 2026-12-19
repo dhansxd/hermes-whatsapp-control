@@ -47,12 +47,23 @@ def public_field(key):
     return key in PUBLIC or (key.startswith("public.") and bool(key[7:].strip()))
 
 
+_PRIVATE_FIELDS = {"private", "cost", "fee", "supplier", "margin", "balance", "minimum",
+                   "sources", "pricing", "password", "token", "api_key", "fulfillment", "on_sale"}
+
+
+def _customer_value(value):
+    if isinstance(value, list):
+        return [_customer_value(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _customer_value(v) for k,v in value.items() if k.casefold() not in _PRIVATE_FIELDS}
+    return value
+
+
 def _public(item):
     data = {k: item[k] for k in PUBLIC if isinstance(item.get(k), (str, int, float))}
     if isinstance(item.get("specs"), dict):
         data["specs"] = {k:v for k,v in item["specs"].items() if isinstance(v, (str, int, float))
-                         and k.casefold() not in {"private","cost","fee","supplier","margin","balance","minimum",
-                                                  "sources","pricing","password","token","api_key"}}
+                         and k.casefold() not in _PRIVATE_FIELDS}
     # Only the owner's explicitly public attributes can extend the standard fields.
     public = dict(item.get("public") or {})
     public.update({k[7:]:v for k,v in item.items() if k.startswith("public.")})
@@ -61,7 +72,7 @@ def _public(item):
         if key.startswith("public."):
             public.pop(key[7:],None)
     if public:
-        data["public"] = public
+        data["public"] = _customer_value(public)
     if item.get("applied_pricing"):
         missing.discard("price")  # A computed price replaces a redundant raw price column.
     for field in missing:
@@ -274,6 +285,8 @@ class Products:
             if "primary_sources" in updates:
                 priorities = data.get("primary_sources") or {}
                 old = previous.get("primary_sources") or {}
+                if old.get("stock") != priorities.get("stock"):
+                    data.pop("stock_guard", None)
                 missing.update(k for k in old.keys() | priorities.keys() if old.get(k) != priorities.get(k))
                 data["source_status"] = {}
             if missing:

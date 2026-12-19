@@ -5,6 +5,23 @@ import json
 from . import dyra
 
 
+def _confirmed(value, oid, status, stock):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return False
+    if isinstance(value, list):
+        return any(_confirmed(row, oid, status, stock) for row in value)
+    if not isinstance(value, dict):
+        return False
+    if value.get("order_id") == oid:
+        if "status" in value:
+            return value["status"] == status
+        return status == "applied" and stock is not None and value.get("stock") == stock
+    return any(_confirmed(row, oid, status, stock) for row in value.values() if isinstance(row,(list,dict)))
+
+
 class Inventory:
     def __init__(self, shop):
         self.shop = shop
@@ -53,7 +70,11 @@ class Inventory:
         current = self.shop.customers.products.get(account,order["product_id"])
         if item.get("_discovered"):
             current = item
-        if not current or rule != current.get("on_sale", self.shop.settings(account).get("on_sale")):
+        stock = current.get("provenance", {}).get("stock", {})
+        replaced = any(current.get(k) != item.get(k) for k in ("sku","variant","supplier"))
+        edited = stock.get("source") == "owner" and stock != order.get("stock_check",item.get("provenance",{}).get("stock"))
+        if (not current or replaced or edited
+                or rule != current.get("on_sale", self.shop.settings(account).get("on_sale"))):
             self.shop.orders.update(account,oid,update_state="rule_changed")
             return
         operation = "apply" if order["update_state"] == "pending" else "check"
@@ -67,7 +88,8 @@ class Inventory:
             "Only perform the requested data update. Check the destination for this order first. "
             "Use order_id as the idempotency key. Never repeat an applied change or subtract from the "
             "provided post-sale count. If operation is check, read only. Never replace newer edits. "
-            "Verify at the destination and return order_id and status applied, not_applied or unknown. "
+            "Verify at the destination using a tool returning order_id and status applied, not_applied "
+            "or unknown. Return those fields. "
             "Never buy, release goods, message customers or process payments."
         )
         # A timeout or restart after this point only permits reconciliation.
@@ -83,7 +105,7 @@ class Inventory:
         finally:
             service.active_plans.pop(token, None)
         if (data.get("order_id") != oid or data.get("error")
-                or not any(oid in json.dumps(value) for value in evidence)):
+                or not any(_confirmed(value, oid, data.get("status"), payload["stock"]) for value in evidence)):
             return
         if data.get("status") == "applied":
             self.shop.orders.update(account,oid,update_state="applied")

@@ -96,3 +96,33 @@ class InventoryPolicyTest(ControlFixture):
         self.assertEqual(self.stock(),6)
         self.assertEqual(self.orders.get("shop",second)["update_state"],"pending")
         self.assertEqual(self.orders.get("shop",first)["update_state"],"unknown")
+
+    async def test_write_result_must_match_destination_status(self):
+        await self.prepare({"instructions":"Update by order ID"})
+        oid = self.sale()
+        result = {"order_id":oid,"status":"applied"}
+        evidence = [{"order_id":oid,"status":"not_applied"}]
+        with patch("wa_contact_access_test.dyra.request",return_value=(result,evidence)):
+            await self.service.customers.shop.due()
+        self.assertEqual(self.orders.get("shop",oid)["update_state"],"unknown")
+
+    async def test_new_owner_item_wins_over_outstanding_write(self):
+        await self.prepare({"instructions":"Update my stock ledger"})
+        oid = self.sale()
+        await self.call("save_product",product_id=self.key,product={"sku":"new","stock":22})
+        with patch("wa_contact_access_test.dyra.request",return_value=({},[])) as agent:
+            await self.service.customers.shop.due()
+            agent.assert_not_called()
+        self.assertEqual(self.orders.get("shop",oid)["update_state"],"rule_changed")
+
+    async def test_switching_primary_reader_releases_previous_stock_guard(self):
+        await self.prepare()
+        spec={"kind":"file","fields":{"stock":"qty"}}
+        await self.call("save_product",product_id=self.key,product={
+            "sources":{"a":spec,"b":spec},"primary_sources":{"stock":"a"}})
+        await self.feed.refresh("shop",self.key)
+        self.sale()
+        await self.call("save_product",product_id=self.key,product={"primary_sources":{"stock":"b"}})
+        self.feed.reader=AsyncMock(return_value={"stock":15})
+        await self.feed.refresh("shop",self.key)
+        self.assertEqual(self.stock(),15)

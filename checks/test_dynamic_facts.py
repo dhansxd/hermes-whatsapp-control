@@ -151,3 +151,26 @@ class DynamicFactsTest(ControlFixture):
         self.service.on_event(self.event("2","Topi ready?",self.b))
         await asyncio.gather(*list(self.service.jobs))
         self.assertEqual({r["chat"]:r["text"] for _,_,r in self.sent},{self.a:"2",self.b:"8"})
+
+    async def test_agent_cannot_mix_two_rows_or_expose_nested_secrets(self):
+        spec={"access":"dyra", "match":{"name":"Kemeja"}, "fields":{"stock":"qty"}}
+        data={"rows":[{"name":"Kemeja","qty":8}]}
+        raw=[{"name":"Kemeja","qty":0},{"name":"Topi","qty":8}]
+        with patch("subprocess.run",return_value=stream(data,raw)):
+            with self.assertRaises(ValueError):
+                await read_source(spec,home=self.root,dispatch=None)
+        await self.shop(sources={"s":{"kind":"file","path":"x","fields":{"public.options":"options"}}})
+        self.service.customers.sources.reader=AsyncMock(return_value={
+            "public.options":[{"color":"red","token":"PRIVATE", "details":{"supplier":"PRIVATE", "cost":288}}]})
+        await self.receive("p","Kemeja?")
+        self.assertNotRegex(str(self.products()),"PRIVATE|288")
+        self.assertIn("red",str(self.products()))
+
+    async def test_price_refresh_never_marks_inventory_as_checked(self):
+        await self.shop(sources={"s":{"kind":"file","path":"stock","interval_seconds":3600,
+                                    "fields":{"price":"price","stock":"stock"}}})
+        reader=self.service.customers.sources.reader=AsyncMock(return_value={"price":4000,"stock":2})
+        await self.receive("p","Harga Kemeja?")
+        await self.receive("s","Stok Kemeja?")
+        self.assertEqual(reader.await_count,2)
+        self.assertEqual(self.products()[0]["stock"],2)

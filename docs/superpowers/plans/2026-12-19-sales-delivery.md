@@ -51,7 +51,7 @@ Arsip Git bersih di macOS arm64. Gunakan HOME dan HERMES_HOME sementara, depende
 | `8b05f57` | Tidak diulang | 353 lulus | Tidak diulang | A1–A7, C1, C2 |
 | `f35304e` | 354 lulus | 354 lulus | Sintaks lulus, 24 lulus | A1–A7, B1–B3, C1, C2, D1 |
 
-**Pemeriksaan tambahan setelah perubahan aturan grup.** Pada Python 3.14.9, delapan tes terarah lulus pada masing-masing arsip. Enam mencakup cakupan persona, izin, pengambilalihan dan mode mention. Dua tes mendokumentasikan opsi yang ditarik pemilik, yaitu [pengecualian mention per grup](../../../checks/test_chatbot.py#L139) dan [pilihan diam model](../../../checks/test_flow.py#L236). Simpan bukti pembanding ini dan perbarui ekspektasi yang memang berubah saat implementasi. Tetap uji pemisahan grup, larangan balasan ganda dan pengambilalihan.
+**Pemeriksaan tambahan setelah perubahan aturan grup.** Pada Python 3.14.9, delapan tes terarah lulus pada masing-masing arsip. Enam menguji aturan mention, cakupan persona, izin serta pengambilalihan. Dua tes mendokumentasikan opsi yang ditarik pemilik, yaitu [pengecualian mention per grup](../../../checks/test_chatbot.py#L139) dan [pilihan diam model](../../../checks/test_flow.py#L236). Simpan bukti pembanding ini dan perbarui ekspektasi yang memang berubah saat implementasi. Tetap uji pemisahan grup, larangan balasan ganda dan pengambilalihan.
 
 Semua angka di atas membuktikan kondisi pembanding. Tidak ada kandidat kode baru, koneksi ke toko, pengiriman WhatsApp, penagihan atau pembelian nyata.
 

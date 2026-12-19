@@ -789,7 +789,7 @@ class Chatbot:
         if self.customers and settings.get("store") and self.customers.shop.expects_proof(event,chat):
             event["_proof"] = True
         if not body and not (self._media_root and (
-                event.get("_proof") or kind == "image" and settings.get("image_enabled")
+                (event.get("_proof") and kind in {"image", "document"}) or kind == "image" and settings.get("image_enabled")
                 or kind == "voice" and settings.get("voice_enabled", bool(settings.get("stt_command"))))):
             return
 
@@ -829,7 +829,7 @@ class Chatbot:
             try:
                 if event.get("_proof") and not self.customers.shop.sales(event["account"],chat):
                     return "", None, ""
-                if event.get("_proof") or kind == "image" and settings.get("image_enabled"):
+                if (event.get("_proof") and kind in {"image", "document"}) or kind == "image" and settings.get("image_enabled"):
                     if media.get("unavailable"):
                         raise ValueError("quoted image unavailable")
                     image = await self._get_media(event, settings, kind, chat, generation)
@@ -911,7 +911,7 @@ class Chatbot:
             if not self._can_answer(batch, chat, aliases) or time.monotonic() >= deadline:
                 return
 
-    async def _compose(self, batch, chat, aliases, settings, contents):
+    async def _compose(self, batch, chat, aliases, settings, contents, *, discovered=None):
         generation, flow = batch.generation, batch.options
         event = batch.events[-1]
         account = event["account"]
@@ -960,12 +960,24 @@ class Chatbot:
             history_chat += "/" + _chat_key(event, sender=True)
         history = self._history(account, history_chat, _limit(settings))
         message = {"prior_turns": history, "current_message": body}
+        sales_rule, context, lookup = {}, {}, None
         if self.customers and settings.get("sales"):
+            sales_rule = self.customers.rule(account, chat, "sales")
             context = self.customers.context(event, chat, body)
-            if context:
+            if not context and not event.get("_ad") and sales_rule.get("product_ids") == ["*"]:
+                lookup = sales_rule.get("lookup")
+            if lookup and discovered is None:
+                props = schema["properties"]
+                schema = {**schema, "required":[*schema["required"], "product"],
+                          "properties":{**props, "product":{"type":"string"},
+                                        "action":{"type":"string", "enum":[*props["action"]["enum"],"lookup"]}}}
+                instructions += (" For a product question or order missing from the available facts, use action lookup "
+                                 "with only the product name from the message in product. Leave product empty for "
+                                 "ordinary replies and handoff. Never request lookup for a greeting.")
+            if context or discovered is not None:
                 instructions += (" Use current product facts over old messages. Zero stock or sold means unavailable. Unverified means the check did not confirm availability, never assume available or sold. Clarify ambiguous products. "
                                  "Do not invent missing facts or confirm a payment from buyer claims.")
-                message["sales"] = context
+                message["sales"] = discovered if discovered is not None else context
             for source, (text, _, _) in zip(batch.events, contents):
                 if not source.get("_notified"):
                     source["_notified"] = True
@@ -1009,9 +1021,26 @@ class Chatbot:
             await batch.wait()
         if len(contents) != len(batch.events) or not self._can_answer(batch, chat, aliases):
             return
-        if "sales" in message and self.customers.context(event, chat, body, retain=False) != message["sales"]:
+        def changed():
+            return self.customers and (
+                sales_rule != self.customers.rule(account, chat, "sales")
+                or context and self.customers.context(event, chat, body, retain=False) != context)
+
+        if changed():
             return True
         answer = result.parsed
+        if isinstance(answer, dict) and lookup and discovered is None:
+            name = str(answer.get("product") or "").strip()
+            if answer.get("action") == "lookup":
+                facts = {"lookup_status":"unverified", "products":[]}
+                if name and name.casefold() in body.casefold():
+                    facts = await self.customers.sources.discover(lookup, name, event, sales_rule)
+                if len(contents) != len(batch.events) or not self._can_answer(batch, chat, aliases):
+                    return
+                if changed() or self.customers.context(event, chat, body, retain=False):
+                    return True
+                return await self._compose(batch, chat, aliases, settings, contents, discovered=facts)
+            answer = {k:v for k,v in answer.items() if k != "product"}
         if isinstance(answer,dict) and offered:
             if answer.get("action") == "order":
                 batch.sending = True
@@ -1047,7 +1076,7 @@ class Chatbot:
                 await batch.wait(flow.get("part_delay_ms", 0))
                 if not self._can_answer(batch, chat, aliases):
                     return
-            if "sales" in message and self.customers.context(event, chat, body, retain=False) != message["sales"]:
+            if changed():
                 return
             started = self._now()
             identifier = await self._deliver_text(account, event["chat"], part)

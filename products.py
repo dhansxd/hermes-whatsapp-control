@@ -43,13 +43,25 @@ def selling_price(item, rule):
     return int(price.to_integral_value(rounding=ROUND_HALF_UP))
 
 
+def public_field(key):
+    return key in PUBLIC or (key.startswith("public.") and bool(key[7:].strip()))
+
+
 def _public(item):
     data = {k: item[k] for k in PUBLIC if isinstance(item.get(k), (str, int, float))}
     if isinstance(item.get("specs"), dict):
         data["specs"] = {k:v for k,v in item["specs"].items() if isinstance(v, (str, int, float))
                          and k.casefold() not in {"private","cost","fee","supplier","margin","balance","minimum",
                                                   "sources","pricing","password","token","api_key"}}
+    # Only the owner's explicitly public attributes can extend the standard fields.
+    public = dict(item.get("public") or {})
+    public.update({k[7:]:v for k,v in item.items() if k.startswith("public.")})
     missing = set(item.get("unverified_fields",()))
+    for key in missing:
+        if key.startswith("public."):
+            public.pop(key[7:],None)
+    if public:
+        data["public"] = public
     if item.get("applied_pricing"):
         missing.discard("price")  # A computed price replaces a redundant raw price column.
     for field in missing:
@@ -231,20 +243,37 @@ class Products:
         previous = json.loads(row[0]) if row else {}
         facts = dict(previous.get("provenance", {}))
         when = time.time() if checked is None else checked
-        for name in updates.keys() & {"stock","cost","price","availability","fee","warranty","variant",
-                                      "name","sku","specs","quality","description","condition","unit"}:
+        for name in updates:
+            if not public_field(name) and name not in {"fee","cost","public"}:
+                continue
             facts[name] = {"source":source[name] if isinstance(source,dict) else source, "at":when}
         data = {**previous, **updates, "provenance":facts}
+        if "public" in updates:
+            data["public"] = {**previous.get("public",{}), **(updates["public"] or {})}
+            for name in updates["public"] or {}:
+                key = "public." + name
+                data.pop(key,None)
+                facts[key] = facts["public"]
         if "sources" in updates:
             sources = data["sources"]
             if not isinstance(sources,dict) or any(not isinstance(spec,dict) or
                     not isinstance(spec.get("fields"),dict) or not spec["fields"] or
-                    set(spec["fields"]) - set(PUBLIC) - {"cost","fee"} or
+                    any(not public_field(k) and k not in {"cost","fee"} for k in spec["fields"]) or
                     not isinstance(spec.get("interval_seconds",0),(int,float)) or spec.get("interval_seconds",0)<0
                     for spec in sources.values()):
                 raise ValueError("Map source fields to public product facts, fee or cost.")
             data["unverified_fields"] = sorted({k for spec in sources.values() for k in spec["fields"]})
             data["source_status"] = {}
+        if source == "owner":
+            supplied = set(updates) | {"public." + key for key in updates.get("public") or {}}
+            missing = set(data.get("unverified_fields", ()))
+            if "primary_sources" in updates:
+                priorities = data.get("primary_sources") or {}
+                old = previous.get("primary_sources") or {}
+                missing.update(k for k in old.keys() | priorities.keys() if old.get(k) != priorities.get(k))
+                data["source_status"] = {}
+            if missing:
+                data["unverified_fields"] = sorted(missing - supplied)
         if data.get("pricing"):
             selling_price(data, data["pricing"])
         for key in ("cost", "fee", "stock"):

@@ -2,11 +2,36 @@
 
 import asyncio
 import json
+import re
 import time
 from contextlib import nullcontext
 from weakref import WeakValueDictionary
 
-from .catalog_sources import read_source
+from .catalog_sources import read_source, via_agent
+from .products import _public, selling_price
+
+
+def requested_fields(body, item):
+    """Narrow a product read, never decide whether a chat gets a reply."""
+    terms = set(re.findall(r"\w+", body.casefold()))
+    topics = {
+        "price": ("price", "harga", "harganya", "biaya", "how much", "cost"),
+        "stock": ("stock", "stok", "stoknya", "ready", "tersedia", "available", "availability"),
+        "warranty": ("garansi", "garansinya", "warranty"),
+        "color": ("warna", "color"), "quality": ("kualitas", "quality"),
+        **item.get("topics", {}),
+    }
+    needed = {key for key, words in topics.items()
+              if any(w.casefold() in terms or (" " in w and w.casefold() in body.casefold()) for w in words)}
+    if not needed or terms.intersection({"pesan", "beli", "order", "buy", "checkout"}):
+        return None
+    if "stock" in needed:
+        needed.add("availability")
+        if item.get("applied_pricing"):
+            needed.add("price")
+    if "price" in needed and "fixed" not in item.get("applied_pricing", {}):
+        needed.update(("cost", "fee"))
+    return needed
 
 
 class LiveCatalog:
@@ -28,6 +53,13 @@ class LiveCatalog:
                 values = await self.reader(spec, home=self.home, dispatch=self.dispatch)
                 return values, "ok"
             except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                fallback = spec.get("fallback")
+                if not via_agent(spec) and isinstance(fallback, dict):
+                    fallback = {**spec, **fallback, "access": "dyra", "fields": spec["fields"]}
+                    try:
+                        return await self.reader(fallback, home=self.home, dispatch=self.dispatch), "ok"
+                    except (OSError, ValueError, RuntimeError, TimeoutError) as failure:
+                        return {}, type(failure).__name__
                 # A source error may contain supplier credentials or a private URL.
                 return {}, type(exc).__name__
 
@@ -38,14 +70,38 @@ class LiveCatalog:
             pending.add_done_callback(lambda _: self.requests.pop(key, None))
         return await asyncio.shield(self.requests[key])
 
-    async def refresh(self, account, key, *, mode="live"):
+    async def discover(self, rule, name, event, sales_rule):
+        spec = {"access": "dyra", **rule, "product": {"name": name}}
+        if not via_agent(spec):
+            spec["match"] = {**spec.get("match", {}), spec.get("name_column", "name"): name}
+        values, status = await self.lookup(spec)
+        if status != "ok":
+            return {"lookup_status": status, "products": []}
+        item = {"name": name, **values, **rule.get("public", {})}
+        if rule.get("pricing"):
+            item["price"] = selling_price(item, rule["pricing"])
+        # An unlisted offer lives only on the original inbound event and its order.
+        # Never give the customer model the private product record.
+        if "price" in item:
+            import hashlib
+            key = "lookup-" + hashlib.sha256(name.casefold().encode()).hexdigest()
+            event["_catalog_offer"] = (key, {**item, "_discovered": True})
+            event["_catalog_rule"] = sales_rule
+        return {"products": [_public(item)]}
+
+    async def refresh(self, account, key, *, mode="live", body=""):
         item = self.products.get(account,key)
         sources = item.get("sources", {})
         if not isinstance(sources, dict) or not sources or not all(
                 isinstance(spec,dict) and isinstance(spec.get("fields"),dict) for spec in sources.values()):
             return
         storage = self.products.storage(account,key)
-        selected = {}
+        needed = requested_fields(body, item) if body and mode == "live" else None
+        owners = {}
+        for name, spec in sources.items():
+            for field in spec["fields"]:
+                owners.setdefault(field, []).append(name)
+        selected, conflicts = {}, set()
         now = time.time()
         for name, spec in sources.items():
             interval = spec.get("interval_seconds",0)
@@ -55,14 +111,27 @@ class LiveCatalog:
                 continue
             if mode == "live" and not spec.get("live",not interval) and not due:
                 continue
-            selected[name] = spec
-        if not selected:
+            fields = {}
+            for field, column in spec["fields"].items():
+                if needed is not None and field not in needed:
+                    continue
+                preferred = item.get("primary_sources", {}).get(field)
+                if preferred and preferred not in owners[field] or not preferred and len(owners[field]) > 1:
+                    conflicts.add(field)
+                elif not preferred or preferred == name:
+                    fields[field] = column
+            if fields:
+                selected[name] = {**spec, "fields": fields}
+                if via_agent(spec) or spec.get("fallback"):
+                    selected[name]["product"] = {k: item[k] for k in ("name", "sku", "variant") if k in item}
+        if not selected and not conflicts:
             return
         results = await asyncio.gather(*(self.lookup(spec) for spec in selected.values()))
         if not self.active() or storage != self.products.storage(account,key):
             return
         latest = self.products.get(account,key)
-        if not latest or sources != latest.get("sources"):
+        if not latest or any(item.get(k) != latest.get(k) for k in
+                             ("sources", "primary_sources", "name", "sku", "variant", "topics")):
             return
         # Do not overwrite a later stock edit or newer completed request.
         edited = {field for spec in selected.values() for field in spec["fields"]
@@ -71,21 +140,14 @@ class LiveCatalog:
         statuses = dict(item.get("source_status",{}))
         failed = set(item.get("unverified_fields",[]))
         updates, origins = {}, {}
-        owners = {}
-        for name, spec in sources.items():
-            for field in spec["fields"]:
-                owners.setdefault(field,[]).append(name)
+        failed.update(conflicts)
+        for field in conflicts:
+            for name in owners[field]:
+                statuses[name] = {"status":"source_conflict","at":now}
         for name, (values, status) in zip(selected, results):
             statuses[name] = {"status":status,"at":time.time()}
             for field in selected[name]["fields"]:
                 if field in edited:
-                    continue
-                preferred = item.get("primary_sources",{}).get(field)
-                if len(owners[field]) > 1 and preferred not in owners[field]:
-                    failed.add(field)
-                    statuses[name]["status"] = "source_conflict"
-                    continue
-                if preferred and preferred != name:
                     continue
                 if field not in values:
                     failed.add(field)

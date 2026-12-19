@@ -187,7 +187,7 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
 
         def response(data, *, lookup=True, failed=False, exit_code=0):
             events = [{"type":"tool_result", "name":"terminal", "is_error":failed,
-                       "output":json.dumps({"exit_code":exit_code,"output":"fixture"})}] if lookup else []
+                       "output":json.dumps({"exit_code":exit_code,"output":json.dumps(data)})}] if lookup else []
             events.append({"type":"result", "exit_code":0, "text":json.dumps(data)})
             return subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, events)), "")
 

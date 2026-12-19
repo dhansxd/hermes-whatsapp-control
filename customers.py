@@ -179,7 +179,7 @@ class Customers:
         items = self.products.select(*self.key(account,chat,sender), rule, body, event.get("_ad"))
         for key, item in items.items():
             if item.get("sources"):
-                await self.sources.refresh(account,key)
+                await self.sources.refresh(account,key,body=body)
 
     async def notify(self, event, chat, body):
         account = event["account"]

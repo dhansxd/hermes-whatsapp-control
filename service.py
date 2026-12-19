@@ -678,7 +678,7 @@ class Service:
                      "tracking": {"enabled": args.get("enabled", True)} if action == "set_inbox" else {}}]
         if action in {"set_sales", "clear_sales"}:
             return [{"sale_targets": scoped_targets(args, "sales_scope"),
-                     "sale": {k: args[k] for k in ("product_ids", "notify_on", "ad_only") if k in args}
+                     "sale": {k: args[k] for k in ("product_ids", "notify_on", "ad_only", "lookup") if k in args}
                      if action == "set_sales" else {}}]
         if action in CORRECTIONS:
             if not args.get("source_id") or not isinstance(args.get("text"), str):

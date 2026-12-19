@@ -116,6 +116,7 @@ SCHEMA = {
                               "description": "All DMs, all groups, or the account, including future chats."},
             "flow_scope": {"type": "string", "enum": ["dm", "group", "all"]},
             "inbox_scope": {"type": "string", "enum": ["dm", "group", "all"]},
+            "lookup": {"type":"object", "description":"Optional whole-catalog lookup for set_sales. Use access dyra with owner instructions or direct with name_column, fields and optional pricing and public overrides."},
             "sales_scope": {"type": "string", "enum": ["dm", "group", "all"]},
             "sender": {"type": "string", "description": "Buyer ID within a group."},
             "labels": {"type":"array", "items":{"type":"string"}},

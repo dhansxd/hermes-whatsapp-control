@@ -1,5 +1,7 @@
 # Catalog source readers
 
+The owner chooses a reader separately from the source. With `access: direct`, Control reads ready data. With `access: dyra`, Control asks Hermes in the same profile to check the specified reference. The customer model gets only public facts. An optional `fallback` on a direct source carries owner instructions for Dyra if the read fails. No fallback is assumed.
+
 A source reads one configured product or variant. Put the source's column names and required values in `match`. Put the catalog fact names and their corresponding source columns in `fields`.
 
 ```json
@@ -11,7 +13,24 @@ A source reads one configured product or variant. Put the source's column names 
 }
 ```
 
-Column names use the spelling in the source. Text values are compared exactly after trimming surrounding whitespace and ignoring case. Use text values for text columns and numeric values for numeric columns. Each source must identify a single row. Omit `match` when the source already contains just one row. Telegram requires its three match fields. Stock and rupiah amounts are returned as nonnegative whole numbers. Rupiah amounts also accept strings such as `Rp 26.000`. A missing or blank fact makes the lookup incomplete. An explicit zero is returned as zero.
+Column names use the spelling in the source. Text values are compared exactly after trimming surrounding whitespace and ignoring case. Use text values for text columns and numeric values for numeric columns. Each source must identify a single row. Omit `match` when the source already contains just one row. Stock and rupiah amounts are returned as nonnegative whole numbers. Rupiah amounts also accept strings such as `Rp 26.000`. A missing or blank fact makes the lookup incomplete. An explicit zero is returned as zero.
+
+## Owner-directed lookup
+
+The following source can sit under any source name in `product.sources`. Give a reference that identifies the intended owner conversation, document, web page, tool or store. `fields` maps public or pricing facts to names used for this request. The profile must have access to the chosen data.
+
+```json
+{
+  "access": "dyra",
+  "reference": "My stock notes for the main store",
+  "instructions": "Use session_search. Use my latest actual stock updates for this product. Distinguish replacement counts from additions. Ignore customer messages, quoted examples and drafts.",
+  "fields": {"stock": "quantity"}
+}
+```
+
+Use `primary_sources` to choose a reader per field before access. `product.topics` can map a field to words or phrases that identify a question about it. For example `{"public.lead_time":["waktu produksi","lead time"]}` can select a custom field. `public` is for customer information only. Keep credentials, internal notes, goods and cost outside it. A fixed store warranty need not come from the stock source.
+
+For an unlisted product, configure `set_sales` with `product_ids: ["*"]` and a `lookup` object. Use the same reader options and field mapping. Direct lookup matches the requested name against `name_column` (default `name`). Set optional `pricing` and `public` overrides on the lookup. Results apply to the request and any resulting order. They do not create catalog rows. A restricted product list stays restricted.
 
 ## Local files
 
@@ -39,9 +58,9 @@ Set `token_env` to the name of an environment variable containing a Google OAuth
 
 For `kind: hermes`, set `tool` to the name of a read-only supplier lookup tool available to Hermes and `args` to its fixed arguments. The tool can return a JSON object or array of row objects, including a JSON string containing that data. Set `rows_key` for a named result list.
 
-## Telegram active catalog
+## Example using an existing Telegram source
 
-For `kind: telegram`, set `bot` to the supplier bot served by the profile's Hermes shopping skill and `query` to a fixed catalog search term. Include the seller, full product title, and variant in `match`. Use `stock` and `price` as source field names for the ready quantity and supplier price.
+Existing `kind: telegram` entries default to `access: dyra`. For this example, set `bot` to the supplier bot served by the profile's Hermes shopping skill and `query` to a fixed catalog search term. Include the seller, full product title, and variant in `match`. Use `stock` and `price` as source field names for the ready quantity and supplier price.
 
 ```json
 {
@@ -57,7 +76,7 @@ When a buyer asks about a matching product, the chatbot requests a lookup before
 
 Hermes uses its supplier skill to look up the item and returns the bot and matching rows as JSON. Only Hermes accesses Telegram. Control applies the account's pricing and returns public facts to the chatbot. Only the chatbot sends a WhatsApp reply. A lookup does not authorize any purchase or top-up.
 
-This path uses the Hermes CLI's `--source tool`, `--query-file -` and `--format stream-json` support. The profile needs a working supplier skill that can perform the read through Hermes's terminal tool. If the agent cannot complete the lookup, the result is missing or ambiguous, or the supplier is busy, check `source_status`. The affected facts remain unverified. Control has no direct Telegram fallback.
+This path uses the Hermes CLI's `--source tool`, `--query-file -` and `--format stream-json` support. The profile needs a working reader such as a supplier skill, a file reader or session search. The returned facts must be supported by a successful tool result. If the agent cannot complete the lookup, the result is missing or ambiguous, or the supplier is busy, check `source_status`. The affected facts remain unverified. Control has no direct Telegram fallback.
 
 ## Lookup failures
 

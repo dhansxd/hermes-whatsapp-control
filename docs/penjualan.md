@@ -60,7 +60,9 @@ Contoh pengaturan satu produk bersama melalui tool pemilik.
 }
 ```
 
-- Untuk sumber `telegram`, chatbot meminta agen utama Hermes di profil yang sama mengecek pemasok melalui skill milik Hermes. Contohnya, saat pembeli bertanya “ChatGPT Plus ready?”, Hermes mengecek produk dan varian yang cocok. Control menghitung harga jual dari hasil itu. Chatbot membalas pembeli di chat asal. Jika pencarian gagal, stok tetap belum terverifikasi. Plugin tidak mengakses Telegram secara langsung.
+- Pilih `access: direct` untuk data yang siap dibaca atau `access: dyra` untuk meminta Hermes memeriksa acuan milik pemilik. Sumber yang sama bisa dibaca dengan cara yang berbeda. Contohnya, Dyra mencari di catatan pemilik atau memeriksa pemasok lewat skill profil. Chatbot hanya melihat hasil publik. Bila diperlukan, pemilik dapat mengatur `fallback` pada sumber langsung untuk meminta Dyra saat pembaca gagal.
+- Produk boleh memiliki atribut tambahan di `public`. Untuk mengambil atribut dari sumber gunakan kunci seperti `public.bahan` di `fields`. Pilih satu sumber per fakta sebelum mencari. Pertanyaan tentang harga lokal tidak membutuhkan pemeriksaan stok. Untuk rumus harga lain, Dyra dapat membaca atau memeriksa harga jual akhir pada sumber pilihan pemilik dan memetakannya ke `price` tanpa tambahan harga kedua.
+- Untuk menawarkan seluruh katalog tanpa mencatat setiap produk, gunakan `set_sales` dengan `product_ids: ["*"]` dan `lookup`. Isinya dapat berupa `{"access":"dyra","reference":"Catatan stok Toko A","instructions":"Cari produk di catatanku yang terbaru","fields":{"stock":"stok","cost":"modal"},"pricing":{"add":20000},"public":{"warranty":"30 hari dari toko"}}`. Hasil dipakai untuk permintaan dan pesanan terkait. Untuk menyimpan produk secara tetap, gunakan `save_product`.
 - Tanpa interval, sumber dibaca saat ada pertanyaan produk yang cocok. Dengan `interval_seconds`, pembacaan berlangsung berkala ketika worker aktif. Tambahkan `live: true` jika juga harus dibaca saat ditanya. `live: false` tanpa interval berarti pembaruan manual. `refresh_products` menyegarkan `product_ids` yang dipilih.
 - Isi `primary_sources` dengan pemetaan seperti `{"stock":"gudang"}` jika dua sumber memasok stok. Lihat `source_status`, `provenance` dan `unverified_fields` saat ada konflik atau kegagalan. Stok nol berbeda dari hasil yang belum diketahui.
 - [Format berkas, Google Sheets, Drive, Telegram dan tool Hermes](catalog-sources.md) menjelaskan cara menentukan sumber. Tool pencarian memakai argumen tetap milik pemilik. Hasil usang atau parsial ditandai belum terverifikasi. Untuk `checked_at` pada tool Hermes, gunakan detik Unix atau ISO dengan zona waktu. `max_age_seconds` menentukan usia yang diizinkan sebelum awal pencarian, dengan nilai awal nol.
@@ -70,11 +72,11 @@ Contoh pengaturan satu produk bersama melalui tool pemilik.
 
 `set_store` memperbarui sebagian pengaturan akun dalam objek `store`. Nilai `null` menghapus satu bidang. `store` membaca pengaturan dan `clear_store` menonaktifkan toko serta menghapus pengaturannya. Riwayat pesanan tersimpan terpisah. Bidang untuk menerima pembayaran meliputi `recipient`, `transfer`, `contact`, `instructions` dan `qris` berupa gambar lokal pilihan pemilik. Untuk kode dinamis, `qris_tool` diutamakan. Ganti berkas QR melalui pembaruan pengaturan agar sidik berkas ikut diperbarui.
 
-Chatbot menawarkan pemesanan di DM yang memiliki satu produk dan harga yang cocok. Kode menentukan jumlah dan total dari penawaran yang berlaku. Informasi pembayaran dikirim di DM asal. Pesanan mencatat akun, chat, ID pesan, produk, varian, jumlah, harga, waktu, aturan, dan rujukan iklan bila ada.
+Kedua cara membaca katalog memakai alur transaksi yang sama. Chatbot meneruskan maksud beli ke Dyra. Sesudah keputusan Dyra, Control mengirim tagihan ke DM pembeli. Pesanan dari grup membutuhkan mention dan dilanjutkan di DM orang yang memesan sesuai izin DM. Rincian pesanan mengikat akun, pembeli, ID pesan, produk, varian, jumlah, harga, waktu, aturan dan rujukan iklan bila ada.
 
 | Sumber | Isi dan penggunaan |
 | --- | --- |
-| Foto bukti atau gambar sebagai dokumen | Model gambar chatbot membaca fakta transaksi. Bila `proof_tool` dipilih, tool tersebut menerima `mime` dan `data_base64`. Untuk membaca PDF gunakan pembaca dokumen tersebut. Bukti yang tidak terbaca tetap perlu ditinjau. |
+| Bukti dan laporan transfer | Dyra memeriksa bukti melalui tugas privat. Jika dipilih, `proof_tool` menerima `mime` dan `data_base64`. Gambar bukti tidak diteruskan ke model percakapan pelanggan. Bukti yang tidak terbaca tetap perlu ditinjau. |
 | `proof_ttl_seconds` | Umur maksimum bukti menurut pemilik. Hasil pemeriksaan berisi `matched` atau `review` dan alasan seperti nominal, penerima, waktu, kedaluwarsa atau duplikat. Kecocokan bukti saja tidak mengubah status dana. |
 | `payment_tool` | Pencarian transaksi penerima oleh Hermes. Worker memeriksa pesanan yang menunggu saat layanan berjalan. |
 | `record_payment` | Pemilik mencatat transaksi masuk yang sudah diperiksa melalui `order_id` dan `receipt` jika tidak ada koneksi otomatis. Gunakan data transaksi penerima. |
@@ -82,6 +84,8 @@ Chatbot menawarkan pemesanan di DM yang memiliki satu produk dan harga yang coco
 Pencarian QR dan status pembayaran mengirim `order_id`, `amount` dalam rupiah utuh, `currency` bernilai `IDR`, dan `recipient`. QR dinamis mengembalikan bidang yang sama dan `image_base64` untuk pembayaran pelanggan. Hasil pembayaran menambahkan `status` bernilai `paid`, `reference` unik dan `paid_at` berupa waktu Unix atau ISO dengan zona waktu. Hasil yang ditandai gagal, parsial, ambigu atau kedaluwarsa tidak melunasi pesanan. Satu referensi hanya dapat melunasi satu pesanan. Jika ada dua pesanan dengan jumlah sama, ID pesanan menentukan tujuan transaksi.
 
 ## Pembelian barang digital
+
+Untuk barang milik sendiri, isi `fulfillment` dengan instruksi penyiapan barang oleh Dyra. Hanya hasil pesanan yang sudah lunas diteruskan ke DM pembeli. Model percakapan tidak melihat kode atau berkas produk.
 
 Aktifkan `auto_buy: true` hanya untuk akun yang memakai tool pemasok pilihan pemilik di `supplier_tool`. Produk memerlukan `supplier`, `sku`, `cost` dan varian bila ada. Saldo telah disediakan pemilik di pemasok. Control tidak mengisi saldo, mengganti pemasok, atau mengakses bank untuk memindahkan uang.
 
@@ -94,6 +98,14 @@ Tool pemasok di Hermes menerima `action` dan data tetap `order_id`, `seller`, `s
 | `status` | Cari hasil transaksi dengan ID pesanan dan kunci yang sama. Hasil sukses mengikuti format pembelian. Selama hasil belum pasti, Control mempertahankan status `debit_unknown` dan menahan unit lokal yang bersangkutan. |
 
 Jika stok atau saldo kurang, Control menyimpan status pembayaran dan memberi tahu pemilik serta pembeli. Pembeli tidak menerima informasi saldo. Hasil pembelian disimpan sebelum dikirim. Pembuka pesan berasal dari `delivery_text` pemilik atau kalimat chatbot yang disiapkan saat pemesanan. Isi produk ditambahkan secara langsung setelahnya. Bila pemilik menghapus tool pemasok, pemeriksaan transaksi yang belum pasti menunggu tool semula tersedia lagi.
+
+## Pembaruan setelah penjualan
+
+`on_sale` pada produk mengutamakan aturan produk atas pengaturan toko. Pilih `"manual"` agar penjualan tercatat dan jumlah tetap sampai pemilik memperbaruinya. Perilaku lama menghitung stok lokal sekali saat barang disiapkan, memakai jumlah tersisa dari pemasok bila tersedia. Tidak ada penulisan eksternal tanpa instruksi.
+
+Untuk meminta Dyra memperbarui tujuan lain sesuai peristiwa, gunakan contoh seperti `{"on_sale":{"when":"purchased","reference":"Catatan persediaan utama","instructions":"Catat ID pesanan dan perbarui sisa satu kali. Periksa hasil di catatan."}}`. Waktu yang tersedia adalah `paid`, `purchased`, `accepted` dan `delivered`. Sumber baca dan tujuan tulis boleh berbeda. Akses tersebut mengikuti kemampuan Hermes pada profil ini.
+
+Lihat `update_state` di `orders`. Nilai `manual` atau `local` menjelaskan tindakan lokal. Nilai `pending` menandai tugas yang menunggu, `applied` menandai hasil terverifikasi, `rule_changed` menandai perubahan aturan, dan `unknown` memerlukan pemeriksaan tujuan sebelum mencoba menulis ulang. Pemulihan memakai ID pesanan yang sama tanpa mengulang pembelian. Jika sumber lama belum mengikuti jumlah baru, periksa `stock_not_reconciled` pada `source_status`.
 
 ## Memantau dan memulihkan
 

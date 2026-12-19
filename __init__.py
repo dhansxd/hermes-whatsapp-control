@@ -39,7 +39,7 @@ SCHEMA = {
         "Use link_catalog with catalog to share a named catalogue across chosen accounts, unlink_catalog to detach, "
         "catalogs to list links. To share old private items pass product_ids when linking their original account. Other accounts see Catalog/ID. set_pricing with pricing targets product_id, catalog "
         "or the account. Use save_product to merge catalogue fields. Map product.sources by name to kind, fields, match and optional interval_seconds/live. primary_sources maps field to preferred name. refresh_products checks selected product_ids now. Only selected public facts reach buyers via set_sales. "
-        "For kind telegram the chatbot asks the main Hermes agent to check supplier stock through its skill. Only the chatbot replies to the buyer. "
+        "Choose access direct for ready information or dyra with owner instructions and reference for private checks. Only the chatbot replies. Dyra handles transactions and verification for both. "
         "set_inbox and set_sales use chat, chats or their scope. Neither grants replies. "
         "For saved ads add product_id to send_text, send_media or post_status and optional audience_name instead of chats. "
         "set_audience saves chats. set_sales with ad_only limits group replies to direct ad quotes. "
@@ -129,7 +129,7 @@ SCHEMA = {
             "since": {"type":"number", "description":"Unix seconds, inclusive."},
             "before": {"type":"number", "description":"Unix seconds, exclusive."},
             "query": {"type":"string"},
-            "store": {"type":"object","description":"Store fields recipient, transfer, instructions, contact, qris image path, optional qris_tool, proof_tool, proof_ttl_seconds, payment_tool, delivery_text, auto_buy (boolean), supplier_tool. Use null to remove a field."},
+            "store": {"type":"object","description":"Store fields recipient, transfer, instructions, contact, qris image path, optional qris_tool, proof_tool, proof_ttl_seconds, payment_tool, delivery_text, auto_buy (boolean), supplier_tool, fulfillment (own goods instructions), on_sale. Use null to remove a field."},
             "order_id":{"type":"string"},
             "order_state":{"type":"string"},
             "receipt":{"type":"object","description":"Merchant transaction with order_id, amount (integer IDR), currency, recipient, paid_at (zoned ISO), status paid and unique reference."},
@@ -143,7 +143,7 @@ SCHEMA = {
             "report_time": {"type":"string", "description":"Daily HH:MM."},
             "temporary": {"type":"boolean", "description":"For an active schedule, restore prior policy outside this interval."},
             "product_ids": {"type":"array", "items":{"type":"string"}, "description":"Products available for this chat. ['*'] selects all."},
-            "product": {"type":"object", "description":"Public fields name, sku, variant, stock, unit, quality, warranty, specs (public attributes), year, color, mileage, condition, price, location, availability (sold for sold units), description. Owner-only cost, fee, pricing, private, margin, minimum, supplier, aliases. Reusable ad text, photo and video file paths."},
+            "product": {"type":"object", "description":"Public fields name, sku, variant, stock, unit, quality, warranty, specs (public attributes), year, color, mileage, condition, price, location, availability (sold for sold units), description. Use public for additional buyer facts. Owner-only cost, fee, pricing, private, margin, minimum, supplier, aliases, fulfillment and on_sale (manual or owner-directed write instructions, reference, when). Reusable ad text, photo and video file paths."},
             "agreement": {"type":"string", "description":"Public agreement with this buyer about product_id."},
             "notify_on": {"type":"array", "items":{"type":"string","enum":["cod","arrival","payment"]}},
             "batch_ms": {"type": "integer", "minimum": 0, "maximum": 60000},

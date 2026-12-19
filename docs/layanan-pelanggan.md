@@ -18,13 +18,21 @@ Gunakan sesi Hermes mana pun yang menyediakan `whatsapp_control` di profil yang 
 | “Besok jam empat sore hubungi Rina kalau dia belum membalas.” | `send_text` dengan `if_unanswered=true` dan waktu kirim. |
 | “Ingatkan aku satu jam sebelum janji pukul sembilan. Tiap malam kirim rekap jam delapan.” | `remind_owner` memakai waktu pengingat. `set_report` memakai `report_time=20:00`. |
 
+## Siapa yang dibalas
+
+- Untuk “semua DM kecuali dua nomor ini”, gunakan `dm_mode=all` dan `dm_contact_replies` dengan nilai `false` per nomor. Nomor tidak harus tersimpan atau pernah mengirim pesan. Untuk satu nomor gunakan `set_dm_reply`. Gunakan nomor internasional.
+- Untuk “semua grup kecuali grup ini”, gunakan `group_mode=all` dan tambahkan ID grup lewat `add_exclude_chats`. Untuk mengabaikan seseorang di DM sekaligus grup, tambahkan nomor pengirim ke daftar itu. Gunakan `remove_exclude_chats` untuk mencabut satu pengecualian. `exclude_chats` mengganti seluruh daftar lintas chat.
+- Di grup, setiap pesan wajib memuat mention WhatsApp ke akun penerima. Kutipan, teks nama atau mention sebelumnya tidak cukup. Perintah kirim langsung dan posting terjadwal tetap berjalan.
+- Pesan yang sudah diizinkan mendapat balasan, termasuk sapaan. Meminta bantuan Dyra untuk data produk tetap menjaga percakapan aktif. Permintaan berbicara langsung dengan orang mengaktifkan aturan pengambilalihan DM.
+- Pada akun yang juga dipakai Hermes bawaan, Control menyerahkan percakapan yang dilayani gateway kepada Hermes. Status menampilkan peringatan jika gateway dapat menawarkan pairing sendiri. Jika WhatsApp hanya memberi LID tanpa pemetaan nomor, pengecualian berbasis nomor baru bisa dicocokkan setelah identitas tersedia.
+
 ## Cakupan dan jeda
 
 Hermes dapat memilih `chat`, `chats`, atau satu cakupan `dm`, `group`, `all` lewat `persona_scope`, `flow_scope`, `inbox_scope`, atau `sales_scope`. Pengambilalihan memakai `handoff_scope=dm` atau kontak tertentu. `policy` menampilkan aturan tersimpan. Aksi `clear_handoff`, `clear_flow`, `clear_style`, `clear_inbox` dan `clear_sales` menghapus aturan terpilih agar aturan lebih umum berlaku kembali.
 
 - Jeda manual bawaan 30 menit. Pilih `manual_pause_seconds` atau `manual_until_resumed`. Untuk permintaan admin, gunakan `seconds` atau `until_resumed`. Model yang sama memilih tindakan dan teks penutup. Jeda tersimpan sebelum pengiriman. Bila pengiriman gagal, bot tetap diam. Notifikasi opsional berisi cuplikan dan lama jeda. Pengaturan lama `handoff_seconds` tetap menjeda tanpa penutup.
 - `pauses`, `pause`, `extend_pause` dan `resume` mengelola jeda. Pesan selama jeda bisa menjadi konteks ketika pengambilalihan dipilih dan riwayat aktif. Hanya pertanyaan baru yang diproses sesudah jeda.
-- `set_flow` juga mendukung `mark_read`, `presence_ms`, `multipart`, `part_delay_ms` dan `allow_silent`. Kehadiran dan tanda baca pesan bergantung pada WhatsApp. Pengelompokan dibatasi 12 pesan dan tiga kali jeda gabung. Hingga empat bagian bisa dikirim bila model memisahkan paragraf. Interupsi menghentikan bagian yang belum dikirim. Pesan dalam perjalanan tetap mungkin sampai.
+- `set_flow` juga mendukung `mark_read`, `presence_ms`, `multipart` dan `part_delay_ms`. Kehadiran dan tanda baca pesan bergantung pada WhatsApp. Pengelompokan dibatasi 12 pesan dan tiga kali jeda gabung. Hingga empat bagian bisa dikirim bila model memisahkan paragraf. Interupsi menghentikan bagian yang belum dikirim. Pesan dalam perjalanan tetap mungkin sampai.
 - `react` dan `edit_text` memakai `chat`, `source_id` dan `text` pada pesan yang masih tersedia. Edit berlaku untuk teks terkirim milik sendiri. Teks reaksi kosong menghapus reaksi. Chatbot tamu tetap mengirim teks saja.
 - `set_reply_schedule` dengan `schedule_mode=active` dan `temporary=true` menambahkan masa layanan. Di luar interval itu aturan semula berlaku. Jeda dan pengecualian tetap berlaku. Gunakan `local_time` dan zona waktu Hermes atau sistem, atau berikan zona IANA.
 

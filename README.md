@@ -66,7 +66,9 @@ You can give one linked account permission to reply to a contact for a limited t
 
 The window uses elapsed time. Control uses the timestamp Hermes assigned to the original user message. For WhatsApp commands it uses the original WhatsApp send time. When that time is unavailable, the owner can send the command again. Processing delays, retries, midnight and worker restarts keep the original deadline. Only new DMs sent within the window qualify. After it ends, automatic replies to that contact stay off, including on an account that replies to everyone. You can ask Hermes to enable the contact again.
 
-DM and group replies start disabled. Set each account's instructions for a personal auto-reply, community FAQ, or store chatbot. DMs and groups can each be set to `off`, `allowlist`, or `all`. The chatbot excludes configured owner identities. Group replies can require a WhatsApp mention or respond to eligible messages directly.
+DM and group replies start disabled. Set each account's instructions for a personal auto-reply, community FAQ, or store chatbot. DMs and groups can each be set to `off`, `allowlist`, or `all`. The chatbot excludes configured owner identities. Every automatic group reply requires an actual WhatsApp mention of that receiving account, even after a quoted ad or earlier mention. Eligible DMs and group mentions receive replies regardless of topic. A direct request to speak to a person follows the human handoff rule.
+
+On a number shared with the built-in Hermes gateway, Control yields conversations handled by that profile's native WhatsApp account. It leaves the native gateway's permissions and pairing behavior intact. Check `status` for warnings. A different linked number retains its own settings.
 
 By default, when you reply directly from the linked WhatsApp account in a DM, Control pauses that account and chat for 30 minutes from the latest manual reply. The chatbot also recognizes a DM sender asking to speak to a human and pauses it for the duration configured in `handoff_seconds`. You can ask Hermes to show active pauses, pause or extend one, or resume early. New eligible messages can receive replies after the pause ends. [Hermes Plugin LLM API](https://hermes-agent.nousresearch.com/docs/developer-guide/plugin-llm-access)
 
@@ -76,7 +78,7 @@ Lihat [panduan perintah DM untuk delapan fitur Control](docs/layanan-pelanggan.m
 
 ### Penjualan
 
-Lihat [contoh perintah toko dan format integrasi](docs/penjualan.md). Pilih katalog privat atau bersama, harga per akun, sumber stok, cara bayar dan aturan pembelian. Untuk produk dengan sumber Telegram, chatbot meminta agen utama Hermes mengecek pemasok melalui skill di profil yang sama. Chatbot menerima fakta produk dan harga jual, lalu membalas pembeli. Hanya Hermes yang mengakses Telegram. Pembelian otomatis menggunakan tool pemasok yang mendukung saldo prabayar dan rekonsiliasi. Uji transaksi memakai simulasi.
+Lihat [contoh perintah toko dan format integrasi](docs/penjualan.md). Pilih katalog privat atau bersama, harga per akun, sumber stok, cara bayar dan aturan pembelian. Chatbot bisa membaca data siap pakai atau menunggu Dyra memeriksa sumber pilihan pemilik, termasuk catatan percakapan. Hanya informasi publik masuk ke percakapan pelanggan. Dyra menangani pesanan, bukti pembayaran dan penyiapan barang. Control meneruskan hasil ke DM pemesan lewat akun asal. Pemilik memilih pembaruan manual atau otomatis. Uji transaksi memakai simulasi.
 
 ### Persona chatbot
 
@@ -110,7 +112,7 @@ Ask Hermes to change ordinary settings in natural language, or run `configure` w
 hermes whatsapp-control configure shop '{"dm_mode":"allowlist","dm_allowlist":["15550100100"],"group_mode":"off","instructions":"Answer shop questions using the information I provide.","history_limit":0,"handoff_seconds":3600}'
 ```
 
-Use group IDs ending in `@g.us` for `group_allowlist`. `require_mention` defaults to `true` and accepts a boolean or a map of group IDs to booleans. `exclude_chats` adds chats or senders to skip. By default, the chatbot remembers the last 20 individual messages from its exchanges in the current account and chat. A guest message and its reply count as two. An explicit `history_limit` still takes precedence, up to 100, with `0` disabling history. `handoff_seconds: 0` disables the legacy silent handoff. An explicit `set_handoff` rule can also pause the chatbot and send a closing message.
+Use group IDs ending in `@g.us` for `group_allowlist`. Use `set_dm_reply` or `dm_contact_replies` to exclude any number from DMs, even before its first message. Use `add_exclude_chats` or `remove_exclude_chats` to adjust individual groups or ignore a sender across DM and group messages. `exclude_chats` replaces that entire list. Legacy settings for optional mentions or model-selected silence no longer apply. By default, the chatbot remembers the last 20 individual messages from its exchanges in the current account and chat. A guest message and its reply count as two. An explicit `history_limit` still takes precedence, up to 100, with `0` disabling history. `handoff_seconds: 0` disables the legacy silent handoff. An explicit `set_handoff` rule can also pause the chatbot and send a closing message.
 
 If you want photos or voice notes to inform the text reply, use `image_enabled` with a compatible model or `voice_enabled` with a local `stt_command` that reads `{input_path}` and prints the transcript. See [the example policy](examples/chatbot-policy.json).
 
@@ -152,7 +154,7 @@ The first v0.2.0 start associates an existing transport database with the profil
 
 Pairing creates WhatsApp credentials and Signal keys. Session state, account settings, handoff state, and configured chat history live under `plugin-data/hermes-whatsapp-control` in the Hermes profile. Keep that data, QR codes, and account IDs shown by `status` private.
 
-When a store is configured, the profile also contains product and supplier settings, order snapshots, payment references and fulfillment results. A proof image can go to the chatbot vision provider, or the selected document reader can receive the attachment. Keep the profile and backups private. Unlink removes the account’s order data. The shared catalogue and non-reversible transaction reference digests remain.
+When a store is configured, the profile also contains product and supplier settings, order snapshots, payment references and fulfillment results. Payment evidence goes through a private Hermes task and any configured document reader. The customer chatbot model receives no attachment from this path. The main Hermes profile, its provider and selected tools may process private order data. Keep the profile and backups private. Unlink removes the account’s order data. The shared catalogue and non-reversible transaction reference digests remain.
 
 For commands received over WhatsApp, Control records the owner chat ID, message ID and send time in its profile data. Pending entries survive a gateway restart. When Hermes processes another observed owner message in that chat, Control drops the timing entry for the previously processed message. The timing records contain no message text.
 

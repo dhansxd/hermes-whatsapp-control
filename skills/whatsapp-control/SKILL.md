@@ -21,8 +21,8 @@ Answer in the owner's language. Resolve references from the conversation and the
 | Request | Tool actions and scope |
 | --- | --- |
 | Send, reply or publish | Use `send_text`, `send_media`, `forward_message` or `post_status`. For a quoted reply, get `quote_id` from `recent_messages` in the same account and chat. |
-| Manage a group | Use `group_metadata` to resolve details, then the requested `group_members` or `group_settings` action. Chatbot mention rules belong to `configure`. |
-| Automatic replies | Use `set_dm_reply` with `chat` and `enabled` for one contact. Inspect `policy` before replacing a list. Preserve unrelated chats and accounts. |
+| Manage a group | Use `group_metadata` to resolve details, then the requested `group_members` or `group_settings` action. Automatic replies always require an actual WhatsApp mention of the receiving account. |
+| Automatic replies | Use `set_dm_reply` with `chat` and `enabled` for one number, saved or unsaved. For several DM exceptions use `configure` with `policy.dm_contact_replies` mapping numbers to false. Use `policy.add_exclude_chats` and `policy.remove_exclude_chats` for groups or senders across chats. `exclude_chats` replaces that whole list. |
 | Persona and style | Use `set_persona` with `instructions` and `chat`, `chats` or `persona_scope` (`dm`, `group`, `all`). Use `account_chats` instead of shared selectors when each account has different targets. Inspect with `get_persona`. Persona changes leave reply permissions intact. |
 | Human takeover | Use `set_handoff` for a human request or a manual DM reply. Use `pauses`, `pause` and `resume` for current pauses. |
 | Reply hours | Use `local_time` and `set_reply_schedule` with `schedule_mode` of `active` or `pause`. Use `chats` or `schedule_scope`. For weekly windows use `weekdays`, `start_time` and `end_time`. |
@@ -39,11 +39,16 @@ For “Di Toko B, balas grup Pelanggan selama dua jam”, resolve the group on T
 {"action":"set_reply_schedule","accounts":["Toko B"],"chats":["102@g.us"],"schedule_mode":"active","duration_seconds":7200}
 ```
 
-## Live product questions
+## Who replies
 
-For a product with a live Telegram source, the WhatsApp chatbot requests a stock check from the main Hermes agent in this profile. Hermes uses its supplier skill, checks the seller, title and variant, and returns fresh facts to the chatbot through Control. Control applies the account's pricing. Only the chatbot replies to the buyer in the original WhatsApp chat. Keep supplier details and cost private. A failed or incomplete check means stock is unverified. Never claim availability or reuse an old quote.
+A group message always needs an actual mention of this account, including replies to ads, follow-ups and scheduled windows. Every eligible DM or group mention gets a response, including greetings. Only a direct request for a person triggers human handoff. Asking about a product, needing Dyra or asking whether this is a bot does not trigger handoff. Native Hermes conversations stay with the built-in WhatsApp gateway for that profile and receiving number. Check `status` for a routing warning. Keep native permissions and pairing unchanged.
 
-To configure this route, use `save_product` with a named source under `product.sources` containing `kind: telegram`, `bot`, `query`, `match` (seller, title, variant) and `fields` (e.g. `{"stock":"stock","cost":"price"}`). Use `set_sales` to select products and chats. For diagnosis, check `products`, the chat's sales scope and `source_status`. Control never runs Telegram scripts. A stock inquiry grants no permission to buy or top up.
+## Product questions and private tasks
+
+- Translate the owner's rule into a source, reader, facts and timing. Use `save_product` with a named source under `product.sources`. Use `access: direct` for ready data or `access: dyra` for a private check by Hermes. Either can refer to the same source. For history, provide a precise reference and instructions to use only the owner's latest relevant statements. A platform name alone does not authorize buying or writing.
+- Map only the needed fields, e.g. `{"stock":"quantity","cost":"cost"}`. Put public custom facts in `product.public`. Use `primary_sources` for per-field priority. A direct source may have an owner-selected `fallback` with Dyra instructions. Use `set_sales` with `product_ids` and a chat or scope. For a whole external catalog use `["*"]` with `lookup`, its fields and optional pricing. Keep cost, seller, private rules and credentials out of replies. Check `source_status` when facts are missing.
+- Only the chatbot answers customers. Route purchases, payment evidence and delivery decisions to Dyra through Control. Use `set_store` to configure owner payment instructions and fulfillment. Use `record_payment` for verified incoming transactions, never for buyer claims. Check `orders` and `process_order` before retrying. Never resend or repurchase on an uncertain result.
+- Use `on_sale: "manual"` for owner-only edits. For a directed write specify `on_sale` with owner instructions, reference and event in `when`. Inspect `update_state` independently of payment and delivery.
 
 ## Model and troubleshooting
 

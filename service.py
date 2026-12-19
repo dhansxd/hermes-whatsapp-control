@@ -593,6 +593,21 @@ class Service:
                     allowed = self.bot.dm_identities(account, *settings.get("dm_allowlist", []))
                     replaced.update(windows.keys() - window_aliases(windows, allowed))
                 settings["dm_reply_windows"] = {jid: rule for jid, rule in windows.items() if jid not in replaced}
+            if normalized.get("dm_contact_replies"):
+                changed = self.bot.dm_identities(account, *normalized["dm_contact_replies"])
+                prior = self.accounts[account].get("dm_contact_replies", {})
+                settings["dm_contact_replies"] = {
+                    **{k:v for k,v in prior.items() if whatsapp_id(k) not in changed},
+                    **settings["dm_contact_replies"],
+                }
+                for target in changed & schedules.keys():
+                    # A later contact choice supersedes an older active window, preserving pauses.
+                    remaining = without_schedule(settings.get("reply_schedules", {}).get(target, {}), "active")
+                    updated = dict(settings.get("reply_schedules", {}))
+                    updated.pop(target, None)
+                    if remaining:
+                        updated[target] = remaining
+                    settings["reply_schedules"] = updated
             updates[account] = settings
         write_json(self.root / "accounts.json", {**self.accounts, **updates})
         for account, settings in updates.items():

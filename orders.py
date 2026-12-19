@@ -101,6 +101,15 @@ class Orders:
         db.execute("""CREATE TABLE IF NOT EXISTS sales_proofs(
             account TEXT, digest BLOB, PRIMARY KEY(digest, account))""")
 
+    def mark_proof_message(self, account, chat, message):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO sales_proofs VALUES(?,?)",
+                            (account, _digest(f"message:{chat}:{message}")))
+
+    def is_proof_message(self, account, chat, message):
+        return self.db.execute("SELECT 1 FROM sales_proofs WHERE account=? AND digest=?",
+                               (account, _digest(f"message:{chat}:{message}"))).fetchone() is not None
+
     def bind_phone(self, account, lid, phone):
         # Attach an unresolved order only on its first known phone mapping.
         with self.db:

@@ -138,7 +138,7 @@ class NativeRoutingTest(ControlFixture):
         self.native.mkdir(parents=True)
         write_json(self.native / "creds.json", {"me": {"id":"15550100109:2@s.whatsapp.net", "lid":"991@lid"}})
         self.enterContext(patch.dict(os.environ, {
-            "HERMES_HOME":str(self.home), "WHATSAPP_ENABLED":"true", "WHATSAPP_DM_POLICY":"allowlist",
+            "HERMES_HOME":str(self.home), "WHATSAPP_MODE":"bot", "WHATSAPP_ENABLED":"true", "WHATSAPP_DM_POLICY":"allowlist",
             "WHATSAPP_ALLOWED_USERS":f"{self.owner},+15550100101", "WHATSAPP_GROUP_POLICY":"disabled",
         }, clear=True))
         self.service.accounts["shop"].update(_identity={"id":self.shop}, dm_mode="all", group_mode="all")
@@ -210,7 +210,7 @@ class NativeRoutingTest(ControlFixture):
         write_json(self.native / "lid-mapping-4321_reverse.json", "15550100101")
         await self.receive("native-alias", "Halo", "4321@lid")
         await self.receive("unknown-lid", "Hi", "4322@lid")
-        os.environ.update(WHATSAPP_DM_POLICY="open", WHATSAPP_ALLOW_ALL_USERS="true")
+        os.environ.update(WHATSAPP_DM_POLICY="open", WHATSAPP_ALLOW_ALL_USERS="true", WHATSAPP_ALLOWED_USERS="*")
         await self.receive("open", "Hi", self.b)
         self.assertEqual([data["chat"] for _,_,data in self.sent], ["4322@lid"])
         self.assertIn("hermes_warning", (await self.service.status())["accounts"]["shop"])
@@ -257,3 +257,22 @@ class NativeRoutingTest(ControlFixture):
         os.environ.pop("WHATSAPP_ALLOWED_USERS")
         await self.receive("reserved", "Private")
         self.assertEqual(await self.call("search_inbox"), [])
+
+    async def test_self_chat_mode_never_claims_an_inbound_guest(self):
+        os.environ["WHATSAPP_MODE"] = "self-chat"
+        await self.receive("self","hello")
+        self.assertEqual(len(self.sent),1)
+        self.assertNotIn("hermes_warning",(await self.service.status())["accounts"]["shop"])
+
+    async def test_native_bridge_open_still_respects_actual_sender_list(self):
+        os.environ.update(WHATSAPP_DM_POLICY="open",WHATSAPP_ALLOW_ALL_USERS="true")
+        await self.receive("unmatched","hello",self.b)
+        self.assertEqual(len(self.sent),1)
+        os.environ["WHATSAPP_ALLOWED_USERS"]="*"
+        await self.receive("native","hello",self.b)
+        self.assertEqual(len(self.sent),1)
+
+    async def test_native_bridge_allows_bare_lid_without_phone(self):
+        os.environ["WHATSAPP_ALLOWED_USERS"]="9351"
+        await self.receive("bare","hello","9351@lid")
+        self.model.assert_not_called()

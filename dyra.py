@@ -12,17 +12,18 @@ def _output(event):
     if event.get("type") != "tool_result" or event.get("is_error"):
         return
     value = event.get("output")
+    terminal = event.get("name") == "terminal"
     if isinstance(value, str):
         try:
             value = json.loads(value)
         except ValueError:
-            return value.strip()
+            return None if terminal else value.strip()
     if isinstance(value, dict):
         if (value.get("error") or value.get("exit_code", 0) != 0
                 or value.get("success") is False or value.get("failed")):
             return
-        if event.get("name") == "terminal":
-            return value.get("output")
+        if terminal:
+            return value.get("output") if value.get("exit_code") == 0 else None
     return value
 
 

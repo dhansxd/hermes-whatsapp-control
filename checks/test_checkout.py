@@ -4,7 +4,7 @@ import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from control_fixture import ControlFixture
 from wa_contact_access_test import dyra
@@ -240,3 +240,30 @@ class CheckoutTest(CheckoutFixture):
                            sender=self.a,self_ids=[me],mentions=[me])
         self.assertEqual(len(self.sent),1)
         self.assertEqual(len(self.tasks),1)
+
+    async def test_group_order_uses_fresh_directory_number_over_old_lid_owner(self):
+        await self.shop()
+        await self.receive("old","Hai",self.lid,sender_alt=self.b)
+        self.sent.clear()
+        await self.receive("new","Beli 2 Voucher Mini",self.group,sender=self.lid,**self.mention)
+        self.assertEqual(self.tasks[-1][1]["chat"],self.a)
+        self.assertEqual([args["chat"] for _,_,args in self.sent],[self.a])
+
+    async def test_new_product_question_and_checkout_with_no_local_catalog_row(self):
+        await self.shop()
+        await self.call("set_sales",sales_scope="all",product_ids=["*"],
+                        lookup={"access":"dyra","fields":{"price":"price"}})
+        self.service.customers.sources.reader=AsyncMock(return_value={"price":9000})
+        self.model.side_effect=[response("lookup","",product="Buku"),response(quantity=1)]
+        await self.receive("buy","Beli Buku")
+        self.assertEqual([name for name,args in self.tasks],["invoice"])
+        self.assertEqual((await self.call("orders"))[0]["total"],9000)
+        self.assertEqual(list(await self.call("products")),["mini"])
+
+    async def test_other_linked_seller_is_not_treated_as_a_buyer(self):
+        await self.shop()
+        self.service.accounts["other"]["_identity"]={"phone":self.a}
+        await self.receive("linked","Beli 2 Voucher Mini")
+        self.assertTrue(self.model.called)
+        self.assertFalse(self.tasks)
+        self.assertEqual(await self.call("orders"),[])

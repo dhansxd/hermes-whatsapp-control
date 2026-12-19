@@ -618,3 +618,19 @@ class FulfillmentTest(CheckoutFixture):
 
     async def test_lost_receipts_recovered_backwards_preserve_latest_remainder(self):
         await self.two_uncertain_purchases(reverse=True)
+
+    async def test_wrong_recipient_from_seller_cannot_release_goods(self):
+        await self.prepare()
+        def mixed(name,args):
+            result=self.seller(name,args)
+            return dict(result,chat=self.b,account="other") if args["action"]=="purchase" else result
+        self.service.customers.sources.dispatch=mixed
+        await self.pay()
+        self.assertFalse(self.sent)
+        self.assertEqual((await self.call("orders"))[0]["state"],"debit_unknown")
+
+    async def test_mismatched_quantity_from_agent_never_debits(self):
+        await self.prepare()
+        self.decisions["purchase"]={"product_id":"other","quantity":99}
+        await self.pay()
+        self.assertEqual(len(self.charged),0)

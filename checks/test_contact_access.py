@@ -1164,3 +1164,10 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         await self.message("second-owner",self.a_lid,alternative=self.b)
         await self.message("original",self.a)
         self.assertEqual([chat for _,chat,_ in self.sends], [self.a_lid,self.a])
+
+    async def test_incremental_unsaved_dm_exceptions_keep_older_numbers(self):
+        self.service.configure(["shop"],{"dm_mode":"all","dm_contact_replies":{self.a:False}},local=True)
+        self.service.configure(["shop"],{"dm_contact_replies":{self.b:False}},local=True)
+        await self.message("first",self.a)
+        await self.message("second",self.b)
+        self.assertFalse(self.sends)

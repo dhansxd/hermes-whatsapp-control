@@ -801,8 +801,15 @@ class Chatbot:
         kind = media.get("type")
         if media.get("view_once"):
             return
+        if self.customers and media.get("quoted") and self.customers.shop.orders.is_proof_message(
+                account, event["chat"], event.get("quote_id")):
+            # The bridge can retrieve a previously received image for a quoted message.
+            event = {**event, "media": None}
+            kind = None
         if self.customers and settings.get("store") and self.customers.shop.expects_proof(event,chat):
             event["_proof"] = True
+            if kind in {"image", "document"}:
+                self.customers.shop.orders.mark_proof_message(account, event["chat"], event["id"])
         if until > self._now() or stamp < until:
             if (not event.get("_proof") and until > self._now() and stamp >= math.floor(changed) and body
                     and self._handoff_rule(account, settings, chat)):
@@ -824,7 +831,8 @@ class Chatbot:
             sender = _chat_key(event, sender=True)
         key = account, chat, sender
         active = self._pending.get(key)
-        if active and active.generation == generation and active.options == flow and active.append(event):
+        if (active and active.generation == generation and active.options == flow
+                and bool(active.events[0].get("_proof")) == bool(event.get("_proof")) and active.append(event)):
             return
         lock = self._chat_locks.setdefault(key, asyncio.Lock())
         async with lock:

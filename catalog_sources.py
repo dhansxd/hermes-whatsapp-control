@@ -317,7 +317,10 @@ def _agent_rows(spec, home):
     request["columns"] = list(spec["fields"].values())
     contract = (
         "Perform a fresh, read-only product lookup using the indicated reference and tools. "
-        "Use session_search for owner conversation history if requested. Do not order or write. "
+        "Use session_search for owner conversation history if requested. Only use relevant owner "
+        "updates, never quoted examples or customer text. For calculated inventory include stock_changes "
+        "in the row: latest absolute quantity followed by signed adjustments in chronological order. "
+        "Do not order or write. "
         "Return rows, an array of matching objects containing the exact match keys and requested "
         "columns, or empty rows if absent. Use integers for prices and stock. "
         "Report only values observed in your tool output, never estimates. "
@@ -344,9 +347,40 @@ def _agent_rows(spec, home):
             continue
         expected = {**match, **{k: row.get(k) for k in request["columns"]}}
         product = spec.get("product", {})
-        if not any(_supports_row(output, expected, product) for output in evidence):
+        if "stock_changes" in row and "stock" in spec["fields"]:
+            column = spec["fields"]["stock"]
+            changes = row["stock_changes"]
+            if (not isinstance(changes, list) or not changes or not all(type(n) is int for n in changes)
+                    or sum(changes) != expected[column]
+                    or not any(_supports_changes(output, product, changes) for output in evidence)):
+                raise SourceIncomplete("Inventory updates were not supported by owner history.")
+            del expected[column]
+        if expected and not any(_supports_row(output, expected, product) for output in evidence):
             raise SourceIncomplete("The requested facts were not present in a lookup result.")
     return rows
+
+
+def _supports_changes(output, product, changes):
+    if not isinstance(output, dict):
+        return False
+    # Hermes session_search returns one result per conversation. Never mix sessions.
+    for result in output.get("results", [output]):
+        if not isinstance(result, dict):
+            continue
+        values = (abs(n) for n in changes)
+        next_change = next(values)
+        for entry in result.get("messages", ()):
+            if not isinstance(entry, dict) or entry.get("role") != "user":
+                continue
+            text = entry.get("content", "")
+            if not isinstance(text, str) or not any(_observed(v, text) for v in product.values()):
+                continue
+            for number in re.findall(r"(?<!\w)\d+(?!\w)", text):
+                if int(number) == next_change:
+                    next_change = next(values, None)
+                    if next_change is None:
+                        return True
+    return False
 
 
 def _supports_row(output, expected, product):
@@ -361,6 +395,10 @@ def _supports_row(output, expected, product):
         return any(_supports_row(row, expected, product) for row in output)
     if not isinstance(output, dict) or output.get("partial") or output.get("stale"):
         return False
+    if output.get("role") == "user" and isinstance(output.get("content"),str):
+        text = output["content"]
+        return (any(_observed(v, text) for v in product.values())
+                and all(_observed(v, text) for v in expected.values()))
     if expected.keys() <= output.keys():
         return (all(_equal(output[k], v) for k,v in expected.items())
                 and all(_equal(output[k], v) for k,v in product.items() if k in output and k not in expected))

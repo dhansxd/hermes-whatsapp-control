@@ -174,3 +174,21 @@ class DynamicFactsTest(ControlFixture):
         await self.receive("s","Stok Kemeja?")
         self.assertEqual(reader.await_count,2)
         self.assertEqual(self.products()[0]["stock"],2)
+
+    async def test_owner_history_updates_can_compute_stock_from_actual_notes(self):
+        spec={"access":"dyra","product":{"name":"Kemeja"},"fields":{"stock":"qty"}}
+        notes={"results":[{"messages":[{"role":"user","content":"Kemeja stoknya sisa 3"},
+                                        {"role":"user","content":"Kemeja tambah 10"}]}]}
+        data={"rows":[{"qty":13, "stock_changes":[3,10]}]}
+        with patch("subprocess.run",return_value=stream(data,notes)):
+            self.assertEqual(await read_source(spec,home=self.root,dispatch=None),{"stock":13})
+        notes["results"][0]["messages"][1]["role"]="assistant"
+        with patch("subprocess.run",return_value=stream(data,notes)):
+            with self.assertRaises(ValueError):
+                await read_source(spec,home=self.root,dispatch=None)
+
+    async def test_incomplete_terminal_event_does_not_support_claim(self):
+        spec={"access":"dyra","fields":{"stock":"qty"}}
+        with patch("subprocess.run",return_value=stream({"rows":[{"qty":8}]},{"output":"qty 8"},"terminal")):
+            with self.assertRaises(ValueError):
+                await read_source(spec,home=self.root,dispatch=None)

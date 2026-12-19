@@ -58,9 +58,13 @@ def from_source(output, order, result, goods):
     return all(output.get(k)==v if k in output else v in output.values() for k,v in expected.items())
 
 
+def wrong_recipient(order, result):
+    return any(key in result and result[key] != order[key] for key in ("account","chat","product_id"))
+
+
 def quote_issue(order, current, quote):
     item, quantity = order["item"], order["quantity"]
-    if (not matches(quote,selection(order)) or
+    if (wrong_recipient(order, quote) or not matches(quote,selection(order)) or
             any(current.get(k)!=item.get(k) for k in ("supplier","sku","variant"))):
         return "selection_changed"
     if quote.get("status") == "out_of_stock" or current.get("availability") in {"sold","out_of_stock"}:
@@ -247,7 +251,7 @@ class Fulfillment:
                                                     "total":quote["total"],"idempotency_key":oid})
             except RuntimeError:
                 return order
-        if (not matches(result,{**requested,"status":"purchased","total":order["quoted_total"]})
+        if (wrong_recipient(order, result) or not matches(result,{**requested,"status":"purchased","total":order["quoted_total"]})
                 or not isinstance(result.get("reference"),str) or not result["reference"].strip()):
             return order
         goods = goods_from(result)

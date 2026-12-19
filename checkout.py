@@ -63,7 +63,9 @@ class Shop:
 
     def buyer(self, event, chat):
         if chat.endswith("@g.us"):
-            return self.bot._resolve_chat(event["account"],_chat_key(event,sender=True))
+            # The group identity and batch stay separate from a former DM alias.
+            # Use a fresh phone for the private invoice or the actual sender JID.
+            return event.get("_policy_phone") or _chat_key(event, sender=True)
         return chat
 
     def offer(self, event, chat, body):
@@ -71,7 +73,7 @@ class Shop:
         group = chat.endswith("@g.us")
         sender = _chat_key(event,sender=True) if group else ""
         private = self.sales(account,self.buyer(event,chat))
-        if not private:
+        if not private or self.customers._excluded(account, chat, event=event):
             return
         rule = self.customers.rule(account,chat,"sales") if group else private
         items = self.customers.products.select(account,chat,sender,rule,body,event.get("_ad"))
@@ -100,7 +102,9 @@ class Shop:
         result, evidence = await asyncio.to_thread(
             dyra.request,self.customers.sources.home,task,payload,contract)
         if (orders.response_issues(result) or result.get("action")!=task
-                or any(result.get(k)!=v for k,v in binding.items())):
+                or any(result.get(k)!=v for k,v in binding.items())
+                or any(k in result and result[k]!=terms[k] for k in
+                       ("product_id","quantity","unit_price","currency","total"))):
             raise dyra.AgentUnavailable("No decision for this order.")
         return result, evidence
 
@@ -240,8 +244,10 @@ class Shop:
         if not report and (media.get("type") not in {"image","document"} or media.get("quoted")):
             return False
         buyer = self.buyer(event,chat)
-        if event.get("_proof") and not self.sales(account,buyer):
+        if event.get("_proof") and (not self.sales(account,buyer) or self.customers._excluded(account,chat,event=event)):
             return False
+        if report:
+            return True
         return any(not o["paid"] or o["id"] in text
                     or event.get("quote_id") and event["quote_id"] == o.get("payment_message_id")
                     for o in self.proof_orders(event,chat))
@@ -266,6 +272,8 @@ class Shop:
         if len(explicit or candidates) != 1:
             if candidates:
                 await self.bot._deliver_text(account,chat,"Bukti ini untuk ID pesanan yang mana?")
+            elif not explicit:
+                await self.bot._deliver_text(account,chat,"Belum ada pesanan yang cocok untuk bukti ini.")
             return
         order = (explicit or candidates)[0]
         data = (image or {}).get("data",b"")
@@ -278,8 +286,11 @@ class Shop:
                     path.write_bytes(data)
                     details.update(path=str(path),mime=mime)
                     if tool := store.get("proof_tool"):
-                        details["reader"] = await self.tool(tool,{"mime":mime,
-                            "data_base64":base64.b64encode(data).decode()})
+                        try:
+                            details["reader"] = await self.tool(tool,{"mime":mime,
+                                "data_base64":base64.b64encode(data).decode()})
+                        except RuntimeError:
+                            details["reader_unavailable"] = True
                 if not current():
                     return
                 result,_ = await self.decide(order,"proof",
@@ -288,7 +299,7 @@ class Shop:
                     "recipient, reference, paid_at (ISO time with zone), status (paid only on success). "
                     "Mark ambiguous or unreadable evidence in fields. Do not settle payments.",
                     expected=self.query(order),**details)
-                fields = result.get("fields")
+                fields = {} if details.get("reader_unavailable") else result.get("fields")
         except (OSError,RuntimeError,ValueError):
             fields = {}
         if not current():

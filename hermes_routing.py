@@ -95,7 +95,7 @@ class NativeWhatsApp:
         if not own:
             return
         env = _profile_env(self.home)
-        if not env:
+        if not env or env("WHATSAPP_MODE", "self-chat") == "self-chat":
             return
         options = self._settings()
         flag = str(env("WHATSAPP_ENABLED", "")).strip().lower()
@@ -142,6 +142,8 @@ class NativeWhatsApp:
         # A current sender/alternate pair wins over a bridge mapping that has not caught up.
         if not any(jid.endswith("@lid") for jid in sender) or not any(jid.endswith("@s.whatsapp.net") for jid in sender):
             peers.update(mapped for jid in sender if (mapped := _mapped(session, jid)))
+        # The native bridge strips WhatsApp domains before matching a bare number or LID.
+        peers.update(_jid(jid.split("@")[0]) for jid in tuple(peers) if jid.endswith("@lid"))
         platform = _entries(env("WHATSAPP_ALLOWED_USERS"))
         direct = _entries(options.get("allow_from", options.get("allowFrom", platform)))
         groups = _entries(options.get("group_allow_from", options.get("groupAllowFrom",
@@ -154,7 +156,7 @@ class NativeWhatsApp:
             if "*" not in allowed and not (allowed & ({chat} if group else peers)):
                 return False
         elif mode == "open":
-            if not group and not (everyone or global_open):
+            if not group and (not (everyone or global_open) or not ("*" in direct or direct & peers)):
                 return False
         elif mode != "pairing":
             return False

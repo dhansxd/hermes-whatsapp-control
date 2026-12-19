@@ -195,3 +195,43 @@ class PaymentBoundaries(CheckoutFixture):
         await self.call("clear_store")
         await asyncio.gather(*list(self.service.jobs))
         self.model.assert_not_called()
+
+    async def test_payment_report_cannot_fall_through_to_guest_image_model(self):
+        await self.image()
+        await self.call("configure",policy={"image_enabled":True})
+        order=await self.make()
+        await self.call("record_payment",order_id=order["id"],receipt=self.receipt(order))
+        self.model.reset_mock()
+        await self.receive("late","sudah saya transfer",media={"type":"image"})
+        await self.receive("group","sudah saya transfer "+order["id"],self.group,
+                           media={"type":"image"},**self.mention)
+        self.model.assert_not_called()
+
+    async def test_unavailable_reader_still_reports_to_agent(self):
+        await self.image(proof_tool="offline")
+        await self.make()
+        await self.receive("proof","sudah transfer",media={"type":"image"})
+        self.assertEqual(self.tasks[-1][0],"proof")
+        self.assertTrue(self.tasks[-1][1]["reader_unavailable"])
+        self.assertFalse((await self.call("orders"))[0]["paid"])
+
+    async def test_proof_before_order_does_not_enter_the_chatbot(self):
+        await self.image()
+        await self.call("configure",policy={"image_enabled":True})
+        await self.receive("early","sudah transfer PRIVATE",media={"type":"image"})
+        self.model.assert_not_called()
+        self.assertNotIn("PRIVATE",str(self.sent))
+
+    async def test_quoted_payment_attachment_never_reaches_guest_even_after_restart(self):
+        await self.image()
+        await self.call("configure",policy={"image_enabled":True})
+        await self.make()
+        await self.receive("slip","sudah transfer",media={"type":"image"})
+        self.start()
+        await self.image()
+        self.model.reset_mock()
+        self.model.return_value=SimpleNamespace(parsed={"action":"reply","text":"Sebentar."})
+        await self.receive("quoted","Gimana?",media={"type":"image","quoted":True},quote_id="slip",
+                           quote_author=self.a)
+        self.assertEqual(len(self.model.await_args.kwargs["input"]),1)
+        self.assertNotIn("PNG",str(self.model.await_args))

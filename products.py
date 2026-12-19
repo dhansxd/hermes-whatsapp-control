@@ -264,7 +264,11 @@ class Products:
                 raise ValueError("Map source fields to public product facts, fee or cost.")
             data["unverified_fields"] = sorted({k for spec in sources.values() for k in spec["fields"]})
             data["source_status"] = {}
+            if previous.get("sources") != sources:
+                data.pop("stock_guard", None)
         if source == "owner":
+            if "stock" in updates:
+                data.pop("stock_guard", None)
             supplied = set(updates) | {"public." + key for key in updates.get("public") or {}}
             missing = set(data.get("unverified_fields", ()))
             if "primary_sources" in updates:
@@ -286,6 +290,12 @@ class Products:
 
     def consume(self, order, remaining):
         """Use the supplier result or move local stock once inside the order transaction."""
+        rule = order["item"].get("on_sale", order["store"].get("on_sale"))
+        if rule == "manual":
+            order["update_state"] = "manual"
+            return
+        if isinstance(rule, dict):
+            order.setdefault("update_state", "pending")
         storage = tuple(order["storage"])
         row = self.db.execute("SELECT data FROM products WHERE account=? AND id=?",storage).fetchone()
         if not row:
@@ -294,6 +304,9 @@ class Products:
         for field in ("supplier","sku","variant"):
             if order["item"].get(field)!=item.get(field):
                 return
+        if item.get("on_sale") != order["item"].get("on_sale"):
+            order["update_state"] = "rule_changed"
+            return
         current = item.get("provenance",{}).get("stock")
         checked = order["stock_check"]
         # Local deductions share the same absolute count. A newer stock reading supersedes it.
@@ -309,6 +322,7 @@ class Products:
             return
         movement = {"source":"purchase","at":time.time(),"base":base,
                     "latest_debit":max(number,previous),"counted_through":covered}
+        before = item.get("stock")
         if number >= previous and type(remaining) is int and remaining>=0:
             item["stock"] = remaining
             movement["counted_through"] = number
@@ -316,6 +330,10 @@ class Products:
             item["stock"] = max(0,item["stock"] - order["quantity"])
         else:
             return
+        order.setdefault("update_state", "local")
+        order["updated_stock"] = item["stock"]
+        if item.get("sources") and before != item["stock"]:
+            item["stock_guard"] = {"previous":before, "current":item["stock"]}
         item.setdefault("provenance",{})["stock"] = movement
         self.db.execute("UPDATE products SET data=? WHERE account=? AND id=?",(json.dumps(item),*storage))
 

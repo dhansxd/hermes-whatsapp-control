@@ -11,7 +11,7 @@ def public(order):
     """Owner status only. Keep receipts, store settings and digital goods private."""
     keys = ("id", "account", "chat", "product_id", "quantity", "unit_price", "total", "currency",
             "created", "state", "paid", "issue", "supplier_reference", "delivery_id", "payment_message_id",
-            "payment_message_status", "delivered_at", "accepted_at")
+            "payment_message_status", "delivered_at", "accepted_at", "update_state")
     result = {k: order[k] for k in keys if isinstance(order.get(k), (str, int, float))}
     if "proof" in order:
         result["proof"] = {k: order["proof"][k] for k in ("status", "issues")}
@@ -216,6 +216,9 @@ class Orders:
             if not inserted.rowcount:
                 raise ValueError("Payment reference already used.")
             order.update(state="paid", paid=True, payment=facts)
+            rule = order["item"].get("on_sale", order["store"].get("on_sale"))
+            if isinstance(rule, dict) and rule.get("when") == "paid":
+                order["update_state"] = "pending"
             if order.get("issue") == "payment_not_verified":
                 del order["issue"]
             return order

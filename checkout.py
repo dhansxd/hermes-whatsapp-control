@@ -39,6 +39,8 @@ class Shop:
         self.orders = orders.Orders(service.db)
         from .fulfillment import Fulfillment
         self.fulfillment = Fulfillment(self)
+        from .inventory import Inventory
+        self.inventory = Inventory(self)
 
     def settings(self, account):
         return self.service.accounts.get(account,{}).get("store",{})
@@ -215,7 +217,11 @@ class Shop:
         token = object()
         self.service.active_plans[token] = {account}
         try:
-            return await self._process(account,oid,receipt)
+            result = await self._process(account,oid,receipt)
+            if result.get("update_state") in {"pending","unknown"}:
+                await self.inventory.due(account, oid)
+                return orders.public(self.orders.get(account,oid))
+            return result
         finally:
             self.service.active_plans.pop(token,None)
 
@@ -245,6 +251,7 @@ class Shop:
                    or (o["paid"] and o["store"].get("auto_buy") is True and o["state"]!="delivered")]
         if pending:
             await asyncio.gather(*pending,return_exceptions=True)
+        await self.inventory.due()
 
     async def watch(self):
         while self.service.is_active():

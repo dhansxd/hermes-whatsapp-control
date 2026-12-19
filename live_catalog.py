@@ -149,6 +149,12 @@ class LiveCatalog:
             for field in selected[name]["fields"]:
                 if field in edited:
                     continue
+                guard = item.get("stock_guard")
+                if guard and field == "stock" and field in values:
+                    if values[field] > guard["current"]:
+                        statuses[name]["status"] = "stock_not_reconciled"
+                        continue
+                    updates["stock_guard"] = None
                 if field not in values:
                     failed.add(field)
                 else:

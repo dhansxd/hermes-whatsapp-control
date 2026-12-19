@@ -8,6 +8,82 @@ from wa_contact_access_test.runtime import BridgeError
 
 
 class FulfillmentTest(CheckoutFixture):
+    async def test_own_file_from_named_source_is_forwarded_exactly_with_no_stock_override(self):
+        await self.shop(fulfillment="Ambil dari dokumen toko")
+        self.order=await self.make()
+        self.sent.clear()
+        self.decisions["prepare"]={"reference":"own-001","file_base64":"YWJj","filename":"file.dat",
+                                   "remaining_stock":99}
+        self.evidence=[{"id":"own-001","data":"YWJj","name":"file.dat"}]
+        received=[]
+        async def transport(op,account,args):
+            if op=="send_media":
+                from pathlib import Path
+                received.append((args["chat"],args["filename"],Path(args["path"]).read_bytes()))
+            return await self.transport(op,account,args)
+        self.service.bridge.call=transport
+        state=await self.pay()
+        self.assertEqual(received,[(self.a,"file.dat",b"abc")])
+        self.assertEqual(state["state"],"accepted")
+        self.assertEqual((await self.call("products"))["mini"]["stock"],3)
+
+    async def test_no_debit_without_dyra_selecting_the_current_quote(self):
+        await self.prepare()
+        self.decisions["purchase"]=None
+        state=await self.pay()
+        self.assertTrue(state["paid"])
+        self.assertFalse(self.charged)
+        self.decisions["purchase"]={"quote_id":"other"}
+        await self.service.customers.shop.due()
+        self.assertFalse(self.charged)
+        del self.decisions["purchase"]
+        self.assertEqual((await self.resume_job())["state"],"accepted")
+        self.assertEqual(len(self.charged),1)
+
+    async def test_no_delivery_without_dyra_releasing_exact_supplier_result(self):
+        await self.prepare()
+        self.decisions["release"]=None
+        state=await self.pay()
+        self.assertEqual(state["state"],"purchased")
+        self.assertEqual(len(self.charged),1)
+        for decision in ({"reference":"wrong"},{"chat":self.b},{"order_id":"wrong"}):
+            self.decisions["release"]=decision
+            await self.service.customers.shop.due()
+            self.assertNotIn("SECRET",str(self.sent))
+        del self.decisions["release"]
+        self.assertEqual((await self.resume_job())["state"],"accepted")
+        self.assertEqual(len(self.charged),1)
+        self.assertEqual(len([msg for msg in self.sent if "SECRET" in str(msg)]),1)
+        self.assertNotIn("SECRET",str(self.tasks))
+
+    async def test_owned_goods_require_dyra_and_source_evidence_without_supplier(self):
+        await self.shop()
+        await self.call("save_product",product_id="mini",product={
+            "supplier":None,"fulfillment":"Ambil dari arsip toko"})
+        self.order=await self.make()
+        self.sent.clear()
+        self.decisions["prepare"]={"reference":"own-001","content":"OWN-SECRET"}
+        self.evidence=[{"success":True}]
+        await self.pay()
+        self.assertNotIn("OWN-SECRET",str(self.sent))
+        self.evidence=[{"reference":"own-001","content":"OWN-SECRET","chat":self.b}]
+        await self.service.customers.shop.due()
+        self.assertNotIn("OWN-SECRET",str(self.sent))
+        self.evidence=[{"reference":"own-001","content":"OWN-SECRET"}]
+        self.decisions["prepare"]["account"]="other"
+        await self.service.customers.shop.due()
+        self.assertNotIn("OWN-SECRET",str(self.sent))
+        del self.decisions["prepare"]["account"]
+        state=await self.resume_job()
+        self.assertEqual(state["state"],"accepted")
+        await self.service.customers.shop.due()
+        self.assertEqual([(a,m["chat"]) for _,a,m in self.sent if "OWN-SECRET" in str(m)],
+                         [("shop",self.a)])
+        self.assertEqual((await self.call("products"))["mini"]["stock"],3)
+        self.assertNotIn("purchase",[task for task,_ in self.tasks])
+        self.assertNotIn("OWN-SECRET",str(state)+str(self.model.await_args_list))
+        self.assertNotIn("arsip toko",str(self.model.await_args_list))
+
     async def transport(self,op,account,args=None):
         if op=="send_result":
             return {"message_id":args["message_id"],"status":"accepted"}

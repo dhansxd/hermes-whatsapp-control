@@ -801,13 +801,13 @@ class Chatbot:
         kind = media.get("type")
         if media.get("view_once"):
             return
+        if self.customers and settings.get("store") and self.customers.shop.expects_proof(event,chat):
+            event["_proof"] = True
         if until > self._now() or stamp < until:
-            if (until > self._now() and stamp >= math.floor(changed) and body
+            if (not event.get("_proof") and until > self._now() and stamp >= math.floor(changed) and body
                     and self._handoff_rule(account, settings, chat)):
                 self._remember(account, chat, ("user", body), stamp=stamp)
             return
-        if self.customers and settings.get("store") and self.customers.shop.expects_proof(event,chat):
-            event["_proof"] = True
         if not body and not (self._media_root and (
                 (event.get("_proof") and kind in {"image", "document"}) or kind == "image" and settings.get("image_enabled")
                 or kind == "voice" and settings.get("voice_enabled", bool(settings.get("stt_command"))))):
@@ -847,7 +847,7 @@ class Chatbot:
         media_note = ""
         if self._media_root:
             try:
-                if event.get("_proof") and not self.customers.shop.sales(event["account"],chat):
+                if event.get("_proof") and not self.customers.shop.expects_proof(event,chat):
                     return "", None, ""
                 if (event.get("_proof") and kind in {"image", "document"}) or kind == "image" and settings.get("image_enabled"):
                     if media.get("unavailable"):
@@ -912,12 +912,13 @@ class Chatbot:
             # Evidence must never fall through to ordinary multimodal chat, even on revocation.
             batch.sending = True
             for source, (text, image, _) in zip(batch.events,contents):
-                if not self.customers.shop.sales(source["account"],chat) or not self._can_answer(batch,chat,aliases):
+                if not source.get("_proof"):
+                    continue
+                if not self.customers.shop.expects_proof(source,chat) or not self._can_answer(batch,chat,aliases):
                     return
-                if source.get("_proof"):
-                    with contextlib.suppress(RuntimeError,OSError):
-                        await self.customers.notify(source,chat,text)
-                    await self.customers.shop.proof(source,chat,image,lambda:self._can_answer(batch,chat,aliases))
+                with contextlib.suppress(RuntimeError,OSError):
+                    await self.customers.notify(source,chat,text)
+                await self.customers.shop.proof(source,chat,image,lambda:self._can_answer(batch,chat,aliases))
             return
         if self.customers and settings.get("sales"):
             body = "\n".join(text for text, _, _ in contents if text)[-_MAX_TEXT:]

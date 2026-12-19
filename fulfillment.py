@@ -1,12 +1,15 @@
-"""Buy against one prepaid supplier account and reconcile each external effect."""
+"""Prepare owner goods or execute Dyra's prepaid purchase and reconcile each external effect."""
 import asyncio
 import base64
+import json
 import time
 from pathlib import Path
 from datetime import datetime
 from weakref import WeakValueDictionary
 
 from .checkout import message_id
+from .dyra import AgentUnavailable
+from .orders import response_issues
 
 
 def selection(order):
@@ -18,6 +21,41 @@ def selection(order):
 
 def matches(result, expected):
     return all(type(result.get(k)) is type(v) and result[k] == v for k,v in expected.items())
+
+
+def instructions(item, store):
+    return item.get("fulfillment") or store.get("fulfillment")
+
+
+def goods_from(result):
+    goods = {k:result[k] for k in ("content","file_base64","filename") if isinstance(result.get(k),str)}
+    if result.get("file_base64"):
+        try:
+            if not base64.b64decode(result["file_base64"],validate=True):
+                return
+        except (ValueError,TypeError):
+            return
+    elif not goods.get("content","").strip():
+        return
+    return goods
+
+
+def from_source(output, order, result, goods):
+    # A successful but unrelated tool invocation cannot supply a digital product.
+    expected = {"reference":result["reference"],**goods}
+    if isinstance(output,str):
+        try:
+            output = json.loads(output)
+        except ValueError:
+            return all(v in output.splitlines() for v in expected.values())
+    if isinstance(output,list):
+        return any(from_source(row,order,result,goods) for row in output)
+    if not isinstance(output,dict) or response_issues(output):
+        return False
+    for k in ("account","chat","order_id","product_id","quantity"):
+        if k in output and output[k] != (order["id"] if k=="order_id" else order[k]):
+            return False
+    return all(output.get(k)==v if k in output else v in output.values() for k,v in expected.items())
 
 
 def quote_issue(order, current, quote):
@@ -49,11 +87,27 @@ class Fulfillment:
     def lock(self, key):
         return self.locks.setdefault(key,asyncio.Lock())
 
+    @staticmethod
+    def automatic(order):
+        return (order["store"].get("auto_buy") is True
+                or bool(instructions(order["item"],order["store"])))
+
+    def current(self, order):
+        item = self.products.get(order["account"],order["product_id"])
+        if not item and order["item"].get("_discovered"):
+            item = order["item"].copy()
+        return item
+
     def allowed(self, order):
         account, chat = order["account"], order["chat"]
         store = self.shop.settings(account)
-        if (order["store"].get("auto_buy") is not True or store.get("auto_buy") is not True
-                or not self.service.is_active() or account in self.service.removing
+        owned = instructions(order["item"],order["store"])
+        if owned:
+            if store.get("auto_buy",True) is not True or instructions(self.current(order),store)!=owned:
+                return False
+        elif order["store"].get("auto_buy") is not True or store.get("auto_buy") is not True:
+            return False
+        if (not self.service.is_active() or account in self.service.removing
                 or self.service.ready.get(account,{}).get("status") != "connected"):
             return False
         bot = self.shop.bot
@@ -97,11 +151,41 @@ class Fulfillment:
                     return order
                 storage = self.products.storage(account,order["product_id"])
                 async with self.lock(("product",storage)):
-                    async with self.shop.customers.sources.menu(order["store"].get("supplier_tool")):
-                        order = await self.purchase(order)
+                    if owned := instructions(order["item"],order["store"]):
+                        order = await self.prepare(order,owned)
+                    else:
+                        async with self.shop.customers.sources.menu(order["store"].get("supplier_tool")):
+                            order = await self.purchase(order)
             if order["state"] in {"purchased","delivery_pending","accepted"}:
                 return await self.deliver(order)
             return order
+
+    async def prepare(self, order, owned):
+        account, oid, key = order["account"],order["id"],order["product_id"]
+        if not self.allowed(order):
+            return order
+        current = self.current(order)
+        if not current or any(current.get(k)!=order["item"].get(k) for k in ("sku","variant")):
+            return await self.issue(order,"selection_changed")
+        storage = self.products.storage(account,key)
+        if (current.get("availability") in {"sold","out_of_stock"} or type(current.get("stock")) is int
+                and current["stock"]-self.orders.reserved(storage)<order["quantity"]):
+            return await self.issue(order,"out_of_stock")
+        try:
+            result, evidence = await self.shop.decide(order,"prepare",
+                "Use the owner's fulfillment instructions to read and release only this paid order's goods. "
+                "Do not buy or modify the source. Return a unique reference from the source and its exact "
+                "content or file_base64 and filename, supported by a tool result for this selection.",
+                fulfillment=owned)
+        except AgentUnavailable:
+            return self.orders.update(account,oid,issue="goods_unavailable")
+        if not self.allowed(order) or current!=self.current(order):
+            return order
+        goods = goods_from(result)
+        if (not goods or not isinstance(result.get("reference"),str) or not result["reference"].strip()
+                or not any(from_source(out,order,result,goods) for out in evidence)):
+            return self.orders.update(account,oid,issue="goods_unavailable")
+        return await self.capture(order,result,goods,owned=True)
 
     async def purchase(self, order):
         account, oid, key = order["account"],order["id"],order["product_id"]
@@ -135,13 +219,26 @@ class Fulfillment:
                 return await self.issue(order,"quote_unavailable")
             if not self.allowed(order) or tool != self.shop.settings(account).get("supplier_tool"):
                 return order
-            current = self.products.get(account,key)
+            current = self.current(order)
             storage = self.products.storage(account,key)
-            if type(current.get("stock")) is int:
-                held = self.orders.reserved(storage)
-                current["stock"] = max(0,current["stock"] - held)
-            if issue := quote_issue(order,current,quote):
+            available = current.copy()
+            if type(available.get("stock")) is int:
+                available["stock"] = max(0,available["stock"] - self.orders.reserved(storage))
+            if issue := quote_issue(order,available,quote):
                 return await self.issue(order,issue)
+            try:
+                decision,_ = await self.shop.decide(order,"purchase",
+                    "Select the exact prepaid quote only for this paid order, seller, variant and quantity. "
+                    "Check stock, original cost including fee and available balance. Return quote_id to "
+                    "instruct Control to execute one purchase. Never top up.",
+                    quote={k:quote[k] for k in (*requested,"quote_id","stock","total","balance","status")},
+                    cost=order["item"]["cost"],fee=order["item"].get("fee") or 0)
+            except AgentUnavailable:
+                return self.orders.update(account,oid,issue="purchase_pending")
+            if (decision.get("quote_id")!=quote["quote_id"] or not self.allowed(order)
+                    or tool!=self.shop.settings(account).get("supplier_tool") or current!=self.current(order)
+                    or storage!=self.products.storage(account,key)):
+                return order
             order = self.orders.reserve(account,oid,
                 quoted_total=quote["total"],stock_check=current.get("provenance",{}).get("stock"),
                 storage=list(self.products.storage(account,key)))
@@ -153,30 +250,33 @@ class Fulfillment:
         if (not matches(result,{**requested,"status":"purchased","total":order["quoted_total"]})
                 or not isinstance(result.get("reference"),str) or not result["reference"].strip()):
             return order
-        content = result.get("content")
-        file = result.get("file_base64")
-        if file:
-            try:
-                if not base64.b64decode(file,validate=True):
-                    return order
-            except (ValueError,TypeError):
-                return order
-        elif not isinstance(content,str) or not content.strip():
+        goods = goods_from(result)
+        if not goods:
             return order
+        return await self.capture(order,result,goods)
+
+    async def capture(self, order, result, goods, *, owned=False):
+        account, oid, key = order["account"],order["id"],order["product_id"]
         # Persist the result, a single stock movement and the ad attribution together.
         with self.orders._edit(account,oid) as latest:
-            if latest["state"] != "debit_unknown":
+            if latest["state"] != ("paid" if owned else "debit_unknown"):
                 return latest
-            if not self.orders.claim_purchase(requested["seller"],result["reference"]):
-                latest["issue"] = "supplier_receipt_conflict"
+            seller = None if owned else order["item"]["supplier"]
+            if not self.orders.claim_purchase(seller,result["reference"]):
+                latest["issue"] = "goods_conflict" if owned else "supplier_receipt_conflict"
                 return latest
-            latest.update(state="purchased",supplier_reference=result["reference"],issue=None,
-                          goods={k:result[k] for k in ("content","file_base64","filename")
-                                 if isinstance(result.get(k),str)})
-            self.products.consume(latest,result.get("remaining_stock"))
+            if owned:
+                latest.update(goods_reference=result["reference"],released=True,
+                              storage=list(self.products.storage(account,key)),
+                              stock_check=self.current(order).get("provenance",{}).get("stock"),
+                              debit_number=self.orders.next_number())
+            else:
+                latest["supplier_reference"] = result["reference"]
+            latest.update(state="purchased",issue=None,goods=goods)
+            self.products.consume(latest,None if owned else result.get("remaining_stock"))
             if latest["source_id"]:
                 self.service.db.execute("INSERT OR IGNORE INTO ad_events VALUES(?,?,?,?,?,?)",
-                    (account,latest["chat"],latest["source_id"],"sale",oid,latest["chat"]))
+                    (account,latest.get("origin",latest["chat"]),latest["source_id"],"sale",oid,latest["chat"]))
         await self.service.cancel_sold_ads(account,key)
         return latest
 
@@ -200,8 +300,20 @@ class Fulfillment:
                 return order
         if not self.allowed(order):
             return order
+        if not order.get("released"):
+            reference = order.get("supplier_reference")
+            try:
+                result,_ = await self.shop.decide(order,"release",
+                    "Release the already purchased result for this paid order by returning its exact "
+                    "reference. Control forwards the stored original unchanged.",
+                    reference=reference,selection=selection(order))
+            except AgentUnavailable:
+                return self.orders.update(account,oid,issue="release_pending")
+            if not reference or result.get("reference")!=reference or not self.allowed(order):
+                return order
         identifier = identifier or message_id()
-        order = self.orders.update(account,oid,state="delivery_pending",delivery_id=identifier)
+        order = self.orders.update(account,oid,state="delivery_pending",delivery_id=identifier,
+                                   released=True,issue=None)
         goods = order["goods"]
         intro = order["store"].get("delivery_text") or order.get("delivery_intro") or f"Pesanan {oid}"
         text = intro + ("\n" + goods["content"] if goods.get("content") else "")

@@ -2,10 +2,12 @@ import asyncio
 import base64
 import json
 import time
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import patch
 
 from control_fixture import ControlFixture
+from wa_contact_access_test import dyra
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 
@@ -15,6 +17,39 @@ def response(action="order", text="Ini rincian pesananmu.", **fields):
 
 
 class CheckoutFixture(ControlFixture):
+    def setUp(self):
+        super().setUp()
+        self.tasks = []
+        self.decisions = {}
+        self.evidence = []
+        self.proofs = []
+        self.enterContext(patch.object(dyra,"request",self.request))
+
+    def request(self, home, task, payload, contract, **kwargs):
+        if home != self.root.parent.parent:
+            raise AssertionError("Wrong Hermes profile")
+        self.tasks.append((task,payload))
+        if task=="proof" and payload.get("path"):
+            self.proofs.append(Path(payload["path"]).read_bytes())
+        result = {k:payload[k] for k in ("account","chat","order_id")}
+        result["action"] = task
+        if task=="invoice":
+            result.update(amount=payload["total"],recipient=payload["store"]["recipient"])
+        if task=="payment":
+            result["reference"] = payload["receipt"]["reference"]
+        if task=="purchase":
+            result["quote_id"] = payload["quote"]["quote_id"]
+        if task=="proof":
+            result["fields"] = payload.get("reader",{})
+        if task=="release":
+            result["reference"] = payload["reference"]
+        if task in self.decisions:
+            change = self.decisions[task]
+            if change is None:
+                raise dyra.AgentUnavailable("offline")
+            result.update(change)
+        return result, self.evidence
+
     async def shop(self, **settings):
         await self.call("configure", policy={"dm_mode":"all", "group_mode":"all"})
         await self.call("save_product", product_id="mini", product={
@@ -39,8 +74,8 @@ class CheckoutTest(CheckoutFixture):
         qr = self.root / "qr.png"
         qr.write_bytes(PNG)
         await self.shop(qris=str(qr))
-        await self.receive("group", "Beli 2 Voucher Mini", self.group, **self.mention)
-        self.assertNotIn("order",self.model.await_args.kwargs["json_schema"]["properties"]["action"]["enum"])
+        await self.receive("group", "Beli 2 Voucher Mini", self.group)
+        self.assertFalse(self.model.called)
         self.assertEqual(self.sent, [])
         order = await self.make()
         self.assertEqual(order["total"],72000)
@@ -89,7 +124,7 @@ class CheckoutTest(CheckoutFixture):
         await self.shop()
         order=await self.make()
         proof=self.receipt(order)
-        self.model.return_value=SimpleNamespace(parsed=proof)
+        self.decisions["proof"]={"fields":proof}
         async def media(op, account, args=None):
             if op=="download_media":
                 path=self.root/"bridge"/"media"/"proof.png"
@@ -101,7 +136,9 @@ class CheckoutTest(CheckoutFixture):
         await self.receive("unrelated","",self.b,media={"type":"image"})
         self.assertEqual(self.model.await_count,1)
         await self.receive("receipt","",media={"type":"image"})
-        self.assertEqual(self.model.await_count,2)
+        self.assertEqual(self.model.await_count,1)
+        self.assertEqual(self.proofs,[PNG])
+        self.assertFalse(Path(self.tasks[-1][1]["path"]).exists())
         state=(await self.call("orders"))[0]
         self.assertFalse(state["paid"])
         self.assertEqual(state["proof"]["status"],"matched")
@@ -128,6 +165,9 @@ class CheckoutTest(CheckoutFixture):
         self.service.customers.sources.dispatch=dispatch
         await self.receive("doc","", media={"type":"document","mime":"application/pdf"})
         self.assertEqual(calls,["read_slip"])
+        self.assertEqual([task for task,_ in self.tasks],["invoice","proof"])
+        self.assertEqual(self.tasks[-1][1]["reader"]["amount"],200)
+        self.assertEqual(self.proofs,[b"%PDF-synthetic"])
         state=(await self.call("orders"))[0]
         self.assertIn("amount",state["proof"]["issues"])
         self.assertFalse(state["paid"])
@@ -145,3 +185,58 @@ class CheckoutTest(CheckoutFixture):
         await self.service.customers.shop.due()
         self.assertCountEqual(calls,[("incoming",o["id"]) for o in [first,second]])
         self.assertEqual([o["id"] for o in await self.call("orders") if o["paid"]],[first["id"]])
+
+    async def test_purchase_goes_to_dyra_with_agreed_terms_before_invoice(self):
+        await self.shop()
+        self.service.customers.products.remember("shop", self.a, "", "mini", "Garansi sebulan")
+        order=await self.make()
+        self.assertEqual([task for task,_ in self.tasks],["invoice"])
+        details=self.tasks[0][1]
+        self.assertEqual((details["order_id"], details["chat"], details["account"]),
+                         (order["id"], self.a, "shop"))
+        self.assertEqual((details["quantity"],details["total"],details["agreement"]),
+                         (2,72000,"Garansi sebulan"))
+        self.assertEqual(details["product"]["variant"],"Mini")
+        self.assertEqual(self.sent[0][2]["chat"],self.a)
+
+    async def test_scoped_discovery_uses_same_dyra_checkout_until_rule_changes(self):
+        await self.shop()
+        shop=self.service.customers.shop
+        item={"name":"Buku","price":17000,"_discovered":True}
+        event=self.event("order","Beli Buku",_catalog_offer=("book",item),
+                         _catalog_rule=shop.sales("shop",self.a))
+        await shop.checkout(event,self.a,"Beli Buku",1,lambda:True)
+        self.assertEqual(len(self.tasks),1)
+        self.assertEqual(self.tasks[0][1]["product_id"],"book")
+        self.assertIn("17.000",self.sent[-1][2]["text"])
+        await self.call("set_sales",sales_scope="all",product_ids=["mini"])
+        await shop.checkout({**event,"id":"again"},self.a,"Beli Buku",1,lambda:True)
+        self.assertEqual(len(self.tasks),1)
+
+    async def test_no_invoice_or_payment_without_dyra_or_for_wrong_recipient(self):
+        await self.shop(payment_tool="incoming")
+        for i,decision in enumerate([None,{"account":"other"},{"recipient":"Supplier"},
+                                     {"amount":1},{"order_id":"old"},{"chat":self.b}]):
+            self.decisions["invoice"]=decision
+            await self.receive(str(i),"Beli 2 Voucher Mini")
+        self.assertNotIn("Bank A",str(self.sent))
+        self.assertFalse(any(o.get("payment_message_id") for o in await self.call("orders")))
+        checked=[]
+        self.service.customers.sources.dispatch=lambda name,args:checked.append(args)
+        await self.service.customers.shop.due()
+        self.assertFalse(checked)
+
+    async def test_mentioned_order_goes_only_to_eligible_group_sender_dm(self):
+        await self.shop()
+        me = "15550100991@s.whatsapp.net"
+        await self.receive("mentioned","Beli 2 Voucher Mini",self.group,
+                           sender=self.b,self_ids=[me],mentions=[me])
+        self.assertEqual([(a,args["chat"]) for _,a,args in self.sent],[("shop",self.b)])
+        self.assertIn("Bank A",self.sent[0][2]["text"])
+        self.assertEqual(self.tasks[0][1]["origin"],self.group)
+        self.assertEqual([o["chat"] for o in await self.call("orders")],[self.b])
+        await self.call("configure", policy={"dm_mode":"off"})
+        await self.receive("blocked","Beli 2 Voucher Mini",self.group,
+                           sender=self.a,self_ids=[me],mentions=[me])
+        self.assertEqual(len(self.sent),1)
+        self.assertEqual(len(self.tasks),1)

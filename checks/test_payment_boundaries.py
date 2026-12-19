@@ -2,11 +2,83 @@ import asyncio
 import base64
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from test_checkout import CheckoutFixture, PNG
+from wa_contact_access_test import dyra
 
 
 class PaymentBoundaries(CheckoutFixture):
+    async def test_group_payment_claim_goes_only_to_originating_buyer_dm(self):
+        await self.image()
+        me="15550100881@s.whatsapp.net"
+        routing=dict(sender=self.b,self_ids=[me],mentions=[me])
+        await self.receive("buy","Beli 2 Voucher Mini",self.group,**routing)
+        self.assertEqual(len(await self.call("orders",chat=self.b)),1)
+        order=(await self.call("orders",chat=self.b))[0]
+        self.sent.clear()
+        self.model.reset_mock()
+        self.decisions["proof"]={"fields":self.receipt(order)}
+        await self.receive("proof","sudah transfer",self.group,media={"type":"image"},**routing)
+        self.assertEqual(self.proofs,[PNG])
+        self.assertEqual(self.tasks[-1][1]["order_id"],order["id"])
+        self.assertFalse(self.model.called)
+        self.assertEqual([msg["chat"] for _,_,msg in self.sent],[self.b])
+        self.service.bot.pause("shop",self.b,3600)
+        await self.receive("paused","sudah transfer",self.group,media={"type":"image"},**routing)
+        self.assertEqual(len(self.proofs),1)
+        self.assertFalse(self.model.called)
+        self.assertEqual(len(self.sent),1)
+
+    async def test_report_with_open_order_stays_private_but_payment_question_is_chat(self):
+        await self.shop()
+        order=await self.make()
+        self.model.return_value=SimpleNamespace(parsed={"action":"reply","text":"Bisa."})
+        await self.receive("q","Bagaimana cara bayar?")
+        self.assertEqual(self.sent[-1][2]["text"],"Bisa.")
+        await self.receive("claim","Sudah saya transfer REF-PRIVATE")
+        self.assertNotIn("REF-PRIVATE",str(self.model.await_args_list))
+        self.assertEqual(self.tasks[-1][0],"proof")
+        self.assertEqual(self.tasks[-1][1]["order_id"],order["id"])
+        self.assertIn("REF-PRIVATE",self.tasks[-1][1]["report"])
+        self.assertFalse((await self.call("orders"))[0]["paid"])
+
+    async def test_changed_price_while_dyra_works_blocks_outdated_invoice(self):
+        await self.shop()
+        loop = asyncio.get_running_loop()
+        def reprice(*args,**kwargs):
+            result=self.request(*args,**kwargs)
+            asyncio.run_coroutine_threadsafe(
+                self.call("save_product",product_id="mini",product={"price":9000}),loop).result(2)
+            return result
+        self.enterContext(patch.object(dyra,"request",reprice))
+        await self.receive("buy","Beli 2 Voucher Mini")
+        self.assertNotIn("72.000",str(self.sent))
+        self.assertEqual(self.tasks[0][0],"invoice")
+
+    async def test_merchant_receipt_requires_dyra_decision_for_that_payment(self):
+        await self.shop(payment_tool="incoming")
+        a=await self.make()
+        self.service.customers.sources.dispatch=lambda *_: self.receipt(a)
+        for decision in (None,{"reference":"different"},{"account":"other"},{"action":"review"}):
+            self.decisions["payment"]=decision
+            await self.service.customers.shop.due()
+            self.assertFalse((await self.call("orders"))[0]["paid"])
+        del self.decisions["payment"]
+        await self.service.customers.shop.due()
+        self.assertTrue((await self.call("orders"))[0]["paid"])
+
+    async def test_owner_payment_record_awaits_dyra_across_restart(self):
+        await self.shop()
+        a=await self.make()
+        self.decisions["payment"]=None
+        await self.call("record_payment",order_id=a["id"],receipt=self.receipt(a))
+        self.assertFalse((await self.call("orders"))[0]["paid"])
+        self.start()
+        del self.decisions["payment"]
+        await self.service.customers.shop.due()
+        self.assertTrue((await self.call("orders"))[0]["paid"])
+
     async def image(self, **options):
         await self.shop(**options)
         async def bridge(op,account,args=None):

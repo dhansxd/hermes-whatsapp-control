@@ -7,11 +7,11 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from control_fixture import ControlFixture
+from test_checkout import CheckoutFixture
 from test_contact_access import PLUGIN
 
 
-class OwnerPathTest(ControlFixture):
+class OwnerPathTest(CheckoutFixture):
     async def test_authenticated_control_actions_reach_the_worker_without_a_reviewer(self):
         sender = self.owner + "@s.whatsapp.net"
         session = dict(PLATFORM="whatsapp", CHAT_TYPE="dm", CHAT_ID=sender, USER_ID=sender,

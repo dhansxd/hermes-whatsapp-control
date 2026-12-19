@@ -82,6 +82,13 @@ def _check(order, fields, *, evidence=False):
     return facts, issues
 
 
+def merchant_receipt(order, receipt):
+    facts, issues = _check(order, receipt)
+    if issues:
+        raise ValueError("Payment mismatch: " + ", ".join(issues))
+    return facts
+
+
 class Orders:
     def __init__(self, db):
         self.db = db
@@ -105,7 +112,7 @@ class Orders:
         self.db.execute("DELETE FROM sales_orders WHERE account=?", (account,))
         self.db.execute("DELETE FROM sales_proofs WHERE account=?", (account,))
 
-    def create(self, account, chat, message_id, product_id, item, quantity, store, *, source_id=""):
+    def draft(self, account, chat, message_id, product_id, item, quantity, store, *, source_id=""):
         key = account, chat, message_id
         lookup = "SELECT data FROM sales_orders WHERE account=? AND chat=? AND message_id=?"
         row = self.db.execute(lookup, key).fetchone()
@@ -116,16 +123,23 @@ class Orders:
             raise ValueError("An order needs a positive quantity and unit price in rupiah.")
         if stock is not None and quantity > stock:
             raise ValueError("Insufficient stock.")
-        order = {
+        return {
             "id": uuid.uuid4().hex, "account": account, "chat": chat, "message_id": message_id,
             "product_id": product_id, "item": item, "quantity": quantity, "unit_price": price,
             "total": price * quantity, "currency": "IDR", "created": int(time.time()),
             "store": store, "source_id": source_id, "state": "awaiting_payment", "paid": False,
         }
+
+    def create(self, *args, **kwargs):
+        return self.record(self.draft(*args, **kwargs))
+
+    def record(self, order):
+        key = order["account"], order["chat"], order["message_id"]
         with self.db:
             self.db.execute("""INSERT INTO sales_orders VALUES(?,?,?,?,?)
                 ON CONFLICT(account,chat,message_id) DO NOTHING""", (order["id"], *key, json.dumps(order)))
-            return json.loads(self.db.execute(lookup, key).fetchone()[0])
+            return json.loads(self.db.execute(
+                "SELECT data FROM sales_orders WHERE account=? AND chat=? AND message_id=?", key).fetchone()[0])
 
     def get(self, account, order_id):
         row = self.db.execute("SELECT data FROM sales_orders WHERE account=? AND id=?",
@@ -148,12 +162,15 @@ class Orders:
         token = _digest(json.dumps([seller, reference.strip()]))
         return bool(self.db.execute("INSERT OR IGNORE INTO used_purchases VALUES(?)",(token,)).rowcount)
 
+    def next_number(self):
+        number, = self.db.execute("""INSERT INTO debit_sequence VALUES(1,1)
+            ON CONFLICT(id) DO UPDATE SET number=number+1 RETURNING number""").fetchone()
+        return number
+
     def reserve(self, account, order_id, **details):
         # Sequence follows the debit request, independent of the wall clock or response order.
         with self._edit(account,order_id) as order:
-            number, = self.db.execute("""INSERT INTO debit_sequence VALUES(1,1)
-                ON CONFLICT(id) DO UPDATE SET number=number+1 RETURNING number""").fetchone()
-            order.update(state="debit_unknown",issue=None,debit_number=number,**details)
+            order.update(state="debit_unknown",issue=None,debit_number=self.next_number(),**details)
             return order
 
     def reserved(self, storage):
@@ -206,9 +223,7 @@ class Orders:
     def payment(self, account, order_id, receipt):
         """Record a merchant-side transaction, including one received before a proof."""
         with self._edit(account, order_id) as order:
-            facts, issues = _check(order, receipt)
-            if issues:
-                raise ValueError("Payment mismatch: " + ", ".join(issues))
+            facts = merchant_receipt(order, receipt)
             if order["paid"]:
                 return order
             digest = _digest(facts["reference"])
@@ -219,6 +234,7 @@ class Orders:
             rule = order["item"].get("on_sale", order["store"].get("on_sale"))
             if isinstance(rule, dict) and rule.get("when") == "paid":
                 order["update_state"] = "pending"
+            order.pop("pending_receipt",None)
             if order.get("issue") == "payment_not_verified":
                 del order["issue"]
             return order

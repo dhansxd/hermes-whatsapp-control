@@ -32,7 +32,7 @@ Setiap contoh merupakan perintah tersendiri. Pemilik bisa memilih beberapa tujua
 ## Perilaku yang harus dipertahankan
 
 - Hermes memahami perintah pemilik. WhatsApp Control langsung menjalankan tindakan yang dipilih Hermes dan melaporkan hasilnya. Tidak ada pemeriksaan maksud oleh LLM kedua, format kalimat wajib, atau konfirmasi ulang untuk perintah yang jelas.
-- Persona hanya mengatur cara chatbot menjawab. Memasang, mengubah, atau menghapus persona tidak mengaktifkan balasan otomatis, mengirim pesan, mengubah jadwal, mengubah syarat mention, atau membatalkan jeda setelah balasan manual.
+- Persona mengatur cara chatbot menjawab di cakupan yang dipilih pemilik. Instruksi global maupun khusus tidak menentukan kelayakan pesan untuk dibalas. Setiap pesan grup yang memicu balasan wajib memuat mention akun penerima. Memasang, mengubah atau menghapus persona tidak mengaktifkan balasan, mengirim pesan, mengubah jadwal, atau membatalkan jeda. Ikuti [izin balas dan pengambilalihan](2026-12-19-whatsapp-control-sales-prd.md#22-semua-kecuali-dan-pemicu-balasan).
 - Akun yang hanya memiliki instruksi lama tetap berperilaku seperti sebelumnya. Pengaturan persona tersimpan saat gateway dimulai ulang atau plugin diperbarui.
 - Riwayat tetap terpisah per akun dan chat. Model hanya menerima instruksi yang berlaku untuk percakapan itu. Chatbot tetap memakai model yang dipilih di Hermes tanpa akses ke alat atau memori pemilik.
 - Fitur ini tidak mengubah percakapan pemilik dengan Hermes, kode inti Hermes, pairing, maupun WhatsApp Live.
@@ -68,5 +68,5 @@ Hermes memilih aksi tool dari perintah pemilik. Ketiga aksi dapat memakai `chat`
 2. Kirim pesan simulasi dari Rina lewat DM dan grup Toko. Ulangi DM dengan nomor dan ID WhatsApp (LID) yang terverifikasi milik Rina. Pastikan hasil konsisten di DM dan tetap terpisah dari grup serta akun lain.
 3. Periksa bahwa instruksi bahasa yang eksplisit berlaku walaupun bahasa pesan masuk berbeda. Periksa juga jalur balasan teks saat gambar tidak dapat diproses.
 4. Terapkan contoh tumpang tindih pada mode bertingkat dan terpisah. Cocokkan persona yang ditampilkan Hermes dengan instruksi yang diterima model, lalu hapus pengaturan khusus dan periksa hasilnya kembali.
-5. Atur persona saat balasan mati, di luar jadwal, saat grup mewajibkan mention, dan selama jeda manual. Pastikan chatbot tetap diam jika pesan tidak memenuhi aturan yang berlaku.
+5. Atur persona saat balasan mati, di luar jadwal, di grup dengan dan tanpa mention akun penerima, dan selama jeda manual. Pastikan chatbot tetap diam jika pesan tidak memenuhi aturan yang berlaku.
 6. Bandingkan konfigurasi lama dengan versi kandidat pada skenario yang sama. Uji penyimpanan setelah restart dan pembaruan. Catat commit, lingkungan, hasil pengujian lama dan baru, serta batas pengujian di [rencana utama](2026-12-03-whatsapp-control.md).

@@ -29,9 +29,11 @@ Use PRD §2. In `checks/test_chatbot.py` and `checks/test_contact_access.py` add
 
 ### Task 3. Reply flow and owner actions
 
+**Historical result, superseded on 19 December 2026.** The [current reply rules](2026-12-19-whatsapp-control-sales-prd.md#22-semua-kecuali-dan-pemicu-balasan) require a real mention of the receiving account for every group reply. The owner withdrew the option for the model to choose silence. Keep the existing DM handoff when a customer asks to speak to the owner. The checked items below record the earlier implementation.
+
 Use PRD §3. Test two senders in one group, a same-sender burst with text, image and voice, recording or composing with timeout, changed input during generation, interrupted multi-part reply, silent completion and replay. Preserve existing group access, scopes and media fallback.
 
-- [x] In `chatbot.py` and `service.py` support opt-in bounded batching, read and composing signals, optional pacing and multiple text parts. Keep pending work scoped by account, chat and sender. Check eligibility and interruption before every part. Support a model choice to stay silent. Avoid sending a suffix twice.
+- [x] In `chatbot.py` and `service.py` support opt-in bounded batching, read and composing signals, optional pacing and multiple text parts. Keep pending work scoped by account, chat and sender. Check eligibility and interruption before every part. The previous version allowed the model to choose silence. Avoid sending a suffix twice.
 - [x] In `bridge.mjs` and `__init__.py` expose available presence, read, owner reaction and sent text edit operations. Use actual Baileys message keys, existing owner receipts and honest errors for unavailable targets. Keep automatic reactions and guest media sending out of scope.
 - [x] Add bridge fixtures to `checks/test_bridge.mjs`, run `python -m unittest discover -s checks -k flow -v` and both full suites. Commit.
 

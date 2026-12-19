@@ -4,7 +4,7 @@
 
 [Rencana utama](2026-12-03-whatsapp-control.md) · [PRD persona manual](2026-12-18-chatbot-persona-prd.md) · [Video pengantar](https://www.tiktok.com/@share_info_repo/video/7716553299939396870) · [Kode WACrew yang ditinjau](https://github.com/sumioshi/wacrew/tree/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc)
 
-Pemilik ingin mengelola percakapan pribadi dan jualan dari DM Hermes. Dalam chat sehari-hari, chatbot perlu memahami rangkaian pesan dan memberi ruang saat pemilik mengambil alih. Dalam jualan, pemilik perlu tahu siapa yang menunggu dan produk mana yang ditanyakan, termasuk ketika pembeli mengutip iklan lama.
+Pemilik mengelola percakapan pribadi dan jualan dari sesi Hermes yang memiliki akses Control. Dalam chat sehari-hari, chatbot perlu memahami rangkaian pesan dan memberi ruang saat pemilik mengambil alih. Dalam jualan, pemilik perlu tahu siapa yang menunggu dan produk mana yang ditanyakan, termasuk ketika pembeli mengutip iklan lama.
 
 Dokumen ini menyimpan usulan awal dan referensi riset. Bagian “Saat ini” menggambarkan kode sebelum pengerjaan. Delapan tahap diterapkan pada cabang Control menggunakan kode sendiri. Semua contoh memakai data rekaan. Lihat [panduan penggunaan](../../layanan-pelanggan.md) serta [hasil uji dan batasnya](2026-12-03-whatsapp-control.md#control-delivery).
 
@@ -14,7 +14,7 @@ Dokumen ini menyimpan usulan awal dan referensi riset. Bagian “Saat ini” men
 | --- | --- | --- |
 | [1. Persona manual](#1-persona-manual) | Memilih gaya balasan untuk tiap percakapan | PRD Control yang sudah ada |
 | [2. Pengambilalihan](#2-pengambilalihan-dan-kelanjutan-percakapan) | Menangani pelanggan sendiri tanpa disela dan tanpa kehilangan kesepakatan | Control, WACrew, dan usulan baru |
-| [3. Cara membalas](#3-cara-membalas-pesan) | Menjawab satu rangkaian pesan secara utuh | Adaptasi WACrew dan pilihan diam |
+| [3. Cara membalas](#3-cara-membalas-pesan) | Menjawab satu rangkaian pesan secara utuh | Adaptasi WACrew dan pengaturan ritme |
 | [4. Gaya tulis](#4-gaya-tulis-dari-pesan-pemilik) | Mengurangi kebutuhan menulis persona dari nol | Adaptasi WACrew untuk bahasa pemilik |
 | [5. Kotak masuk](#5-pelanggan-yang-menunggu) | Menemukan pelanggan dan pertanyaan yang terlewat | Antrean, label, dan catatan WACrew |
 | [6. Pengetahuan produk](#6-produk-dan-informasi-pelanggan) | Memberi jawaban berdasarkan data jualan yang berlaku | Usulan Control dengan referensi memori WACrew |
@@ -27,7 +27,11 @@ Dokumen ini menyimpan usulan awal dan referensi riset. Bagian “Saat ini” men
 - Pertahankan kode inti Hermes, profil yang digunakan, pairing, pemilihan model, akun default, koneksi ulang, dan pengelolaan plugin melalui Hermes. WhatsApp Live tetap terpisah.
 - Pertahankan kebijakan balas per akun, kontak dan grup, pengecualian, mention, jadwal, serta jeda manual. Perubahan persona tidak membuka akses balas. Riwayat tetap terpisah per akun dan chat.
 - Chatbot tamu saat ini menjawab dengan teks tanpa tool dan tanpa memori pemilik. Reaksi atau pengiriman media otomatis memerlukan pembahasan tersendiri. Pemilik tetap bisa memerintahkan pengiriman manual.
-- Gunakan DM Hermes yang ada. Panel web, server MCP, kantor virtual, dan pemasangan WACrew tidak termasuk usulan. Mode konfirmasi bawaan WACrew dan aturan penolakan teksnya tidak dibawa ke Control.
+- Gunakan sesi Hermes yang ada. Panel web, server MCP, kantor virtual, dan pemasangan WACrew tidak termasuk usulan. Mode konfirmasi bawaan WACrew dan aturan penolakan teksnya tidak dibawa ke Control.
+
+### Revisi penerima balasan, 19 Desember 2026
+
+Target terbaru ada di [aturan percakapan per akun](2026-12-19-whatsapp-control-sales-prd.md#21-siapa-yang-menjawab). DM yang dilayani Hermes bawaan pada nomor yang sama tetap ditangani Hermes. Semua nomor yang berhak menghubunginya diperhitungkan. Chatbot tidak menyela atau mengirim pesan pairing. Memilih semua DM mencakup nomor tersimpan dan nomor baru. Pemilik bisa langsung mengecualikan satu atau beberapa nomor meski belum tersimpan dan belum pernah mengirim DM. Nomor lain yang belum tersimpan tetap dilayani. Pemilik dapat mengecualikan grup atau anggota. Setiap balasan otomatis di grup wajib dipicu mention WhatsApp kepada akun penerima. Instruksi global, per nomor dan per grup tetap mengatur isi jawaban. Periksa [hasil simulasi](2026-12-19-sales-delivery.md#penentuan-penjawab) sebelum menganggap fitur tersebut lengkap.
 
 ## 1. Persona manual
 
@@ -62,11 +66,11 @@ Dokumen ini menyimpan usulan awal dan referensi riset. Bagian “Saat ini” men
 | Pengirim masih mengetik atau merekam | Gunakan sinyal yang tersedia. Jika informasi baru masuk, sesuaikan jawaban sebelum dikirim. Ketika sinyal hilang, percakapan tetap bisa berlanjut. | [vigia.ts](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/src/humano/vigia.ts#L59-L73), [gateway.ts](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/src/whatsapp/gateway.ts#L905-L918) |
 | Ritme balasan | Bahas tanda sudah dibaca, indikator mengetik, satu atau beberapa gelembung pesan, serta jeda sesuai persona. | [baloes.ts](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/src/humano/baloes.ts), [latencia.ts](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/src/humano/latencia.ts), [presenca.ts](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/src/humano/presenca.ts) |
 | Reaksi dan koreksi | Atas perintah pemilik, beri 👍 pada pesan tertentu atau edit teks yang sudah dikirim jika WhatsApp masih mengizinkan. | [sendReaction dan editText](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/src/whatsapp/gateway.ts#L383-L405), [pemilihan pesan](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/web/lib/reagir-alvo.ts) |
-| Percakapan selesai | Setelah “makasih” dan 👍, chatbot bisa memilih diam. Pilihan yang dibahas mencakup teks, reaksi, diam, atau handoff. | Usulan baru. [Deteksi percakapan selesai](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/web/lib/caixa-de-entrada.ts#L107-L162) merupakan referensi untuk antrean. |
+| Keputusan membalas | Gunakan izin nomor, grup, jadwal dan jeda yang berlaku. Chatbot tidak memilih diam berdasarkan topik atau dugaan percakapan selesai. Pertahankan pengenalan permintaan langsung untuk bicara dengan pemilik. | [Pengambilalihan DM](#2-pengambilalihan-dan-kelanjutan-percakapan) |
 
-**Contoh penerimaan.** Dua orang mengirim pesan berurutan dalam grup. Pertanyaan mereka tetap terpisah. Jika pemilik menyela setelah bagian pertama dikirim, bagian kedua dibatalkan dan bagian pertama tidak dikirim ulang.
+**Contoh penerimaan.** Dua orang masing-masing me-mention akun yang sama di grup. Pertanyaan mereka tetap terpisah. Pesan berikutnya tanpa mention tidak memicu balasan. Jika pemilik menyela setelah bagian pertama dikirim, bagian kedua dibatalkan dan bagian pertama tidak dikirim ulang.
 
-**Untuk dibahas.** Kapan rangkaian dianggap selesai? Apakah persona menentukan pemecahan pesan, tanda sudah dibaca, penggunaan emoji dan kapan cukup diam?
+**Untuk dibahas.** Kapan rangkaian dianggap selesai? Apakah persona menentukan pemecahan pesan, tanda sudah dibaca, dan penggunaan emoji?
 
 ## 4. Gaya tulis dari pesan pemilik
 
@@ -96,7 +100,7 @@ Pola yang dicatat di [tells.ts](https://github.com/sumioshi/wacrew/blob/bbbd9f91
 
 ## 6. Produk dan informasi pelanggan
 
-Rincian lanjutan ada di [PRD penjualan otomatis](2026-12-19-whatsapp-control-sales-prd.md). Audit tersebut membedakan fungsi katalog dan statistik iklan yang tersedia dari rencana verifikasi pembayaran, pembelian ke pemasok dan pengiriman hasil ke pembeli.
+Ikuti [pemisahan informasi dari transaksi](2026-12-19-whatsapp-control-sales-prd.md#4-dari-pertanyaan-sampai-produk-diterima). Akses langsung hanya memberikan informasi publik. Pesanan dan bukti pembayaran diteruskan ke Dyra pada kedua jalur baca. Sesudah Dyra memastikan lunas dan menyediakan barang untuk pemesan itu, chatbot meneruskan hasil melalui Control.
 
 **Usulan baru.** Pemilik bisa mengelola informasi produk lewat Hermes. Contoh untuk kendaraan meliputi nama, tahun, warna, jarak tempuh, kondisi, harga, lokasi, ketersediaan, foto, dan video. Pisahkan informasi yang boleh dipakai untuk menjawab pembeli dari harga modal, catatan pemasok, keuntungan, dan batas negosiasi internal.
 
@@ -104,11 +108,11 @@ Rincian lanjutan ada di [PRD penjualan otomatis](2026-12-19-whatsapp-control-sal
 - Saat pembeli meminta foto, pemilik tetap dapat mengirimkannya melalui Control. Opsi chatbot mengirim media produk secara otomatis akan memperluas perilaku teks yang berlaku sekarang.
 - Pemilik dapat meminta pemberitahuan untuk situasi tertentu, misalnya pembeli siap COD, ingin membayar DP, atau sudah sampai di lokasi. Bedakan pernyataan pelanggan dari pembayaran yang telah diverifikasi.
 
-**Contoh penerimaan.** Dua kendaraan serupa memiliki harga berbeda. Pembeli menanyakan unit hitam. Jawaban memakai data unit hitam. Harga modal tidak masuk ke konteks chatbot. Ketika unit terjual, pertanyaan berikutnya memakai status terbaru.
+**Contoh penerimaan.** Dua kendaraan serupa memiliki harga berbeda. Pembeli menanyakan unit hitam. Jawaban memakai data unit hitam. Harga modal tidak masuk ke konteks chatbot. Bila pemilik memilih pembaruan otomatis saat terjual, pertanyaan berikutnya memakai status terbaru.
 
 **Referensi.** [memory.ts](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/web/lib/memory.ts#L6-L23) memberi contoh catatan yang dikurasi per percakapan. Gunakan gagasan pemisahan konteksnya. Memori pribadi Hermes tetap milik pemilik. [Panduan penjualan WACrew](https://wacrew.com.br/en/whatsapp-automation-for-ecommerce/) menjelaskan batas dukungan produk. Katalog dan keterkaitan dengan iklan merupakan usulan Control.
 
-**Untuk dibahas.** Dari mana harga dan stok diperbarui? Apa yang dilakukan chatbot bila informasi belum tersedia, dan kapan pembeli perlu ditangani langsung oleh pemilik?
+**Keputusan pemilik.** Aturan sumber, pembaca, pembaruan otomatis atau manual, dan tujuan penulisan bisa berubah lewat Hermes. Bila informasi yang diperlukan belum siap, chatbot meminta bantuan Dyra sesuai arahan pemilik. Pengambilalihan oleh manusia tetap mengikuti aturan tersendiri.
 
 ## 7. Iklan grup dan Status
 
@@ -118,16 +122,16 @@ Rincian lanjutan ada di [PRD penjualan otomatis](2026-12-19-whatsapp-control-sal
 | --- | --- |
 | Materi iklan tersimpan | “Simpan foto, video dan deskripsi ini sebagai Vario Hitam.” Gunakan kembali materi melalui perintah untuk grup atau Status. |
 | Kumpulan tujuan | “Posting Vario Hitam ke kumpulan Jual Beli Jember besok pagi.” Kumpulan dapat berisi grup atau kontak pilihan. Tujuan yang sama hanya menerima satu kiriman untuk operasi tersebut. |
-| Balas khusus iklan | “Di grup ini hanya layani yang membalas iklanku.” Simpan hubungan akun, grup, dan ID pesan iklan dengan produk agar tetap tersedia setelah restart. Saat pembeli mengutip iklan dan hanya menulis “Masih ada?”, gunakan produk yang dirujuk. Obrolan lain tetap berjalan tanpa balasan bot. |
+| Balas khusus iklan | “Di grup ini hanya layani yang membalas iklanku.” Simpan hubungan akun, grup, dan ID pesan iklan dengan produk agar tetap tersedia setelah restart. Saat pembeli mengutip iklan dan me-mention akun toko sambil bertanya “Masih ada?”, gunakan produk yang dirujuk. Obrolan lain tetap berjalan tanpa balasan bot. |
 | Grup ramai | Saat Rina bertanya, ketikan Dika tidak menghentikan jawaban untuk Rina. Jika Rina menambahkan informasi, perbarui jawaban. Jika pemilik mengambil alih, ikuti kebijakan yang dipilih. |
 | Perubahan harga dan stok | “Vario Hitam terjual, hentikan semua jadwal iklannya.” Batalkan jadwal terkait yang belum berjalan. Jawaban atas iklan lama memakai status terbaru. Bedakan materi yang sudah terbit dari kiriman yang masih terjadwal. |
 | Statistik per iklan | “Iklan mana yang paling banyak ditanyakan?” Bedakan jumlah balasan, pembeli unik, dan penjualan yang benar-benar tercatat. Tampilkan hanya hubungan yang bisa ditelusuri. |
 
-**Contoh penerimaan.** Pasang dua iklan di grup yang sama. Setelah cache berakhir dan gateway dimulai ulang, kutipan atas iklan pertama tetap merujuk produk pertama. Obrolan umum dan kutipan iklan orang lain tidak memicu balasan khusus iklan. Jika hubungan pesan dan produk tidak diketahui, jangan menebak produk dari kiriman terakhir.
+**Contoh penerimaan.** Pasang dua iklan di grup yang sama. Setelah cache berakhir dan gateway dimulai ulang, kutipan dengan mention akun toko atas iklan pertama tetap merujuk produk pertama. Obrolan umum dan kutipan iklan orang lain tidak memicu balasan khusus iklan. Jika hubungan pesan dan produk tidak diketahui, jangan menebak produk dari kiriman terakhir.
 
 **Referensi.** [mapper.ts](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/src/whatsapp/mapper.ts#L520-L535) membaca isi dan pengirim kutipan. [perfil.ts](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/src/humano/perfil.ts#L130-L157) memilih anggota yang sedang dilayani. [vigia.ts](https://github.com/sumioshi/wacrew/blob/bbbd9f91d87735eded9fe4374cf98cf0878cf1cc/src/humano/vigia.ts#L33-L73) mengatur interupsi. [Laporan dan perbaikan grup ramai #219](https://github.com/sumioshi/wacrew/pull/219) menjelaskan kasus pesan yang terus tertunda. Pemetaan iklan ke produk, kumpulan tujuan, dan statistik merupakan usulan baru.
 
-**Untuk dibahas.** Apakah hanya kutipan langsung yang membuka percakapan atau juga pertanyaan lanjutan pembeli yang sama? Bagaimana aturan ini berinteraksi dengan mention dan jadwal grup? Jika harga berubah, apakah materi terjadwal mengikuti harga terbaru atau mempertahankan salinan awal?
+Kutipan iklan dan setiap pertanyaan lanjutan di grup wajib menyebut akun toko dengan mention WhatsApp. Pengecualian dan jadwal grup tetap berlaku. **Untuk dibahas.** Jika harga berubah, apakah materi terjadwal mengikuti harga terbaru atau mempertahankan salinan awal?
 
 ## 8. Tindak lanjut dan laporan
 

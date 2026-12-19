@@ -1,6 +1,90 @@
 # Pelaksanaan penjualan WhatsApp Control
 
-Acuan [PRD penjualan](2026-12-19-whatsapp-control-sales-prd.md) §7. Titik awal `f74130f`, pemasangan `5a80cef`. Gunakan worktree Control. Pertahankan API lama, akun, akses, jadwal, profil, data dan jalur Baileys. Jangan ubah Hermes atau plugin lain. Pakai data, penyedia dan transaksi simulasi. Perintah jelas langsung berlaku. Setiap tahap memakai tes pembanding, tes gagal sebelum perbaikan, pemeriksaan regresi, peninjauan dan commit.
+**Revisi 19 Desember 2026 · Audit selesai, perubahan perilaku belum diterapkan.** Acuan terbaru ada di [PRD §2–5](2026-12-19-whatsapp-control-sales-prd.md#2-pemisahan-akun-dan-aturan-toko). Daftar centang lama di bawah bagian riwayat hanya membuktikan pekerjaan terdahulu.
+
+## Audit perombakan
+
+**Tujuan.** Satu penjawab untuk setiap pesan. Chatbot melayani informasi dan meneruskan transaksi. Dyra memproses setiap pembelian dan menentukan hasil yang boleh diserahkan. Pemilik dapat mengubah aturan di Hermes tanpa mengganti kode untuk tiap toko.
+
+**Lingkup.** Arsip Git Control `f35304e` cocok dengan commit plugin terpasang. Pembanding `8b05f57` mendahului perubahan pembaca Telegram. Hermes lokal `bfc3c81caa`. Periksa hanya konfigurasi dan hubungan identitas yang diperlukan. Jangan salin nomor, ID asli, data sesi atau kredensial ke repo. Tidak mengubah instalasi, izin, kontak, data pelanggan atau kode Hermes.
+
+### Penentuan penjawab
+
+1. [Adapter Control](../../../adapter.py) menjalankan perangkat Baileys sendiri. [Pesan masuk](../../../service.py#L259) mencapai worker terpisah. Diamnya Hermes, urutan kedatangan pesan dan jeda setelah balasan manual tidak menentukan siapa yang seharusnya menjawab.
+2. [Pengaturan bot](../../../service.py#L241) membentuk `_owner_exclusions` dari `owner` dan `owner_chat`. [Pemeriksaan balasan](../../../chatbot.py#L453) juga mengabaikan identitas sendiri dan akun tertaut. Tidak ditemukan pembacaan kebijakan WhatsApp bawaan di jalur itu. [Otorisasi tool](../../../__init__.py#L235) mengatur siapa yang boleh mengendalikan Control. Menambahkan pengirim ke daftar yang tidak dibalas chatbot tidak boleh menambah pemilik tool.
+3. Pada Hermes pembanding, `plugins/platforms/whatsapp/adapter.py` dan `gateway/platforms/whatsapp_common.py` memilih kebijakan profil serta daftar efektif dari konfigurasi atau lingkungan. `gateway/platforms/access_policy_mixin.py` memeriksa DM dan grup. `gateway/whatsapp_identity.py` menghubungkan nomor dan LID pada sesi terkait. `gateway/authz_mixin.py` dan `gateway/run_inbound.py` menentukan otorisasi lanjutan, termasuk pairing yang disetujui, serta perilaku DM tak berizin. Lolos pemeriksaan awal belum membuktikan bahwa agen akan menjawab.
+4. Membaca `WHATSAPP_ALLOWED_USERS` saja tidak mencakup prioritas konfigurasi, perubahan akses, grup dan alias. Mengamati pesan yang sudah masuk ke Hermes saja bisa terlambat. Pada permukaan `PluginContext` yang ditinjau belum ditemukan satu fungsi publik yang memberi putusan lengkap untuk pesan dari perangkat lain. Sebelum memilih cara menghubungkan keduanya, buktikan data efektif yang tersedia untuk profil dan akun penerima, termasuk saat Control berdiri sendiri. Jangan menebak dari label QR atau jeda waktu. Hindari ketergantungan pada metode internal Hermes dan pertahankan upstream.
+
+**Uji tambahan A1–A7.** Hasil kedua arsip sama untuk akun dan pesan rekaan. Gunakan [ControlFixture](../../../checks/control_fixture.py), model dan transport simulasi. Untuk pemeriksaan awal Hermes gunakan `WhatsAppBehaviorMixin._should_process_message` dengan dua pengirim DM terpilih, mode grup Hermes mati dan akun penerima yang sama. Uji hanya keputusan penerimaan adaptor dan efek Control. Tidak ada pengiriman oleh Hermes asli.
+
+| ID | Langkah reproduksi | Hasil aktual |
+| --- | --- | --- |
+| A1 | Buka seluruh DM, kirim dari pemilik, nomor kedua di daftar Hermes dan nomor asing. | Pemilik lolos penerimaan Hermes, Control diam. Nomor kedua lolos penerimaan Hermes dan memicu satu panggilan model serta satu kiriman Control. Nomor asing ditolak adaptor dan menerima satu balasan Control. |
+| A2 | Saat model sedang menyusun balasan, tambahkan pengirim ke `exclude_chats`. Ulangi dengan perubahan daftar lingkungan Hermes saja. | Pengecualian Control menghentikan pengiriman. Perubahan daftar Hermes masih menghasilkan satu kiriman. |
+| A3 | Kecualikan kontak tersimpan dan grup. Kirim dari kontak itu melalui nomor atau LID dengan nomor pendamping. Uji grup terlarang dengan mention, grup lain dengan dan tanpa mention, lalu matikan syarat mention. | Pengecualian biasa bekerja. Pada grup lain, tanpa mention 0, mention akun 1, tanpa syarat mention 1. Kontak dalam `exclude_chats` juga diam sebagai anggota grup. Daftar lama berlaku lintas DM dan grup. |
+| A4 | Aktifkan satu DM lewat `set_dm_reply`, lalu kecualikan kontak lewat `configure`. Ulangi dengan izin satu jam yang masih aktif. | Keduanya mengirim satu balasan. Di [urutan izin](../../../chatbot.py#L473) keputusan kontak dan jendela waktu bisa dikembalikan sebelum memperhitungkan pengecualian. Arah sebaliknya, membuka kembali satu DM setelah pengecualian lama, memang didukung [tes lama](../../../checks/test_contact_access.py#L988). |
+| A5 | Kecualikan grup, lalu kirim pembaruan `exclude_chats` berisi kontak saja. Kirim lagi ke grup semula. | [Penggabungan pengaturan](../../../service.py#L540) mengganti daftar penuh. Grup lama menerima balasan. Pertahankan arti penggantian daftar eksplisit dan bedakan instruksi menambah, menghapus satu atau mengganti semua. |
+| A6 | Aktifkan semua DM, mulai tanpa riwayat alias, kirim LID tunggal tanpa nomor pendamping. Direktori simulasi memetakan LID ke kontak yang dikecualikan. Ulangi untuk pemilik. | Masing-masing memicu satu balasan. [Pencarian identitas](../../../chatbot.py#L713) tidak selalu terjadi sebelum keputusan awal. Uji ini menyuntikkan peristiwa langsung ke worker. [Bridge](../../../bridge.mjs#L494) dapat melengkapi nomor bila mengetahuinya. |
+| A7 | Mulai dengan buku kontak kosong dan semua DM aktif. Sebelum pesan pertama, nonaktifkan satu nomor internasional lewat `set_dm_reply` dengan `enabled=false`. Muat ulang layanan. Kirim dari nomor itu dan nomor baru lainnya. Ulangi dengan `exclude_chats`. | Pada kedua jalur, nomor yang dikecualikan mendapat 0 balasan, nomor lain 1. Di grup terbuka, pengirim yang sama mendapat 1 balasan lewat aturan DM saja, 0 lewat pengecualian lintas chat. LID disertai nomor dan LID yang sudah dikenali mendapat 0. Saat pesan pertama hanya membawa LID yang belum terhubung ke nomor, kedua jalur masih membalas 1 kali. |
+
+**Perilaku lama yang diganti.** Pada versi yang diaudit, [pengaturan](../../../settings.py#L33) menerima `require_mention=false` secara umum atau per grup. [Chatbot](../../../chatbot.py#L503) dapat membalas tanpa mention dan [opsi diam](../../../chatbot.py#L935) dapat menyerahkan keputusan membalas kepada model. Keduanya bertentangan dengan [aturan terbaru pemilik](2026-12-19-whatsapp-control-sales-prd.md#22-semua-kecuali-dan-pemicu-balasan). Hasil grup tanpa mention pada A3, A5 dan A7 adalah bukti perilaku lama. Saat menguji izin anggota atau pengecualian grup pada kandidat, sertakan mention akun penerima agar penolakan karena tidak ada mention tidak menutupi kegagalan aturan lain.
+
+**Perilaku yang dipertahankan.** [Persona per sasaran](../../../chatbot.py#L403) dan [pengambilalihan DM](../../../chatbot.py#L925) sudah tersedia. Filter kutipan iklan yang dipilih pemilik tetap memerlukan mention di grup. [Pelacakan pelanggan](../../../customers.py#L111) dapat berjalan sebelum keputusan balas. Pisahkan perintah Hermes dari permintaan pelanggan juga di jalur ini, tanpa menghapus fungsi pencatatan pilihan pemilik.
+
+### Informasi, pesanan dan stok
+
+| ID | Jejak audit | Hasil dan dampak |
+| --- | --- | --- |
+| B1 | [Pemilihan](../../../products.py#L321), [penyegaran](../../../customers.py#L173), [pemanggilan](../../../live_catalog.py#L41) | Pada `f35304e`, produk belum tercatat mendapat nol kandidat. Pertanyaan harga lokal memicu dua sumber stok simulasi. Pemilihan stok utama baru berlaku setelah keduanya dibaca. |
+| B2 | [Permintaan agen](../../../catalog_sources.py#L301), [skill](../../../skills/whatsapp-control/SKILL.md) | Hanya jalur Telegram memanggil agen profil. Permintaan berisi bot, kueri, pencocokan dan kolom. Jalur `hermes` memanggil alat. Dalam simulasi, hasil model yang sesuai bentuk dan identitas diterima setelah terminal sukses dengan keluaran tak terkait. Keberhasilan alat saja tidak membuktikan asal fakta. |
+| B3 | [Informasi untuk model](../../../products.py#L46), [harga](../../../products.py#L29) | Simulasi mengubah stok 9 menjadi 3 tanpa mengganti harga atau garansi. Atribut kustom di tingkat atas tersimpan tetapi tidak masuk ke konteks, atribut sederhana di `specs` diteruskan. Kalkulasi bawaan terbatas pada harga tetap, tambahan dan persentase. Belum ada jalur umum meminta Dyra mengambil arahan dari riwayat pemilik. |
+| C1 | [Aksi model](../../../chatbot.py#L980), [pembuatan pesanan](../../../checkout.py#L112), [pemeriksaan](../../../checkout.py#L222), [pembelian](../../../fulfillment.py#L106) | Di kedua arsip, [FulfillmentTest](../../../checks/test_fulfillment.py) dengan produk siap baca, pembelian otomatis dan penerimaan sintetis menghasilkan satu pesanan. Dua kali `shop.due()` memicu pemeriksaan penerimaan, penawaran, satu pembelian dan satu kiriman berstatus `accepted`. Tidak ada tugas agen Dyra di jalur ini. Alat merchant dipanggil langsung. Status itu belum membuktikan penerimaan perangkat. |
+| C2 | [Bukti](../../../chatbot.py#L890), [pencocokan](../../../orders.py#L184), [penyerahan](../../../fulfillment.py#L183) | Kedua arsip memisahkan bukti dari percakapan biasa. Namun tanpa `proof_tool`, [pembaca gambar](../../../checkout.py#L188) masih memakai model `whatsapp_control.chatbot` dengan skema `whatsapp_payment_proof`. Dalam [uji gambar](../../../checks/test_checkout.py#L88), hasil `matched` tetap menghasilkan `paid=False`. Alihkan pemeriksaan ke Dyra. Pertahankan pemisahan bukti dan status lunas, referensi pembayaran, kontrol duplikat, pemulihan setelah koneksi putus dan pengiriman berkas utuh. [Pilihan toko](../../../checkout.py#L56) sekarang memakai DM dan tujuan pembayaran. Pembelian pemasok serta penyerahan terkait `auto_buy`. Perlu jalur hasil dari Dyra untuk barang milik sendiri, tanpa pembelian pemasok. |
+| D1 | [Perubahan stok](../../../products.py#L258), [pembaca eksternal](../../../catalog_sources.py#L209) | Pada `f35304e` dengan Sheets simulasi, baca 10, catat pembelian dua unit, stok internal 8. Baca ulang sumber yang masih 10, stok kembali 10. Ganti sumber menjadi B, hasil 15. Penggantian sumber sudah bisa dilakukan per produk. Belum ada penulisan balik umum sesuai aturan maupun pilihan untuk mempertahankan stok manual setelah pembelian. |
+
+### Bukti pengujian audit
+
+Arsip Git bersih di macOS arm64. Gunakan HOME dan HERMES_HOME sementara, dependensi Node lokal dan SQLite terisolasi. Jalankan `python -B -m unittest discover -s checks`, `node --check bridge.mjs` dan `node --test checks/test_bridge.mjs`. Pengujian tambahan di tabel memakai fixture sementara, belum ditambahkan ke suite repo.
+
+| Revisi | Python 3.12.15 | Python 3.14.9 | Node 22.23.5 | Simulasi tambahan |
+| --- | --- | --- | --- | --- |
+| `8b05f57` | Tidak diulang | 353 lulus | Tidak diulang | A1–A7, C1, C2 |
+| `f35304e` | 354 lulus | 354 lulus | Sintaks lulus, 24 lulus | A1–A7, B1–B3, C1, C2, D1 |
+
+**Pemeriksaan tambahan setelah perubahan aturan grup.** Pada Python 3.14.9, delapan tes terarah lulus pada masing-masing arsip. Enam mencakup cakupan persona, izin, pengambilalihan dan mode mention. Dua tes mendokumentasikan opsi yang ditarik pemilik, yaitu [pengecualian mention per grup](../../../checks/test_chatbot.py#L139) dan [pilihan diam model](../../../checks/test_flow.py#L236). Simpan bukti pembanding ini dan perbarui ekspektasi yang memang berubah saat implementasi. Tetap uji pemisahan grup, larangan balasan ganda dan pengambilalihan.
+
+Semua angka di atas membuktikan kondisi pembanding. Tidak ada kandidat kode baru, koneksi ke toko, pengiriman WhatsApp, penagihan atau pembelian nyata.
+
+### Cara menghubungkan chatbot dengan Dyra
+
+**Usulan teknis untuk diuji.** Gunakan satu cara untuk meminta bantuan agen di profil aktif. Bandingkan dengan pemanggilan profil yang sudah ada di [pembaca katalog](../../../catalog_sources.py#L301). Memanggil alat terdaftar lewat `dispatch_tool` cukup untuk pembacaan langsung yang dipilih pemilik, tetapi tidak dengan sendirinya menjalankan tugas Dyra. Memasukkan pesan ke percakapan pemilik juga belum membuktikan hasil bisa kembali ke pemesan tanpa balasan ganda.
+
+| Permintaan | Yang diberikan kepada Dyra | Hasil yang kembali ke Control |
+| --- | --- | --- |
+| Informasi | Kebutuhan pembeli, atribut yang kurang, instruksi pemilik dan sumber yang relevan. Untuk riwayat chat, Dyra dapat memakai kemampuan pencarian sesi Hermes. | Fakta yang diizinkan untuk pelanggan dan status pemeriksaan. Simpan keterangan internal terpisah. |
+| Transaksi | Rujukan pesanan, rincian yang disepakati dan bukti pada jalur privat. | Keputusan Dyra, status serta barang yang ditujukan ke pesanan itu jika sudah lunas dan siap. Kirim melalui jalur pengiriman yang sudah ada tanpa meneruskan barang ke model bahasa. |
+| Perubahan data | Peristiwa yang dipilih, rujukan transaksi, tujuan dan perubahan yang diminta. | Keterangan apakah data sudah berubah. Jangan menganggap permintaan yang terkirim sebagai penulisan yang berhasil. |
+
+Control mempertahankan hubungan permintaan dengan akun, percakapan, pembeli dan pesanan asal. Uji hasil terlambat, datang terbalik, ganda dan salah tujuan. Gunakan catatan pesanan serta tanda terima yang ada. Tidak perlu menjadikan format sumber, nama pemasok, proses terminal atau percakapan tertentu sebagai syarat universal.
+
+## Urutan perombakan
+
+Kerjakan setelah ada permintaan implementasi. Untuk tiap tahap, jadikan skenario di bawah tes tetap. Jalankan dahulu di `f35304e` untuk menunjukkan kegagalan dan perilaku yang sudah benar. Bandingkan dengan kandidat, catat commit, lingkungan, hasil dan batas uji. Jangan menghapus tes lama agar suite lulus.
+
+- [ ] **1. Pisahkan percakapan.** Di `adapter.py`, `service.py` dan `chatbot.py` hubungkan keputusan per profil, akun penerima, chat dan pengirim sebelum memulai respons. Periksa keputusan ini lagi setelah menunggu dan sebelum mengirim, termasuk ketika memulihkan transaksi. Buktikan sumber identitas dan kebijakan efektif menggunakan Hermes pembanding. Perluas `checks/test_hermes_sessions.py` dan `checks/test_contact_access.py` dengan A1, A2 dan A6. Kedua nomor langsung ke Hermes menghasilkan nol panggilan model tamu, katalog, checkout dan kiriman Control. Uji tambah, cabut, restart, akun Control berbeda, profil lain, gateway tidak dikonfigurasi, alias lama atau berpindah, grup dan hak tool yang tidak berubah.
+- [ ] **2. Terapkan pilihan penerima.** Di `settings.py`, `service.py`, `chatbot.py` dan `customers.py` pertahankan izin lama yang tidak bertentangan. Perbarui cakupan yang diminta saja. Uji A3–A5 dan A7 di `checks/test_contact_access.py`, `checks/test_chatbot.py` dan `checks/test_flow.py`. Untuk “semua DM kecuali nomor ini”, gunakan izin per nomor tanpa perlu mencari nama kontak. Uji beberapa nomor yang belum disimpan, nomor lain yang tetap dilayani, perubahan buku kontak dan muat ulang. Periksa cara memperoleh nomor dari LID sebelum balasan pertama. Jika pasangan identitas tidak tersedia, catat keterbatasan tanpa menebak atau mengecualikan semua nomor baru.
+  - [ ] **Grup.** Tanpa mention yang menunjuk akun penerima, pastikan nol panggilan model, pencarian produk, indikator mengetik dan kiriman, termasuk pesan lanjutan, pesan dalam satu rangkaian, kutipan iklan, teks nama biasa, mention anggota lain, grup baru dan jadwal aktif. Dengan mention valid, hanya akun yang disebut dan diizinkan yang menjawab. Uji juga anggota dan grup yang dikecualikan, serta perubahan izin sebelum kirim.
+  - [ ] **Konfigurasi lama.** Uji `require_mention=false` global dan per grup serta `allow_silent=true`, termasuk setelah restart. Pada kandidat, nilai lama tidak boleh menghapus kewajiban mention atau membuat chatbot memilih diam. Perbarui skema tool, petunjuk skill dan skenario lama yang secara eksplisit mengandalkan kedua opsi itu. Pertahankan perintah manual dan posting terjadwal.
+  - [ ] **Izin dan pengambilalihan.** DM yang diizinkan tidak memerlukan mention. Uji sapaan, ucapan terima kasih, pertanyaan produk dan pesan biasa tanpa penilai relevansi atau pilihan acak. Bedakan “Ini bot?” dari “Saya ingin bicara langsung dengan pemilik”. Uji satu penutup bila diatur, jeda, lanjut, dan kontak lain yang tetap dilayani. Jangan memicu pengambilalihan hanya karena perlu bantuan Dyra.
+  - [ ] **Instruksi.** Uji [delapan cakupan persona](2026-12-18-chatbot-persona-prd.md#cakupan-yang-diminta) di `checks/test_contact_access.py`, termasuk daftar gabungan dan beberapa akun. Instruksi spesifik mengatur jawaban tanpa membuka izin atau melewati mention. Pertahankan perintah pemilik.
+- [ ] **3. Hubungkan kebutuhan informasi ke Dyra.** Di `products.py`, `catalog_sources.py`, `live_catalog.py`, `customers.py` dan `chatbot.py` pisahkan sumber, instruksi, fakta publik, pembaca dan waktu baca. Uji B1–B3 di `checks/test_sales_catalog.py`, `checks/test_catalog_sources.py` dan `checks/test_live_catalog.py`. Tambahkan riwayat pemilik, garansi toko, sumber yang diganti saat menunggu, dua pembeli bersamaan dan alat nonterminal. Hanya informasi yang diminta boleh memicu pencarian. Lihat [matriks sumber](#tahap-3-sumber-informasi-produk).
+- [ ] **4. Serahkan transaksi ke Dyra.** Di `chatbot.py`, `checkout.py`, `orders.py` dan `fulfillment.py` bedakan permintaan informasi, pesanan, bukti dan hasil untuk pemesan. Uji C1–C2 di `checks/test_checkout.py`, `checks/test_payment_boundaries.py` dan `checks/test_fulfillment.py`. Pada kedua jalur baca, permintaan beli dan bukti sampai ke Dyra. Uji bahwa gambar bukti tidak masuk ke model chatbot, bukti cocok tetap berbeda dari pembayaran lunas dan bukti saja tidak memicu pengiriman. Tanpa hasil Dyra tidak terjadi checkout pemasok atau penyerahan. Uji bukti salah, dua nilai sama, pembayaran belum pasti, barang sendiri, pembelian bersaldo, DM privat dari grup, hasil salah akun, jeda saat debit dan pemulihan. Satu hasil untuk satu pemesan tanpa memasukkan isinya ke model tamu.
+- [ ] **5. Perbarui sumber sesuai instruksi.** Di `products.py`, `live_catalog.py` dan `fulfillment.py` kaitkan perubahan dengan ID transaksi dan aturan pemilik. Uji D1 di `checks/test_live_catalog.py` dan `checks/test_fulfillment.py`. Untuk stok 10 dan dua unit terjual, manual tetap 10 sampai perintah pemilik, otomatis menjadi 8 pada tujuan yang dipilih. Uji nilai pemasok yang sudah 8, penulisan gagal atau respons hilang, penjualan serentak, pembacaan lama, pengaturan harga terpisah, dan hasil setelah restart. Jangan mengulang pembelian untuk memperbaiki penulisan.
+- [ ] **6. Periksa seluruh alur.** Selaraskan permukaan tool di `__init__.py`, skill bawaan, README dan panduan dengan perilaku yang telah diuji. Jalankan kedua suite Python dan bridge dari arsip bersih. Ulangi instalasi, pembaruan, disable, enable dan pemulihan pada profil simulasi. Pertahankan pairing, model chatbot, DM Hermes, izin per akun, penjadwalan, iklan, status, pengiriman eksplisit dan riwayat setiap akun. Pastikan tidak ada konfirmasi tambahan atau aturan bisnis khusus platform.
+
+## Riwayat enam tahap terdahulu
+
+Tahap awal merujuk [PRD penjualan](2026-12-19-whatsapp-control-sales-prd.md#tahapan-terdahulu-yang-menjadi-pembanding). Titik awal `f74130f`, pemasangan `5a80cef`. Gunakan worktree Control. Pertahankan API lama, akun, akses, jadwal, profil, data dan jalur Baileys. Jangan ubah Hermes atau plugin lain. Pakai data, penyedia dan transaksi simulasi. Perintah jelas langsung berlaku. Setiap tahap memakai tes pembanding, tes gagal sebelum perbaikan, pemeriksaan regresi, peninjauan dan commit.
 
 ### Task 1. Akun dan tujuan
 
@@ -13,10 +97,32 @@ Acuan [PRD penjualan](2026-12-19-whatsapp-control-sales-prd.md) §7. Titik awal 
 - [x] Uji C, D, E, H, J dan L. Perluas products.py dan customers.py dengan katalog privat dan bersama, tautan per akun, SKU dan varian, biaya dan harga per akun, garansi dan atribut publik. Pertahankan ID serta minat dan perjanjian yang ada. Cegah kebocoran modal dan data privat.
 - [x] Hubungkan aksi pemilik di __init__.py, settings.py dan service.py. Batalkan atau perbarui jawaban yang menjadi usang di chatbot.py tanpa mengulang efek. Uji perubahan stok 5 ke 0, harga baru, interupsi, kutipan dan produk tak dikenal.
 
-### Task 3. Sumber dinamis
+### Tahap 3. Sumber informasi produk
 
-- [x] Koreksi jalur Telegram setelah `8b05f57`. Versi lama menguji pemanggilan skrip pemasok oleh plugin. Uji pengganti harus melewati agen utama Hermes sebelum chatbot mendapat data publik dan mengirim satu balasan. Cakupan meliputi kegagalan agen, penjual dan varian yang berbeda, serta ketiadaan hasil pencarian. Pembacaan langsung melalui skrip Telegram di plugin tidak diperbolehkan.
-- [x] Hubungkan permintaan produk sesuai sumber yang dipilih ke kemampuan Hermes. Uji sumber Telegram dengan simulasi antrean, kegagalan, pemeriksaan waktu dan hasil per varian. Sambungkan berkas lokal dan cloud dengan pemetaan atribut, penyegaran langsung dan berkala. Buktikan lewat event DM dan uji tidak ada pembelian.
+**Temuan pada `f35304e`.** [Pembaca katalog](../../../catalog_sources.py) memilih cara membaca berdasarkan jenis sumber. Berkas, Sheets, Drive dan pemanggilan alat terdaftar menggunakan pembaca otomatis. Hanya pilihan Telegram yang memulai tugas agen utama. Jalur itu mengharuskan bot, kueri, penjual, judul, varian dan hasil dari terminal. [Pemilihan produk](../../../products.py) berawal dari daftar yang sudah tersimpan. [Pembaruan katalog](../../../customers.py) berjalan untuk produk yang cocok sebelum chatbot menyusun jawaban. Karena itu, uji stok satu pemasok belum membuktikan kebebasan memilih cara pencarian atau kemampuan mencari barang yang belum tersimpan.
+
+**Pembanding 19 Desember 2026.** Arsip bersih `f35304e` di macOS arm64 lulus 354 tes pada masing-masing Python 3.12.15 dan 3.14.9 serta 24 tes Node 22.23.5. Perilaku yang dipertahankan mencakup profil dan pairing, harga per akun, katalog bersama, data privat, jadwal, interupsi dan satu balasan ke chat asal. Konfigurasi lama yang meminta Dyra memeriksa Telegram harus tetap berfungsi. Angka ini berlaku untuk versi lama.
+
+**Catatan pembahasan sumber**
+
+1. Pemilik memilih sumber, pembaca, pemicu dan tujuan pembaruan secara terpisah. Gunakan contoh perintah sehari-hari dalam [PRD bagian 3](2026-12-19-whatsapp-control-sales-prd.md#3-sumber-dan-cara-memperoleh-informasi-produk).
+2. Bahas cakupan katalog eksternal. Bila pemilik menunjuk satu toko, apakah semua barang di toko itu bisa dicari tanpa dicatat satu per satu? Bagaimana jika pemilik hanya ingin menawarkan produk tertentu?
+3. Tentukan kapan hasil pencarian hanya dipakai untuk jawaban saat ini dan kapan boleh disimpan untuk dipakai lagi. Bahas apa yang berlaku jika pemilik tidak menentukan pilihan tersebut.
+4. Cocokkan kebutuhan dengan pembaca dan alat yang sudah tersedia. Catat kebutuhan akses yang benar-benar belum tersedia per sumber. Hindari menetapkan daftar platform, format, nama alat atau kolom wajib untuk semua kasus.
+
+**Kriteria untuk kandidat yang akan dibuat**
+
+| Yang dibandingkan | Bukti yang dicari |
+| --- | --- |
+| Sumber sama, cara berbeda | Spreadsheet yang sama bisa dibaca otomatis tanpa tugas Dyra, lalu diperiksa Dyra saat pemilik mengubah cara pengecekan. |
+| Cara sama, sumber berbeda | Ganti sumber dari berkas lokal ke layanan cloud, situs, API atau platform lain yang tersedia. Aturan pembacaan, harga dan akun lain tetap berlaku. |
+| Permintaan ke Dyra | Uji melalui kemampuan Hermes yang sesuai, termasuk sumber yang tidak memakai terminal, bot, penjual atau varian. Pastikan hasil kembali ke chatbot yang meminta dan hanya chatbot itu yang membalas. |
+| Beberapa fakta | Harga lokal dan stok dari Dyra. Pertanyaan harga saja tidak memicu cek stok. Pertanyaan keduanya menghasilkan satu jawaban. |
+| Waktu dan kegagalan | Uji pembaruan manual, berkala dan saat ditanya. Bedakan stok nol, hasil tidak ditemukan dan sumber gagal. Hindari klaim stok dari data kedaluwarsa atau penggantian sumber di luar aturan pemilik. |
+| Isolasi dan pengambilalihan | Dua pelanggan dari akun berbeda menanyakan barang yang sama. Harga, data privat, riwayat dan tujuan balasan tetap sesuai. Bila pemilik mengambil alih saat menunggu, balasan otomatis lama tidak terkirim. |
+| Katalog dan izin | Mengubah sumber tidak mengaktifkan chatbot, mengubah izin DM atau grup, atau memicu pembelian. Aturan konfigurasi lama tidak berubah diam-diam. |
+
+Catat bukti untuk tiap kasus berupa sumber yang digunakan, apakah Dyra dipanggil, informasi yang diterima chatbot, tujuan dan jumlah balasan. Gunakan contoh sintetis dan bedakan uji simulasi dari akses nyata. Lengkapi kasus produk yang belum tercatat dan penyimpanan hasil setelah keputusan diskusi dibuat.
 
 ### Task 4. Pesanan dan pembayaran
 
@@ -30,7 +136,7 @@ Acuan [PRD penjualan](2026-12-19-whatsapp-control-sales-prd.md) §7. Titik awal 
 
 - [x] Bandingkan arsip bersih dan paket terpasang, uji lifecycle Hermes dalam profil terisolasi dengan data simulasi. Catat commit, lingkungan, uji gagal dan berhasil serta batas uji nyata. Perbarui petunjuk penggunaan. Jaga profil aktif tetap utuh.
 
-## Kandidat akhir di work/whatsapp-control
+## Riwayat pengujian kandidat di work/whatsapp-control
 
 **Revisi kode yang diuji** · `4247bea765754cbb070aa2bda3a7885e980fafd4` · 19 Desember 2026 WIB. Seluruh pemeriksaan di bawah lulus dari arsip Git bersih. Tidak ada pemasangan ke profil aktif atau publikasi GitHub dalam pengujian ini.
 

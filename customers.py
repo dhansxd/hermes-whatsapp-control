@@ -43,13 +43,14 @@ class Customers:
 
     def _excluded(self, account, chat, sender=None, event=None):
         event = event or {}
-        peers = {sender}
+        peers = {sender, event.get("_policy_phone")}
         if not event.get("manual_group"):
             peers.update((event.get("sender"), event.get("sender_alt")))
         ids = (_identities(peers) if chat.endswith("@g.us")
                else self.bot.dm_identities(account, chat, *peers))
         protected = _identities(self.bot._settings_for(account).get("_owner_exclusions"))
-        return bool(ids & (protected | _identities(event.get("self_ids")) | _identities(self.paired_identities())))
+        return (bool(ids & (protected | _identities(event.get("self_ids")) | _identities(self.paired_identities())))
+                or self.bot._native_chat(account, chat, ids, event))
 
     def read(self, account, action, args, whatsapp_id):
         if action == "audiences":

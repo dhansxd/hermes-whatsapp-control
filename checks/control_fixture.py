@@ -15,6 +15,7 @@ class ControlFixture(unittest.IsolatedAsyncioTestCase):
     lid = "4021@lid"
     b = "15550100102@s.whatsapp.net"
     group = "102@g.us"
+    mention = {"self_ids": ["901@lid"], "mentions": ["901@lid"]}
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

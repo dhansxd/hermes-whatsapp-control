@@ -54,8 +54,8 @@ SCHEMA = {
         "Status reports each account separately from the running service. Reconnecting means the saved "
         "device is retrying automatically. Suggest a QR repair only for an unpaired account or logout code 401. "
         "Select '*' only when the owner requests all accounts. "
-        "Use set_dm_reply with one contact's phone or LID in chat and enabled true or false when the owner "
-        "asks to enable or disable automatic replies for that contact. For a timed permission pass the "
+        "Use set_dm_reply with chat or chats (phones including unsaved numbers, or LIDs) and enabled true or false when the owner "
+        "asks to enable or disable replies to selected DMs. For a timed permission pass the "
         "requested start delay and/or duration in seconds. Tomorrow means 86400 seconds after the "
         "owner's message. "
         "Use learn_style with chat or chats and optional days to inspect available owner samples. "
@@ -74,8 +74,8 @@ SCHEMA = {
         "for direct human replies. Use clear_handoff to restore broader defaults and policy to inspect rules. "
         "Use set_flow for chat, chats or flow_scope. Choose batch_ms for same-sender messages, presence_ms "
         "to wait for typing or recording, mark_read for receipts, typing for the composing indicator, "
-        "multipart for separate text bubbles, part_delay_ms between bubbles and allow_silent for completed "
-        "conversations. Use clear_flow to inherit broader rules. These settings do not enable replies. "
+        "multipart for separate text bubbles and part_delay_ms between bubbles. "
+        "Use clear_flow to inherit broader rules. These settings do not enable replies. "
         "Use set_reply_schedule to make chatbot replies active only during a window, or to pause replies during "
         "a window and resume their existing policy afterward. Pass schedule_mode active or pause, and either "
         "chats with the selected group IDs or contact phones/LIDs, or schedule_scope for all groups, all DMs, or both. "
@@ -89,6 +89,9 @@ SCHEMA = {
         "A queued result means it will run at the scheduled time. Use scheduled_operations to list the queue "
         "and cancel_scheduled with an operation_id to cancel a queued action. "
         "Use send_text for one manual reply. Use configure to set an overall policy. "
+        "All automatic group replies require a WhatsApp mention of the receiving account. "
+        "Use policy.add_exclude_chats or remove_exclude_chats for individual groups or senders in both DMs and groups. "
+        "Use exclude_chats only for explicit replacement of the entire list. For DM-only exceptions use set_dm_reply. "
         "Use react or edit_text with chat, source_id from recent_messages, and text. For react give the emoji "
         "or empty text to remove it. Only the sending account's original text can be edited. "
         "Use recent_messages to locate an original message for forwarding or a quoted text reply. "
@@ -149,7 +152,6 @@ SCHEMA = {
             "mark_read": {"type": "boolean"},
             "typing": {"type": "boolean"},
             "multipart": {"type": "boolean"},
-            "allow_silent": {"type": "boolean"},
             "days": {"type": "number", "description": "Requested lookback for learn_style."},
             "instructions": {"type": "string", "description": "Owner instructions for set_persona or style cues for set_style."},
             "persona_mode": {"type": "string", "enum": ["inherit", "only", "append"],

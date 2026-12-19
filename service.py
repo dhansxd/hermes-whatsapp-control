@@ -16,7 +16,8 @@ from pathlib import Path
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from .chatbot import Chatbot
+from .chatbot import Chatbot, _identities
+from .hermes_routing import NativeWhatsApp
 from .customers import Customers, customer_job
 from .live_catalog import LiveCatalog
 from .checkout import Shop
@@ -67,7 +68,10 @@ def file_digest(path):
 
 def target_selection(action, args):
     if action == "set_dm_reply":
-        return [whatsapp_id(args.get("chat"), groups=False)]
+        values = args.get("chats", [args.get("chat")])
+        if not isinstance(values, list) or not values:
+            raise ValueError("Select at least one DM.")
+        return sorted({whatsapp_id(value, groups=False) for value in values})
     if action == "post_status":
         values = args.get("audience")
     elif action in SEND:
@@ -193,7 +197,7 @@ def results_list(status, key):
 
 
 class Service:
-    def __init__(self, root, llm, is_active, *, stop=None, dispatch=None):
+    def __init__(self, root, llm, is_active, *, stop=None, dispatch=None, native_config=None):
         self.root = root
         self.active = is_active
         self.stop = stop if stop is not None else asyncio.Event()
@@ -211,14 +215,20 @@ class Service:
         self.removing = set()
         self.bridge = Bridge(root, self.on_event)
         self.accounts = read_json(root / "accounts.json")
+        for settings in self.accounts.values():
+            settings.pop("require_mention", None)
+            for rule in settings.get("flows", {}).values():
+                rule.pop("allow_silent", None)
         self.ledger = OperationLedger(root / "operations.sqlite")
         self.db = self.ledger.db
         with self.db:
             self.db.execute("CREATE TABLE IF NOT EXISTS plans(id TEXT PRIMARY KEY, turn TEXT, plan TEXT, authorized INTEGER DEFAULT 0)")
             self.db.execute("""CREATE TABLE IF NOT EXISTS scheduled_operations(
                 id TEXT PRIMARY KEY, run_at INTEGER NOT NULL, state TEXT NOT NULL, error TEXT)""")
+        self.native = NativeWhatsApp(root.parent.parent, native_config)
         self.bot = Chatbot(root / "chatbot.sqlite", llm, self.bot_transport, self.bot_settings,
-                           self.is_active, managed_identities=self.identities, media_root=root / "bridge" / "media",
+                           self.is_active, managed_identities=self.identities, native_handles=self.native.handles,
+                           media_root=root / "bridge" / "media",
                            profile_home=root.parent.parent, persona_directory=self.inbound_persona_aliases)
         self.customers = self.bot.customers = Customers(
             self.bot, self.db, lambda: (jid for label in self.accounts for jid in self.identities(label)))
@@ -287,7 +297,7 @@ class Service:
                 return
             if event.get("chat_type") == "dm":
                 self.followups.activity(account, (event.get("chat"),event.get("sender_alt")),event.get("timestamp"))
-            if self.accounts[account].get("trackings"):
+            if event.get("from_me") and self.accounts[account].get("trackings"):
                 try:
                     self.customers.observe(event)
                 except Exception:
@@ -324,6 +334,8 @@ class Service:
             accounts[account] = {"name": settings.get("_name", account),
                                  "status": current.get("status", "offline"),
                                  "identity": current.get("identity") or settings.get("_identity")}
+            if warning := self.native.warning(_identities(self.identities(account))):
+                accounts[account]["hermes_warning"] = warning
             if current.get("code") is not None:
                 accounts[account]["code"] = current["code"]
         return {"running": self.is_active(), "accounts": accounts,
@@ -543,6 +555,15 @@ class Service:
         updates = {}
         for account in accounts:
             settings = {**self.accounts[account], **normalized}
+            if normalized.keys() & {"exclude_chats", "add_exclude_chats", "remove_exclude_chats"}:
+                additions = settings.pop("add_exclude_chats", [])
+                removals = _identities(settings.pop("remove_exclude_chats", []))
+                excluded = {whatsapp_id(jid): jid for jid in [*settings.get("exclude_chats", []), *additions]}
+                settings["exclude_chats"] = [raw for jid, raw in excluded.items() if jid not in removals]
+                # A newly excluded sender cancels even a more specific earlier DM reopening.
+                changed = self.bot.dm_identities(account, *additions, *normalized.get("exclude_chats", []), *removals)
+                if "_dm_reopened" in settings:
+                    settings["_dm_reopened"] = sorted(set(settings["_dm_reopened"]) - changed)
             schedules = settings.get("reply_schedules", {})
             if schedules and (normalized.get("group_mode") == "off" or normalized.get("dm_mode") == "off"):
                 remaining = {}
@@ -741,7 +762,7 @@ class Service:
                 start = sent + delay
                 job.update(start_after_seconds=delay, duration_seconds=duration,
                            starts_at=start, ends_at=start + duration if duration is not None else None)
-            return [job]
+            return [{**job, "chat": target} for target in targets]
         if action in {"pause", "extend_pause", "resume"}:
             chat = whatsapp_id(args.get("chat"))
             return [{"chat": chat} if action == "resume" else {"chat": chat, "seconds": pause_duration(args)}]
@@ -1040,19 +1061,31 @@ class Service:
             raise ValueError("An account from this operation was unlinked. Use a new request to send again.")
         return self.preview(operation_id, saved)
 
-    async def inbound_persona_aliases(self, account, target, has_alternate):
+    async def inbound_persona_aliases(self, account, target, has_alternate, *, group=False):
+        if group:
+            # Group membership can outlive the address a participant previously used for DMs.
+            with contextlib.suppress(RuntimeError, OSError):
+                directory = results_list(await self.bridge.call("contacts", account), "contacts")
+                phone = recipient_aliases(directory, selected=[target]).get(target)
+                if phone:
+                    return (phone,)
+            phone = self.native.phone(_identities(self.identities(account)), target)
+            return (phone,) if phone else ()
         settings = self.accounts.get(account, {})
         needs_phone = target.endswith("@lid") and not has_alternate
-        if not (not has_alternate and settings.get("handoffs")) and not (
-                needs_phone and (settings.get("flows") or settings.get("sales") or settings.get("dm_contact_replies")
-                                 or settings.get("dm_mode") == "allowlist")) and not any(
-                key.endswith("@lid") and rule.get("contact") == key or needs_phone and key.endswith("@s.whatsapp.net")
+        if not needs_phone and not (not has_alternate and settings.get("handoffs")) and not any(
+                key.endswith("@lid") and rule.get("contact") == key
                    for name in ("personas", "handoffs", "styles", "flows", "sales") for key, rule in settings.get(name, {}).items()):
             return ()
         # The bridge can receive a single ID before it has a reverse contact record.
         targets = [] if has_alternate else [target]
         aliases = await self.resolve_persona_targets(account, targets, {})
-        return aliases.get(target, ())
+        resolved = aliases.get(target, ())
+        if needs_phone and not any(jid.endswith("@s.whatsapp.net") for jid in resolved):
+            phone = self.native.phone(_identities(self.identities(account)), target)
+            if phone:
+                return (*resolved, phone)
+        return resolved
 
     async def resolve_persona_targets(self, account, targets, contact_lists):
         settings = self.accounts[account]
@@ -1115,11 +1148,9 @@ class Service:
                 targets = {job["source_chat"] for job in jobs if "source_chat" in job}
             if action == "configure":
                 policy = jobs[0]["policy"]
-                fields = ("dm_allowlist", "dm_contact_replies", "group_allowlist", "exclude_chats")
+                fields = ("dm_allowlist", "dm_contact_replies", "group_allowlist", "exclude_chats",
+                          "add_exclude_chats", "remove_exclude_chats")
                 targets.update(whatsapp_id(jid) for field in fields for jid in policy.get(field, []))
-                mention = policy.get("require_mention")
-                if isinstance(mention, dict):
-                    targets.update(mention)
             if any(not target.endswith("@g.us") for target in targets):
                 with contextlib.suppress(RuntimeError, OSError):
                     contacts = contact_lists.get(account)
@@ -1500,6 +1531,11 @@ class Service:
                 raise BridgeError("This contact has conflicting phone and LID mappings.", "invalid")
             windows = {jid: rule for jid, rule in current_windows.items() if jid not in identities}
             schedule_patch = {}
+            if identities & _identities(settings.get("exclude_chats")):
+                reopened = set(settings.get("_dm_reopened", ())) - identities
+                if enabled:
+                    reopened.update([jid for jid in identities if jid.endswith("@s.whatsapp.net")] or [chat])
+                schedule_patch["_dm_reopened"] = sorted(reopened)
             if schedules.keys() & identities:
                 remaining = {jid: without_schedule(rules, "active") if jid in identities else rules
                              for jid, rules in schedules.items()}
@@ -1792,7 +1828,7 @@ class WorkerBusy(RuntimeError):
     pass
 
 
-async def run_worker(root, llm, active, *, started=None, stop=None, reconnect=True, signals=False, dispatch=None):
+async def run_worker(root, llm, active, *, started=None, stop=None, reconnect=True, signals=False, dispatch=None, native_config=None):
     # This lock also serializes state cleanup against startup.
     lock_dir = private_dir(socket_dir(root))
     with (lock_dir / "lock").open("a", encoding="utf-8") as lock:
@@ -1805,7 +1841,7 @@ async def run_worker(root, llm, active, *, started=None, stop=None, reconnect=Tr
         if reconnect and not control_configured(root):
             raise RuntimeError("Run hermes whatsapp-control setup first.")
         private_dir(root)
-        worker = Service(root, llm, active, stop=stop, dispatch=dispatch)
+        worker = Service(root, llm, active, stop=stop, dispatch=dispatch, native_config=native_config)
         loop = asyncio.get_running_loop()
         handlers = (signal.SIGINT, signal.SIGTERM) if signals else ()
         for sig in handlers:
@@ -1817,10 +1853,11 @@ async def run_worker(root, llm, active, *, started=None, stop=None, reconnect=Tr
                 loop.remove_signal_handler(sig)
 
 
-async def start_worker(root, llm, active, *, reconnect=True, dispatch=None):
+async def start_worker(root, llm, active, *, reconnect=True, dispatch=None, native_config=None):
     started = asyncio.get_running_loop().create_future()
     stop = asyncio.Event()
-    worker = asyncio.create_task(run_worker(root, llm, active, started=started, stop=stop, reconnect=reconnect, dispatch=dispatch))
+    worker = asyncio.create_task(run_worker(root, llm, active, started=started, stop=stop, reconnect=reconnect,
+                                            dispatch=dispatch, native_config=native_config))
     try:
         await asyncio.wait((worker, started), return_when=asyncio.FIRST_COMPLETED)
         if worker.done():

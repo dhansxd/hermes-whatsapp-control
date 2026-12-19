@@ -2,13 +2,14 @@
 
 import asyncio
 import json
+import os
 import sys
 import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from control_fixture import ControlFixture
-from test_contact_access import PLUGIN
+from test_contact_access import PLUGIN, write_json
 
 
 class HermesSessionTest(ControlFixture):
@@ -124,3 +125,135 @@ class HermesSessionTest(ControlFixture):
                 self.session = session
                 self.begin(str(idx), **row)
                 self.assertIn("error", await self.invoke(turn=str(idx)))
+
+
+class NativeRoutingTest(ControlFixture):
+    shop = "15550100109@s.whatsapp.net"
+    other = "15550100108@s.whatsapp.net"
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.root.parent.parent
+        self.native = self.home / "platforms" / "whatsapp" / "session"
+        self.native.mkdir(parents=True)
+        write_json(self.native / "creds.json", {"me": {"id":"15550100109:2@s.whatsapp.net", "lid":"991@lid"}})
+        self.enterContext(patch.dict(os.environ, {
+            "HERMES_HOME":str(self.home), "WHATSAPP_ENABLED":"true", "WHATSAPP_DM_POLICY":"allowlist",
+            "WHATSAPP_ALLOWED_USERS":f"{self.owner},+15550100101", "WHATSAPP_GROUP_POLICY":"disabled",
+        }, clear=True))
+        self.service.accounts["shop"].update(_identity={"id":self.shop}, dm_mode="all", group_mode="all")
+        self.service.accounts["other"].update(_identity={"id":self.other}, dm_mode="all")
+        self.service.save_accounts()
+
+    async def test_only_matched_account_defers_all_hermes_dms_before_inbox_model_and_sales(self):
+        await self.call("set_inbox", inbox_scope="dm")
+        await self.call("set_sales", sales_scope="dm", product_ids=["*"])
+        refresh = self.service.customers.refresh = AsyncMock()
+        for index, chat in enumerate((self.owner + "@s.whatsapp.net", self.a, self.lid)):
+            await self.receive(str(index), "Beli dua", chat)
+        self.assertEqual((self.model.await_count, refresh.await_count, self.sent), (0, 0, []))
+        self.assertEqual(await self.call("search_inbox"), [])
+        await self.receive("guest", "Halo", self.b)
+        await self.receive("other", "Halo", self.a, account="other")
+        await self.receive("group", "Halo", self.group, mentions=[self.shop])
+        self.assertEqual([(acc, data["chat"]) for _,acc,data in self.sent],
+                         [("shop",self.b), ("other",self.a), ("shop",self.group)])
+
+    async def test_change_during_answer_revoke_restart_and_no_replay(self):
+        async def grant(**kwargs):
+            os.environ["WHATSAPP_ALLOWED_USERS"] = self.b
+            return self.model.return_value
+        self.model.side_effect = grant
+        await self.receive("waiting", "Halo", self.b)
+        self.assertEqual(len(self.sent), 0)
+        self.model.side_effect = None
+        self.start()
+        await self.receive("reserved", "Private", self.b)
+        os.environ.pop("WHATSAPP_ALLOWED_USERS")
+        await self.receive("reserved", "Replay", self.b)
+        await self.receive("fresh", "Terima kasih", self.b)
+        self.assertEqual((len(self.sent),self.model.await_count), (1,2))
+        self.assertNotIn("Private", str(self.model.await_args_list))
+
+    async def test_gateway_disabled_or_different_profile_has_no_claim(self):
+        os.environ["WHATSAPP_ENABLED"] = "false"
+        await self.receive("disabled", "Halo")
+        os.environ["WHATSAPP_ENABLED"] = "true"
+        os.environ["HERMES_HOME"] = str(self.home/"foreign")
+        await self.receive("foreign", "Halo")
+        self.assertEqual(len(self.sent), 2)
+
+    async def test_native_pairing_grant_is_dynamic_without_authorizing_every_dm(self):
+        os.environ.update(WHATSAPP_DM_POLICY="pairing", WHATSAPP_ALLOWED_USERS="")
+        approved = self.home / "platforms" / "pairing" / "whatsapp-approved.json"
+        approved.parent.mkdir()
+        write_json(approved, {"15550100101":{}})
+        await self.receive("approved", "Hello")
+        await self.receive("other", "Hi", self.b)
+        write_json(approved, {})
+        await self.receive("revoked", "Hi")
+        self.assertEqual([data["chat"] for _,_,data in self.sent], [self.b, self.a])
+        self.assertIn("pair", (await self.service.status())["accounts"]["shop"]["hermes_warning"])
+
+    async def test_authoritative_empty_config_group_admission_and_sender_grant(self):
+        os.environ.pop("WHATSAPP_GROUP_POLICY")
+        config = self.home / "gateway.json"
+        write_json(config, {"platforms":{"whatsapp":{"enabled":True,"extra":{
+            "allow_from":[], "group_policy":"allowlist", "group_allow_from":[self.group]}}}})
+        await self.receive("empty-dm-list", "Hi")
+        for sender in (self.a,self.b):
+            await self.receive(sender,"Hi",self.group,mentions=[self.shop],sender=sender)
+        await self.receive("other-group","Hi","103@g.us",mentions=[self.shop])
+        self.assertEqual([data["chat"] for _,_,data in self.sent], [self.a,self.group,"103@g.us"])
+
+    async def test_profile_mapping_available_before_first_lid_and_open_opt_in(self):
+        write_json(self.native / "lid-mapping-4321_reverse.json", "15550100101")
+        await self.receive("native-alias", "Halo", "4321@lid")
+        await self.receive("unknown-lid", "Hi", "4322@lid")
+        os.environ.update(WHATSAPP_DM_POLICY="open", WHATSAPP_ALLOW_ALL_USERS="true")
+        await self.receive("open", "Hi", self.b)
+        self.assertEqual([data["chat"] for _,_,data in self.sent], ["4322@lid"])
+        self.assertIn("hermes_warning", (await self.service.status())["accounts"]["shop"])
+
+    async def test_live_adapter_changes_are_visible_before_file_refresh(self):
+        os.environ.pop("WHATSAPP_ALLOWED_USERS")
+        extra = {"dm_policy":"allowlist", "allow_from":[self.a]}
+        self.service.native.adapter_config = lambda: SimpleNamespace(enabled=True, extra=extra)
+        await self.receive("first", "Hermes")
+        extra["allow_from"] = [self.b]
+        await self.receive("second", "Revoked")
+        await self.receive("third", "New grant", self.b)
+        self.assertEqual([data["chat"] for _,_,data in self.sent], [self.a])
+
+    async def test_current_phone_beats_stale_native_lid_mapping(self):
+        write_json(self.native / "lid-mapping-4021_reverse.json", "15550100101")
+        await self.receive("first", "Hermes", self.lid, sender_alt=self.a)
+        await self.receive("moved", "Buyer", self.lid, sender_alt=self.b)
+        self.assertEqual([data["chat"] for _,_,data in self.sent], [self.lid])
+        self.assertNotIn("Hermes", str(self.model.await_args.kwargs["input"]))
+
+    async def test_profile_mapping_also_resolves_control_exclusions(self):
+        write_json(self.native / "lid-mapping-4321_reverse.json", "15550100102")
+        await self.call("set_dm_reply", chat=self.b, enabled=False)
+        await self.receive("mapped", "Hi", "4321@lid")
+        self.assertFalse(self.sent)
+
+    async def test_native_disabled_policy_env_precedes_gateway_config_policy(self):
+        write_json(self.home / "gateway.json", {"platforms":{"whatsapp":{"enabled":True,
+                   "extra":{"dm_policy":"allowlist", "allow_from":[self.a]}}}})
+        os.environ["WHATSAPP_DM_POLICY"] = "disabled"
+        await self.receive("disabled", "Halo")
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_reserved_command_does_not_rebind_buyer_orders(self):
+        shop = self.service.customers.shop
+        with patch.object(shop.orders, "bind_phone", wraps=shop.orders.bind_phone) as bind:
+            await self.receive("reserved", "Private", self.lid, sender_alt=self.a)
+            bind.assert_not_called()
+
+    async def test_reserved_message_cannot_become_a_buyer_record_after_revocation(self):
+        await self.call("set_inbox", inbox_scope="dm")
+        await self.receive("reserved", "Private")
+        os.environ.pop("WHATSAPP_ALLOWED_USERS")
+        await self.receive("reserved", "Private")
+        self.assertEqual(await self.call("search_inbox"), [])

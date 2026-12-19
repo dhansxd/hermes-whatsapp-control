@@ -16,7 +16,7 @@ def response(action="order", text="Ini rincian pesananmu.", **fields):
 
 class CheckoutFixture(ControlFixture):
     async def shop(self, **settings):
-        await self.call("configure", policy={"dm_mode":"all", "group_mode":"all","require_mention":False})
+        await self.call("configure", policy={"dm_mode":"all", "group_mode":"all"})
         await self.call("save_product", product_id="mini", product={
             "name":"Voucher", "variant":"Mini", "sku":"M1", "stock":5, "price":36000,
             "supplier":"S", "cost":26000, "fee":500})
@@ -39,7 +39,7 @@ class CheckoutTest(CheckoutFixture):
         qr = self.root / "qr.png"
         qr.write_bytes(PNG)
         await self.shop(qris=str(qr))
-        await self.receive("group", "Beli 2 Voucher Mini", self.group)
+        await self.receive("group", "Beli 2 Voucher Mini", self.group, **self.mention)
         self.assertNotIn("order",self.model.await_args.kwargs["json_schema"]["properties"]["action"]["enum"])
         self.assertEqual(self.sent, [])
         order = await self.make()

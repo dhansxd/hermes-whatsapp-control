@@ -66,13 +66,13 @@ class ReplyFlowTest(ControlFixture):
         self.assertEqual(self.messages()[-1]["prior_turns"][-1], {"role": "human", "text": "Deal 14,5"})
 
     async def test_flow_options_restore_by_account_scope_and_alias_without_opening_access(self):
-        await self.call("set_flow", flow_scope="all", allow_silent=True, typing=True)
+        await self.call("set_flow", flow_scope="all", typing=True)
         await self.call("set_flow", flow_scope="dm", mark_read=True)
         await self.call("set_flow", chats=[self.a, self.group], batch_ms=100, multipart=True)
         await self.call("set_flow", chat=self.lid, part_delay_ms=70, presence_ms=1000, typing=False)
         self.start()
         rules = (await self.call("policy"))["flows"]
-        self.assertEqual(rules["all"], {"allow_silent": True, "typing": True})
+        self.assertEqual(rules["all"], {"typing": True})
         self.assertEqual(rules["dm"], {"mark_read": True})
         self.assertEqual(rules[self.group], {"batch_ms": 100, "multipart": True})
         self.assertEqual(rules[self.lid], rules[self.a])
@@ -80,7 +80,7 @@ class ReplyFlowTest(ControlFixture):
                                        "presence_ms": 1000, "typing": False, "multipart": True})
         self.assertNotIn("flows", await self.call("policy", accounts=["other"]))
         await self.receive("dm", "Hello")
-        await self.receive("group", "Hello", self.group)
+        await self.receive("group", "Hello", self.group, **self.mention)
         self.assertFalse(self.messages())
         await self.call("clear_flow", chat=self.lid)
         self.assertEqual(set((await self.call("policy"))["flows"]), {"all", "dm", self.group})
@@ -120,10 +120,10 @@ class ReplyFlowTest(ControlFixture):
         self.model.reset_mock()
         await self.call("set_flow", chat=self.group, batch_ms=10)
         await self.burst(
-            self.event("1", "A", self.group, sender=self.a),
-            self.event("2", "Unknown", self.group, sender=self.lid),
-            self.event("3", "B", self.group, sender=self.lid, sender_alt=self.b),
-            self.event("4", "Again", self.group, sender=self.b),
+            self.event("1", "A", self.group, **self.mention, sender=self.a),
+            self.event("2", "Unknown", self.group, **self.mention, sender=self.lid),
+            self.event("3", "B", self.group, **self.mention, sender=self.lid, sender_alt=self.b),
+            self.event("4", "Again", self.group, **self.mention, sender=self.b),
         )
         self.assertCountEqual([m["current_message"] for m in self.messages()], ["A", "Unknown", "B\nAgain"])
 
@@ -165,10 +165,10 @@ class ReplyFlowTest(ControlFixture):
             return SimpleNamespace(parsed={"action": "reply", "text": message + "!"})
 
         self.model.side_effect = delayed
-        self.service.on_event(self.event("initial", "Mas", self.group))
+        self.service.on_event(self.event("initial", "Mas", self.group, **self.mention))
         await asyncio.wait_for(started.wait(), 1)
-        self.service.on_event(self.event("second", "Yang hitam", self.group))
-        self.service.on_event(self.event("another", "Harga?", self.group, sender=self.b))
+        self.service.on_event(self.event("second", "Yang hitam", self.group, **self.mention))
+        self.service.on_event(self.event("another", "Harga?", self.group, **self.mention, sender=self.b))
         await asyncio.sleep(0)
         finish.set()
         await self.burst()
@@ -179,10 +179,10 @@ class ReplyFlowTest(ControlFixture):
         await self.call("set_flow", chat=self.group, batch_ms=5, presence_ms=100)
         for state in ("recording", "composing"):
             signal = {"event": "presence", "account": "shop", "chat": self.group, "sender": self.a}
-            self.service.on_event(self.event(state, "Question", self.group))
+            self.service.on_event(self.event(state, "Question", self.group, **self.mention))
             await asyncio.sleep(0)
             self.service.on_event({**signal, "state": state})
-            self.service.on_event(self.event(state + "-b", "Other", self.group, sender=self.b))
+            self.service.on_event(self.event(state + "-b", "Other", self.group, **self.mention, sender=self.b))
             await asyncio.sleep(0.03)
             self.assertEqual([m["current_message"] for m in self.messages()], ["Other"])
             if state == "composing":
@@ -197,7 +197,7 @@ class ReplyFlowTest(ControlFixture):
         self.service.accounts["shop"].update(group_mode="all", require_mention=False)
         await self.call("set_flow", flow_scope="group", multipart=True, part_delay_ms=20)
         self.model.return_value.parsed["text"] = "One\n\nTwo"
-        original = self.event("guest", "Question", self.group)
+        original = self.event("guest", "Question", self.group, **self.mention)
 
         async def manual(op, account, args=None):
             result = await self.transport(op, account, args)
@@ -213,7 +213,7 @@ class ReplyFlowTest(ControlFixture):
         self.assertEqual(len(self.sent), 1)
         self.assertFalse(await self.call("pauses"))
         started = time.monotonic()
-        await self.receive("fresh", "Next", self.group)
+        await self.receive("fresh", "Next", self.group, **self.mention)
         self.assertGreaterEqual(time.monotonic() - started, 0.018)
         self.assertEqual([args["text"] for _, _, args in self.sent], ["One", "One", "Two"])
 
@@ -233,20 +233,17 @@ class ReplyFlowTest(ControlFixture):
         self.assertEqual([args["text"] for _, _, args in self.sent], ["One"])
         self.assertEqual([args["state"] for _, _, args in self.signals], ["composing", "paused"])
 
-    async def test_flow_silent_is_a_scoped_model_action_and_never_an_automatic_reaction(self):
-        self.service.accounts["shop"].update(dm_mode="all")
-        await self.call("set_flow", flow_scope="all", allow_silent=True)
-        await self.call("set_flow", chat=self.b, allow_silent=False)
-        self.model.return_value.parsed = {"action": "silent", "text": ""}
-        await self.receive("thanks", "Makasih 👍")
-        await self.receive("thanks", "Replay")
-        self.assertFalse(self.sent)
-        self.model.return_value.parsed = {"action": "reply", "text": "One\n\nTwo"}
-        await self.receive("thanks", "Makasih", self.b)
-        choices = [call.kwargs["json_schema"]["properties"]["action"]["enum"] for call in self.model.await_args_list]
-        self.assertIn("silent", choices[0])
-        self.assertNotIn("silent", choices[1])
-        self.assertEqual([args["text"] for _, _, args in self.sent], ["One\n\nTwo"])
+    async def test_legacy_silent_cannot_opt_out_of_answering(self):
+        self.service.accounts["shop"].update(dm_mode="all",flows={"all":{"allow_silent":True}})
+        self.service.save_accounts()
+        self.start()
+        self.assertNotIn("allow_silent", str(await self.call("policy")))
+        for text in ("Halo","Makasih","Ini bot?","Ada stok?"):
+            await self.receive(text, text)
+        await self.receive("Halo","Replay")
+        for call in self.model.await_args_list:
+            self.assertEqual(call.kwargs["json_schema"]["properties"]["action"]["enum"], ["reply"])
+        self.assertEqual([args["text"] for _,_,args in self.sent], ["Ready."]*4)
 
     async def test_flow_group_interruption_also_cancels_waiting_and_not_started_requests(self):
         self.service.accounts["shop"].update(group_mode="all", require_mention=False)
@@ -259,22 +256,22 @@ class ReplyFlowTest(ControlFixture):
             return self.model.return_value
 
         self.model.side_effect = delayed
-        self.service.on_event(self.event("active", "First", self.group))
+        self.service.on_event(self.event("active", "First", self.group, **self.mention))
         await asyncio.wait_for(started.wait(), 1)
-        self.service.on_event(self.event("waiting", "Second", self.group))
+        self.service.on_event(self.event("waiting", "Second", self.group, **self.mention))
         await asyncio.sleep(0)
-        self.service.on_event(self.event("queued", "Third", self.group, sender=self.b))
+        self.service.on_event(self.event("queued", "Third", self.group, **self.mention, sender=self.b))
         self.service.on_event(self.event("manual", "Handled", self.group, manual_group=True, from_me=True))
         finish.set()
         await self.burst()
         self.assertFalse(self.sent)
-        await self.receive("fresh", "Another question", self.group)
+        await self.receive("fresh", "Another question", self.group, **self.mention)
         self.assertEqual(len(self.sent), 1)
 
     async def test_flow_new_input_during_typing_cleanup_starts_a_new_turn(self):
         self.service.accounts["shop"].update(dm_mode="all")
-        await self.call("set_flow", chat=self.a, batch_ms=5, typing=True, allow_silent=True)
-        self.model.side_effect = [SimpleNamespace(parsed={"action": "silent", "text": ""}), self.model.return_value]
+        await self.call("set_flow", chat=self.a, batch_ms=5, typing=True)
+        self.model.side_effect = [SimpleNamespace(parsed=None), self.model.return_value]
 
         async def next_message(op, account, args=None):
             if op == "presence" and args["state"] == "paused" and len(self.messages()) == 1:
@@ -317,9 +314,9 @@ class ReplyFlowTest(ControlFixture):
         self.assertFalse(self.messages())
 
     async def test_flow_presence_queued_with_group_message(self):
-        await self.call("configure", policy={"group_mode":"all","require_mention":False})
+        await self.call("configure", policy={"group_mode":"all"})
         await self.call("set_flow", chat=self.group, batch_ms=5, presence_ms=160)
-        self.service.on_event(self.event("g","ask",self.group))
+        self.service.on_event(self.event("g","ask",self.group, **self.mention))
         self.service.on_event({"event":"presence","account":"shop","chat":self.group,"sender":self.a,"state":"recording"})
         await asyncio.sleep(.04)
         self.assertFalse(self.sent)
@@ -342,3 +339,22 @@ class ReplyFlowTest(ControlFixture):
         self.model.side_effect = model
         await self.burst(self.event("first","white",self.lid,sender_alt=self.a))
         self.assertEqual([row[2]["text"] for row in self.sent],["black"])
+
+    async def test_every_group_message_requires_a_real_mention_even_after_restart(self):
+        self.service.accounts["shop"].update(group_mode="all",require_mention=False)
+        await self.call("set_flow", flow_scope="group", typing=True, mark_read=True, batch_ms=5)
+        await self.call("set_sales", sales_scope="group", product_ids=["*"])
+        self.start()
+        from unittest.mock import AsyncMock
+        refresh = self.service.customers.refresh = AsyncMock()
+        self.assertIs((await self.call("policy")).get("require_mention", True), True)
+        await self.burst(
+            self.event("one","@Toko",self.group,self_ids=["901@lid"]),
+            self.event("two","quoted",self.group,quote_id="ad",self_ids=["901@lid"]),
+            self.event("three","wrong","103@g.us",mentions=["902@lid"],self_ids=["901@lid"]))
+        self.assertEqual((len(self.signals),refresh.await_count,self.model.await_count,len(self.sent)), (0,0,0,0))
+        await self.burst(
+            self.event("four","allowed",self.group,mentions=["901:4@lid"],self_ids=["901@lid"]),
+            self.event("five","follow-up",self.group,self_ids=["901@lid"]))
+        self.assertEqual([msg["current_message"] for msg in self.messages()], ["allowed"])
+        self.assertEqual(len(self.sent),1)

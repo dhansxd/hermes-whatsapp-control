@@ -12,7 +12,7 @@ class AdvertTest(ControlFixture):
 
     async def test_advert_disambiguates_quotes_after_restart_and_counts_only_known_receipts(self):
         await self.catalog()
-        await self.call("configure", policy={"group_mode":"all", "require_mention": False})
+        await self.call("configure", policy={"group_mode":"all"})
         await self.call("set_sales", chat=self.group, ad_only=True, product_ids=["vh","vp"])
         for key in ["vh","vp"]:
             await self.call("send_text", product_id=key, chat=self.group)
@@ -20,7 +20,7 @@ class AdvertTest(ControlFixture):
         self.start()
         async def ask(identifier, source=None, author=self.bot, sender=self.a):
             await self.receive(identifier, "Masih ada?", self.group, quote_id=source, quote_author=author,
-                               self_ids=[self.bot], sender=sender)
+                               self_ids=[self.bot], mentions=[self.bot], sender=sender)
         await ask("normal")
         await ask("unknown","XXX")
         await ask("spoof",first,self.b)
@@ -85,10 +85,10 @@ class AdvertTest(ControlFixture):
         self.assertEqual(len(self.sent),1)
 
     async def test_advert_ad_only_enabled_during_generation(self):
-        await self.call("configure", policy={"group_mode":"all","require_mention":False})
+        await self.call("configure", policy={"group_mode":"all"})
         async def change(**options):
             await self.call("set_sales",chat=self.group,ad_only=True)
             return self.model.return_value
         self.model.side_effect = change
-        await self.receive("unrelated","test",self.group)
+        await self.receive("unrelated","test",self.group, **self.mention)
         self.assertFalse(self.sent)

@@ -108,7 +108,7 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
             parsed={"action": "handoff", "text": "Saya jeda dulu."}))
         await self.message("one", self.a, alternative=self.a_lid)
         await self.message("two", self.b)
-        await self.message("group", self.a, group=self.group)
+        await self.message("group", self.a, group=self.group, mentions=[self.self_phone])
         self.assertEqual([chat for _, chat, _ in self.sends], [self.a, self.b])
         pauses = (await self.service.owner("view", "pauses", {}))["shop"]
         self.assertEqual(pauses, {self.a: "until_resumed", self.b: 1060})
@@ -192,7 +192,7 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(chat=chat):
                 group = chat if chat.endswith("@g.us") else None
-                await self.message("msg-" + chat, self.a if group else chat, group=group)
+                await self.message("msg-" + chat, self.a if group else chat, group=group, mentions=[self.self_phone])
                 call = self.llm.acomplete_structured.await_args.kwargs
                 self.assertEqual(call["system_prompt"], expected)
                 self.assertIn("unless", call["instructions"])
@@ -410,7 +410,7 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(built, [self.home])
         self.assertEqual([chat for _, chat, _ in self.sends], [self.a, self.a])
 
-    async def test_mention_only_group_policy_resolves_group_names(self):
+    async def test_group_exclusion_policy_resolves_group_names(self):
         other_group = "103@g.us"
         settings = self.service.accounts["shop"]
         settings.update(group_mode="allowlist", group_allowlist=[self.group])
@@ -420,7 +420,7 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
             return [{"id": group, "subject": "Grup Proyek"} for group in (self.group, other_group)]
 
         self.service.bridge.call = groups
-        policy = {"require_mention": {self.group: False}}
+        policy = {"add_exclude_chats": [self.group]}
         proposed = await self.service.prepare_operation("owner-turn", {"action": "configure", "policy": policy})
         self.assertEqual(proposed["accounts"], {"shop": [{"policy": policy}]})
         self.assertEqual(proposed["lookup"], {"shop": {
@@ -439,7 +439,7 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         pause = {"starts_at": 1100, "ends_at": 1160}
         await self.apply_schedule("pause-window", {**args, "schedule_mode": "pause",
                                   "start_after_seconds": 100, "duration_seconds": 60})
-        self.service.configure(["shop"], {"require_mention": False}, local=False)
+        self.service.configure(["shop"], {"group_mode": "all"}, local=False)
         retried = await self.service.execute_operation("later", plan["operation_id"], retry=True)
         self.assertEqual(retried["results"][0]["state"], "done")
         stored = read_json(self.root / "accounts.json")
@@ -954,7 +954,7 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         await self.change("disable-a", self.a, False)
         await self.message("disabled-a-lid", self.a_lid)
         await self.message("other-contact", self.b)
-        await self.message("same-contact-group", self.a, group=self.group)
+        await self.message("same-contact-group", self.a, group=self.group, mentions=[self.self_phone])
         await self.message("same-contact-other-account", self.a, account="personal")
         self.assertEqual(self.sends, [
             ("shop", self.b, "Fixture reply"),
@@ -982,7 +982,7 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         await self.change("disable-a", self.a, False)
         self.service.bot.resume("shop", self.a)
         await self.message("dm-stays-disabled", self.a_lid)
-        await self.message("group-remains-active", self.a, group=self.group)
+        await self.message("group-remains-active", self.a, group=self.group, mentions=[self.self_phone])
         self.assertEqual(self.sends, [("shop", self.group, "Fixture reply")])
 
     async def test_enable_overrides_legacy_exclusion_only_in_dm(self):
@@ -992,8 +992,8 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         await self.change("enable-a", self.a_lid, True)
         await self.message("a-allowed-dm", self.a)
         await self.message("b-still-allowed-dm", self.b)
-        await self.message("a-excluded-in-group", self.a, group="103@g.us")
-        await self.message("b-excluded-group", self.b, group=self.group)
+        await self.message("a-excluded-in-group", self.a, group="103@g.us", mentions=[self.self_phone])
+        await self.message("b-excluded-group", self.b, group=self.group, mentions=[self.self_phone])
         self.assertEqual(shop["exclude_chats"], [self.a, self.group])
         self.assertEqual(self.sends, [("shop", self.a, "Fixture reply"), ("shop", self.b, "Fixture reply")])
 
@@ -1097,3 +1097,70 @@ class ContactAccessTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "conflicting phone and LID"):
             self.service.configure(["shop"], {"dm_contact_replies": {self.a_lid: True}}, local=True)
         self.assertEqual(read_json(self.root / "accounts.json"), original)
+
+    async def test_first_lid_resolves_before_exclusions_for_dm_and_group(self):
+        self.service.accounts["shop"].update(dm_mode="all",group_mode="all",exclude_chats=[self.a])
+        self.contact_records.append({"id":"4022@lid","phone":self.owner})
+        await self.message("owner", "4022@lid")
+        await self.message("excluded-member", self.a_lid, group=self.group, mentions=[self.self_phone])
+        await self.message("excluded", self.a_lid)
+        await self.message("new", "4023@lid")
+        self.assertEqual(self.sends, [("shop","4023@lid","Fixture reply")])
+
+    async def test_later_exclusion_wins_over_window_and_individual_grant(self):
+        self.service.accounts["shop"].update(dm_mode="all")
+        await self.change("enable",self.a,True)
+        plan = await self.service.prepare_operation("window", {
+            "action":"set_dm_reply","enabled":True,"chat":self.b,
+            "_command_sent_at":int(time.time())-1,"duration_seconds":3600})
+        await self.service.execute_operation("window",plan["operation_id"],retry=False)
+        self.service.configure(["shop"], {"exclude_chats":[self.a,self.b]},local=False)
+        for chat in (self.a,self.b):
+            await self.service.bot.handle_event(dict(event="message",account="shop",chat=chat,
+                chat_type="dm",sender=chat,live=True,id=chat,text="Hi",timestamp=time.time()))
+        self.assertFalse(self.sends)
+        await self.change("reopen",self.b,True)
+        await self.message("still-excluded",self.a)
+        await self.message("allowed",self.b)
+        self.assertEqual(self.sends, [("shop",self.b,"Fixture reply")])
+
+    async def test_add_remove_and_explicit_replace_exclusions_preserve_other_scopes(self):
+        self.service.configure(["shop"], {"dm_mode":"all","group_mode":"all","exclude_chats":[self.group]},local=False)
+        self.service.configure(["shop"], {"add_exclude_chats":[self.a]},local=False)
+        self.service.configure(["shop"], {"dm_mode":"all"},local=False)
+        await self.message("forbidden",self.b,group=self.group,mentions=[self.self_phone])
+        await self.message("member",self.a,group="103@g.us",mentions=[self.self_phone])
+        self.service.configure(["shop"], {"remove_exclude_chats":[self.group]},local=False)
+        await self.message("allowed",self.b,group=self.group,mentions=[self.self_phone])
+        await self.message("excluded",self.a)
+        self.service.configure(["shop"], {"exclude_chats":[self.b]},local=False)
+        await self.message("replaced",self.a)
+        self.assertEqual([chat for _,chat,_ in self.sends], [self.group,self.a])
+
+    async def test_unsaved_numbers_persist_across_directory_changes_and_restart(self):
+        self.contact_records.clear()
+        self.service.configure(["shop"], {"dm_mode":"all","group_mode":"all"},local=False)
+        plan = await self.service.prepare_operation("disable", {"action":"set_dm_reply",
+            "enabled":False,"chats":["+15550100101","+15550100102"]})
+        await self.service.execute_operation("disable",plan["operation_id"],retry=False)
+        self.service = Service(self.root,self.llm,lambda: True)
+        self.addCleanup(self.service.ledger.close)
+        self.addCleanup(self.service.bot.close)
+        self.service.bridge.call = self.bridge
+        self.service.ready["shop"] = {"identity":{"id":self.self_phone}}
+        self.contact_records.append({"id":self.a_lid,"phone":self.a,"name":"Edited"})
+        await self.message("new-lid",self.a_lid)
+        self.contact_records.clear()
+        await self.message("removed",self.a)
+        await self.message("unsaved",self.b)
+        await self.message("member",self.a,group=self.group,mentions=[self.self_phone])
+        await self.message("fresh","15550100104@s.whatsapp.net")
+        self.assertEqual([chat for _,chat,_ in self.sends], [self.group,"15550100104@s.whatsapp.net"])
+
+    async def test_lid_only_grant_never_moves_with_reassigned_lid(self):
+        self.contact_records.clear()
+        await self.change("a",self.a_lid,True)
+        await self.message("first-owner",self.a_lid,alternative=self.a)
+        await self.message("second-owner",self.a_lid,alternative=self.b)
+        await self.message("original",self.a)
+        self.assertEqual([chat for _,chat,_ in self.sends], [self.a_lid,self.a])

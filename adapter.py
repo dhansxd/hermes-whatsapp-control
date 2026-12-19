@@ -24,9 +24,18 @@ class ControlAdapter(BasePlatformAdapter):
         self.disconnecting = False
         self.recovery_notification = None
 
+    def native_config(self):
+        # The primary adapter table is usable only when it actually owns this Control instance.
+        adapters = getattr(getattr(self, "gateway_runner", None), "adapters", {})
+        if adapters.get(self.platform) is self:
+            native = adapters.get(Platform("whatsapp"))
+            if native is not None:
+                return native.config
+
     async def connect(self, *, is_reconnect=False):
         if self.worker is None or self.worker.done():
-            self.worker, self.shutdown = await start_worker(self.root, self.llm, self.active, dispatch=self.dispatch)
+            self.worker, self.shutdown = await start_worker(
+                self.root, self.llm, self.active, dispatch=self.dispatch, native_config=self.native_config)
             self.disconnecting = False
             self._mark_connected()
             self.worker.add_done_callback(self.worker_stopped)

@@ -103,14 +103,14 @@ class CustomerTest(ControlFixture):
 
     async def test_inbox_paired_accounts_are_not_buyers_but_keep_normal_replies(self):
         self.service.accounts["other"]["_identity"] = {"phone": self.a, "lid": self.lid}
-        await self.call("configure", policy={"dm_mode":"all", "group_mode":"all", "require_mention":False})
+        await self.call("configure", policy={"dm_mode":"all", "group_mode":"all"})
         await self.call("set_inbox", inbox_scope="all")
         await self.call("save_product", product_id="vh", product={"name":"Hitam", "ad":"Vario Hitam"})
         await self.call("set_sales", sales_scope="all", product_ids=["vh"])
         await self.call("send_text", chat=self.group, product_id="vh")
         source = self.sent[-1][2]["message_id"]
         await self.receive("paired", "Hitam?", self.lid, sender_alt=self.a)
-        await self.receive("quoted", "Hitam?", self.group, sender=self.a, quote_id=source)
+        await self.receive("quoted", "Hitam?", self.group, **self.mention, sender=self.a, quote_id=source)
         await self.call("send_text", chat=self.a, text="internal")
         await self.receive("normal", "Hitam?", self.b)
         self.assertEqual([args["chat"] for _, _, args in self.sent],
@@ -120,7 +120,7 @@ class CustomerTest(ControlFixture):
         self.assertEqual((await self.call("ad_stats"))[0]["buyers"], 0)
 
     async def test_product_group_lid_never_inherits_dm_buyer(self):
-        await self.call("configure", policy={"dm_mode":"all", "group_mode":"all", "require_mention":False})
+        await self.call("configure", policy={"dm_mode":"all", "group_mode":"all"})
         await self.receive("old", "Hello", self.lid, sender_alt=self.a)
 
         async def moved(op, account, args=None):
@@ -135,9 +135,9 @@ class CustomerTest(ControlFixture):
         await self.call("update_customer", chat=self.group, sender=self.a, product_id="vh", agreement="A only")
         await self.call("send_text", chat=self.group, product_id="vh")
         source = self.sent[-1][2]["message_id"]
-        await self.receive("a", "A history", self.group, sender=self.a, quote_id=source)
+        await self.receive("a", "A history", self.group, **self.mention, sender=self.a, quote_id=source)
         self.assertIn("A only", str(self.model.await_args))
-        await self.receive("unresolved", "Hitam?", self.group, sender=self.lid, quote_id=source)
+        await self.receive("unresolved", "Hitam?", self.group, **self.mention, sender=self.lid, quote_id=source)
         message = json.loads(self.model.await_args.kwargs["input"][0]["text"])
         self.assertNotIn("agreement", message["sales"])
         self.assertEqual(message["prior_turns"], [])
@@ -146,13 +146,13 @@ class CustomerTest(ControlFixture):
         self.assertEqual((await self.call("ad_stats"))[0]["buyers"], 2)
 
     async def test_product_group_buyer_identity_prefers_current_phone(self):
-        await self.call("configure", policy={"dm_mode":"all","group_mode":"all","require_mention":False})
+        await self.call("configure", policy={"dm_mode":"all","group_mode":"all"})
         await self.receive("verify", "hello", self.lid, sender_alt=self.a)
         await self.call("set_inbox", chat=self.group)
         await self.call("save_product",product_id="vh", product={"name":"Hitam"})
         await self.call("set_sales",chat=self.group,product_ids=["vh"])
         await self.call("update_customer",chat=self.group,sender=self.a,product_id="vh",agreement="A agreement")
-        await self.receive("switch","Hitam",self.group,sender=self.lid,sender_alt=self.b)
+        await self.receive("switch","Hitam",self.group, **self.mention,sender=self.lid,sender_alt=self.b)
         self.assertNotIn("A agreement", str(self.model.await_args))
         self.assertEqual((await self.call("inbox",state="waiting_customer"))[0]["sender"],self.b)
 

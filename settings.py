@@ -20,7 +20,7 @@ CUSTOMER_WRITE.update({'set_store','clear_store','record_payment','process_order
 CUSTOMER_READ.update({"audiences", "ad_stats"})
 CUSTOMER_WRITE.update({"set_audience", "delete_audience", "record_sale"})
 FLOW_TIMINGS = {"batch_ms", "presence_ms", "part_delay_ms"}
-FLOW_FLAGS = {"mark_read", "typing", "multipart", "allow_silent"}
+FLOW_FLAGS = {"mark_read", "typing", "multipart"}
 CHAT_RULES = {action: rule for rule, actions in (("persona", PERSONA_ACTIONS), ("handoff", HANDOFF_ACTIONS),
                                                  ("style", STYLE_ACTIONS), ("flow", FLOW_ACTIONS)) for action in actions}
 CHAT_RULES.update({"set_inbox": "tracking", "clear_inbox": "tracking", "set_sales": "sale", "clear_sales": "sale"})
@@ -32,7 +32,7 @@ JID = re.compile(r"[0-9]+(?:-[0-9]+)?@(?:s\.whatsapp\.net|lid|g\.us)\Z")
 POLICY_TYPES = {
     "dm_mode": str, "dm_allowlist": list, "dm_contact_replies": dict,
     "group_mode": str, "group_allowlist": list,
-    "require_mention": (bool, dict), "exclude_chats": list, "instructions": str,
+    "exclude_chats": list, "add_exclude_chats": list, "remove_exclude_chats": list, "instructions": str,
     "history_limit": int, "handoff_seconds": int, "image_enabled": bool,
     "voice_enabled": bool, "stt_command": list, "reply_mode": str,
 }
@@ -153,7 +153,7 @@ def policy_patch(patch, *, local=False):
             raise ValueError("Automatic WhatsApp replies use text.")
         if key in {"history_limit", "handoff_seconds"} and (type(value) is not int or value < 0):
             raise ValueError(f"{key} must be a nonnegative integer.")
-        if key in {"dm_allowlist", "group_allowlist", "exclude_chats"}:
+        if key in {"dm_allowlist", "group_allowlist", "exclude_chats", "add_exclude_chats", "remove_exclude_chats"}:
             if not all(isinstance(entry, str) and (phone_number(entry) or JID.fullmatch(entry)) for entry in value):
                 raise ValueError(f"{key} must contain WhatsApp phone numbers or chat IDs.")
         if key == "dm_contact_replies":
@@ -161,9 +161,6 @@ def policy_patch(patch, *, local=False):
                        and (phone_number(chat) or (JID.fullmatch(chat) and not chat.endswith("@g.us")))
                        for chat, flag in value.items()):
                 raise ValueError("dm_contact_replies must map WhatsApp DM IDs or phone numbers to booleans.")
-        if key == "require_mention" and isinstance(value, dict):
-            if not all(JID.fullmatch(chat) and chat.endswith("@g.us") and type(flag) is bool for chat, flag in value.items()):
-                raise ValueError("require_mention mapping must be group IDs to booleans.")
         if key == "stt_command":
             if not local:
                 raise ValueError("Audio commands are configured locally through the plugin CLI.")

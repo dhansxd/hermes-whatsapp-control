@@ -136,7 +136,7 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
             {"role": "user", "text": "First message"}, {"role": "assistant", "text": "Got it."},
         ])
 
-    async def test_group_uses_actual_mentions_and_supports_per_group_override(self):
+    async def test_group_uses_actual_mentions_even_with_legacy_override(self):
         self.settings["shop"].update(group_mode="allowlist", group_allowlist=["101@g.us", "202@g.us"],
                                      require_mention={"202@g.us": False})
         for identifier, chat, mentions in (
@@ -145,7 +145,7 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         ):
             await self.bot.handle_event(self.event(identifier, chat_type="group", chat=chat,
                                                    mentions=mentions, text="@62822 Halo"))
-        self.assertEqual([data["chat"] for _, _, data, _ in self.sent], ["101@g.us", "202@g.us"])
+        self.assertEqual([data["chat"] for _, _, data, _ in self.sent], ["101@g.us"])
 
     async def test_group_window_limits_replies_to_one_group_for_two_hours(self):
         group = "101@g.us"
@@ -157,7 +157,7 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         self.settings["personal"]["require_mention"] = False
 
         async def message(identifier, **changes):
-            event = {"chat_type": "group", "chat": group, **changes}
+            event = {"chat_type": "group", "chat": group, "mentions": ["99322@lid"], **changes}
             await self.bot.handle_event(self.event(identifier, **event))
 
         await message("before-start")
@@ -201,15 +201,15 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
         rules = {group: {"active": {"starts_at": 990, "ends_at": 1001}}}
         self.settings["shop"].update(group_mode="all", require_mention=False, reply_schedules=rules)
         self.model.started, self.model.finish = asyncio.Event(), asyncio.Event()
-        pending = asyncio.create_task(self.bot.handle_event(self.event("during-model", chat=group, chat_type="group")))
+        pending = asyncio.create_task(self.bot.handle_event(self.event("during-model", chat=group, chat_type="group", mentions=["99322@lid"])))
         await asyncio.wait_for(self.model.started.wait(), timeout=2)
         self.now = 1001
         self.model.finish.set()
         await pending
-        await self.bot.handle_event(self.event("expired", chat=group, chat_type="group"))
+        await self.bot.handle_event(self.event("expired", chat=group, chat_type="group", mentions=["99322@lid"]))
         rules[group] = {"pause": {"starts_at": 1001, "ends_at": None}}
-        await self.bot.handle_event(self.event("muted", chat=group, chat_type="group"))
-        await self.bot.handle_event(self.event("other-group", chat="202@g.us", chat_type="group"))
+        await self.bot.handle_event(self.event("muted", chat=group, chat_type="group", mentions=["99322@lid"]))
+        await self.bot.handle_event(self.event("other-group", chat="202@g.us", chat_type="group", mentions=["99322@lid"]))
 
         self.assertEqual([data["chat"] for _, _, data, _ in self.sent], ["202@g.us"])
         self.assertEqual(len(self.model.calls), 2)
@@ -226,7 +226,7 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
             (1030, other_group), (1030, group),
         ):
             self.now = stamp
-            await self.bot.handle_event(self.event(f"{stamp}-{chat}", chat=chat, chat_type="group"))
+            await self.bot.handle_event(self.event(f"{stamp}-{chat}", chat=chat, chat_type="group", mentions=["99322@lid"]))
         await self.bot.handle_event(self.event("dm-follows-its-own-schedule"))
         self.assertEqual([data["chat"] for _, _, data, _ in self.sent], [other_group, group, group, "99411@lid"])
 
@@ -240,7 +240,7 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
             group: {"active": {"starts_at": 990, "ends_at": 1040}},
         }}
         self.model.started, self.model.finish = asyncio.Event(), asyncio.Event()
-        pending = asyncio.create_task(self.bot.handle_event(self.event("pending", chat=group, chat_type="group")))
+        pending = asyncio.create_task(self.bot.handle_event(self.event("pending", chat=group, chat_type="group", mentions=["99322@lid"])))
         try:
             await asyncio.wait_for(self.model.started.wait(), timeout=2)
             self.now = 1010
@@ -249,8 +249,8 @@ class ChatbotTest(unittest.IsolatedAsyncioTestCase):
             await pending
         await self.bot.handle_event(self.event("mute-dm"))
         self.now = 1020
-        await self.bot.handle_event(self.event("delayed", timestamp=1015, chat=group, chat_type="group"))
-        await self.bot.handle_event(self.event("fresh-group", chat=group, chat_type="group"))
+        await self.bot.handle_event(self.event("delayed", timestamp=1015, chat=group, chat_type="group", mentions=["99322@lid"]))
+        await self.bot.handle_event(self.event("fresh-group", chat=group, chat_type="group", mentions=["99322@lid"]))
         await self.bot.handle_event(self.event("fresh-dm"))
 
         self.assertEqual([data["chat"] for _, _, data, _ in self.sent], [group, "99411@lid"])

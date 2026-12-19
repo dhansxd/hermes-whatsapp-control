@@ -128,7 +128,7 @@ async def _run(argv, *, output_limit=0, timeout=45):
 class Chatbot:
     def __init__(self, db_path, llm, transport, settings_for, is_active,
                  managed_identities=None, *, media_root=None,
-                 all_managed_identities=None, profile_home=None, now=time.time, persona_directory=None):
+                 all_managed_identities=None, native_handles=None, profile_home=None, now=time.time, persona_directory=None):
         self._llm = llm
         self.customers = None
         self._profile_home = profile_home
@@ -136,6 +136,7 @@ class Chatbot:
         self._settings_for = settings_for
         self._persona_directory = persona_directory
         self._is_active = is_active
+        self._native_handles = native_handles
         self._managed_identities = managed_identities or (lambda _account: ())
         self._all_managed_identities = all_managed_identities or (lambda: ())
         self._media_root = Path(media_root).resolve() if media_root else None
@@ -240,7 +241,9 @@ class Chatbot:
                 ).rowcount
                 if not changed:
                     continue
-                if self.customers and self.first_phone(account,lid) in (None,chat):
+                if (self.customers and self.first_phone(account,lid) in (None,chat)
+                        and not self._native_chat(account, chat, {lid, chat}, event)
+                        and not {lid, chat} & _identities((self._settings_for(account) or {}).get("_owner_exclusions"))):
                     self.customers.shop.orders.bind_phone(account,lid,chat)
                 self._db.execute(
                     """INSERT OR IGNORE INTO seen(account, chat, message, recorded)
@@ -450,6 +453,23 @@ class Chatbot:
             return all(is_scheduled(window, stamp) and is_scheduled(window, now) for window in active)
         return None
 
+    def _sender_ids(self, event):
+        account = event["account"]
+        ids = _identities((event.get("sender"), event.get("sender_alt"), event.get("_policy_phone")))
+        if event.get("chat_type") == "group" and any(jid.endswith("@s.whatsapp.net") for jid in ids):
+            return ids
+        return self.dm_identities(account, *ids)
+
+    def _native_chat(self, account, chat, sender, event):
+        own = _identities(event.get("self_ids") or self._managed_identities(account))
+        return self._native_handles and self._native_handles(own, chat, sender)
+
+    def _policy_contact(self, account, value):
+        identity = _jid(value)
+        if identity.endswith("@lid"):
+            return self.first_phone(account, identity) or identity
+        return identity
+
     def _eligible(self, event, settings):
         if not settings or not self._is_active() or settings.get("enabled") is False:
             return False
@@ -457,13 +477,14 @@ class Chatbot:
             return False
         chat = _jid(event["chat"])
         account = event["account"]
-        sender = self.dm_identities(account, event.get("sender"), event.get("sender_alt"))
+        sender = self._sender_ids(event)
         if not sender:
             return False
         targets = sender | {chat}
-        if targets & _identities(settings.get("_owner_exclusions")):
+        if targets & _identities(settings.get("_owner_exclusions")) or self._native_chat(account, chat, sender, event):
             return False
-        excluded = bool(targets & _identities(settings.get("exclude_chats")))
+        excluded = any(self._policy_contact(account, target) in targets
+                       for target in settings.get("exclude_chats", ()))
         if self._db.execute("SELECT 1 FROM replies_sent WHERE message = ?", (event["id"],)).fetchone():
             return False
         own = _identities(event.get("self_ids") or self._managed_identities(account))
@@ -471,18 +492,21 @@ class Chatbot:
             return False
         chat_type = event.get("chat_type")
         if chat_type == "dm" and chat.endswith(("@s.whatsapp.net", "@lid")):
+            if excluded and not any(self._policy_contact(account, target) in targets
+                                    for target in settings.get("_dm_reopened", ())):
+                return False
             decisions = {flag for target, flag in settings.get("dm_contact_replies", {}).items()
-                         if _jid(target) in targets}
+                         if self._policy_contact(account, target) in targets}
             permission = self._schedule_permission(event, targets, settings.get("reply_schedules"),
                                                    contact_disabled=False in decisions)
             if permission is not None:
-                return permission and not excluded
+                return permission
             permission = self._window_permission(event, targets, settings.get("dm_reply_windows", {}))
             if permission is not None:
                 return permission
             mode = settings.get("dm_mode", "off")
             if mode == "allowlist":
-                if not sender & _identities(settings.get("dm_allowlist")):
+                if not any(self._policy_contact(account, target) in sender for target in settings.get("dm_allowlist", ())):
                     return False
             elif mode != "all":
                 return False
@@ -500,10 +524,7 @@ class Chatbot:
                 return False
             if mode == "allowlist" and chat not in _identities(settings.get("group_allowlist")):
                 return False
-        mention = settings.get("require_mention", True)
-        if isinstance(mention, dict):
-            mention = mention.get(chat, True)
-        return not mention or bool(own & _identities(event.get("mentions")))
+        return bool(own & _identities(event.get("mentions")))
 
     def _claim(self, account, chat, message):
         now = self._now()
@@ -669,7 +690,7 @@ class Chatbot:
             if known.endswith("@s.whatsapp.net"):
                 chat = known
                 peer.add(known)
-        if peer & protected:
+        if peer & protected or self._native_chat(account, chat, peer, event):
             return
         if self._db.execute("SELECT 1 FROM replies_sent WHERE message = ?", (event["id"],)).fetchone():
             return
@@ -702,38 +723,22 @@ class Chatbot:
             return
         account = event["account"]
         settings = self._settings_for(account) or {}
-        if (self._is_active() and event.get("event") == "message" and event.get("live") is True
-                and not event.get("from_me") and event.get("chat_type") == "dm"
-                and (settings.get("dm_mode") in {"all", "allowlist"} or settings.get("dm_reply_windows")
-                     or any(scope == "dm" or scope.endswith(("@s.whatsapp.net", "@lid"))
-                            for scope in settings.get("reply_schedules", {})))):
-            self._link_dm(event, _chat_key(event))
-            # A scoped permission belongs to a phone, even when only its LID arrived.
-            raw = _jid(event["chat"])
-            if ((settings.get("dm_mode") == "allowlist" or settings.get("dm_contact_replies"))
-                    and self._persona_directory
-                    and raw.endswith("@lid") and not event.get("sender_alt")):
-                try:
-                    contacts = await self._persona_directory(account, raw, False)
-                except ValueError:
-                    return
-                phone = next((jid for jid in contacts if jid.endswith("@s.whatsapp.net")), None)
-                if phone:
-                    self._link_dm(event, phone)
-        if not self._eligible(event, settings):
+        if not self._is_active() or event.get("event") != "message" or not event.get("live") or event.get("from_me"):
             return
-        stamp = event.get("timestamp") or self._now()
+        dm = event.get("chat_type") == "dm"
+        raw = _jid(event["chat"] if dm else event.get("sender"))
+        if dm:
+            self._link_dm(event, _chat_key(event))
         aliases = ()
-        if (self._persona_directory and event.get("chat_type") == "dm"
-                and (settings.get("personas") or settings.get("handoffs") or settings.get("styles")
-                     or settings.get("flows") or settings.get("sales"))):
-            raw = _jid(event["chat"])
+        if self._persona_directory and (
+                raw.endswith("@lid") and not event.get("sender_alt") or
+                dm and any(settings.get(key) for key in ("personas", "handoffs", "styles", "flows", "sales"))):
             pending_chat = self._resolve_chat(account, _chat_key(event))
             pending = self._pending.get((account, pending_chat, pending_chat))
             if pending:
                 pending.resolving += 1
             try:
-                aliases = await self._persona_directory(account, raw, bool(event.get("sender_alt")))
+                aliases = await self._persona_directory(account, raw, bool(event.get("sender_alt")), group=not dm)
             except ValueError:
                 # An ambiguous DM must not inherit a contact's history or instructions.
                 if pending:
@@ -743,16 +748,30 @@ class Chatbot:
                 if pending:
                     pending.resolving -= 1
                     pending.changed.set()
-            if (settings.get("handoffs") or settings.get("flows") or settings.get("sales")) and aliases and raw.endswith("@lid"):
-                # Lock, claim and pause the same DM even if the bridge delivered just its LID.
+            if aliases and raw.endswith("@lid"):
                 phone = next((jid for jid in aliases if jid.endswith("@s.whatsapp.net")), None)
-                if phone:
+                if phone and dm:
                     self._link_dm(event, phone)
-            elif settings.get("handoffs") and raw.endswith("@s.whatsapp.net"):
+                elif phone:
+                    # A directory match can exclude a member, but cannot transfer DM history into a group.
+                    event = {**event, "_policy_phone": phone}
+            elif dm and settings.get("handoffs") and raw.endswith("@s.whatsapp.net"):
                 for lid in aliases:
                     if lid.endswith("@lid"):
                         self._link_dm({**event, "sender_alt":lid}, raw)
         chat = self._resolve_chat(account, _chat_key(event))
+        if self._native_chat(account, chat, self._sender_ids(event), event):
+            # Revoking access tomorrow must not replay today's Hermes commands as buyer messages.
+            with self._db:
+                self._claim(account, chat, event["id"])
+            return
+        if self.customers and settings.get("trackings"):
+            if self._db.execute("SELECT 1 FROM seen WHERE account=? AND chat=? AND message=?",
+                                (account, chat, event["id"])).fetchone():
+                return
+            with contextlib.suppress(RuntimeError, OSError, sqlite3.Error):
+                self.customers.observe(event)
+        stamp = event.get("timestamp") or self._now()
         await self._handle_event(event, chat, stamp, aliases, interrupted)
 
     def _flow_rule(self, account, settings, chat, aliases):
@@ -760,6 +779,7 @@ class Chatbot:
         for _, rule in self.chat_rules(account, settings.get("flows"), chat, aliases):
             flow.update(rule)
         flow.pop("contact", None)
+        flow.pop("allow_silent", None)
         return flow if any(flow.values()) else {}
 
     async def _handle_event(self, event, chat, stamp, aliases, interrupted):
@@ -932,10 +952,9 @@ class Chatbot:
             "Use action reply and provide only the text for that chat."
         )
         schema = _REPLY_SCHEMA
-        if flow.get("allow_silent"):
+        if not allow_handoff:
             schema = {**schema, "properties": {**schema["properties"],
-                      "action": {"type": "string", "enum": ["reply", "handoff", "silent"]}}}
-            instructions += " Use action silent with empty text when the conversation has ended and no reply is needed."
+                      "action": {"type": "string", "enum": ["reply"]}}}
         if flow.get("multipart"):
             instructions += " To reply in several text bubbles, separate them with blank lines. Use at most four."
         if allow_handoff:
@@ -983,6 +1002,8 @@ class Chatbot:
                     source["_notified"] = True
                     with contextlib.suppress(RuntimeError, OSError):
                         await self.customers.notify(source, chat, text)
+        if not self._can_answer(batch, chat, aliases):
+            return
         if self.customers and settings.get("store") and self.customers.shop.sales(account,chat):
             orders = self.customers.shop.orders.list(account,chat=chat)
             if orders:
@@ -1052,9 +1073,6 @@ class Chatbot:
         if not isinstance(answer, dict) or set(answer) != {"action", "text"} or not isinstance(answer["text"], str):
             return
         reply = answer["text"].strip()[:_MAX_TEXT]
-        if answer["action"] == "silent" and flow.get("allow_silent"):
-            self._remember(account, chat, ("user", body or "[image]"))
-            return
         if answer["action"] == "handoff" and allow_handoff:
             latest = self._settings_for(account) or {}
             if self._handoff_rule(account, latest, chat, aliases) != handoff:
